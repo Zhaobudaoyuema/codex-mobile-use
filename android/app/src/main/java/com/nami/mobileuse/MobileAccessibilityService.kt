@@ -7,6 +7,7 @@ import com.nami.mobileuse.core.ActionType
 import com.nami.mobileuse.core.ActionValidator
 import com.nami.mobileuse.core.ErrorCode
 import com.nami.mobileuse.core.IdempotencyStore
+import com.nami.mobileuse.core.MutatingActionHandler
 import com.nami.mobileuse.core.PackageAllowlist
 import org.json.JSONObject
 import java.util.UUID
@@ -34,6 +35,7 @@ class MobileAccessibilityService : AccessibilityService() {
     private lateinit var observer: Observer
     private lateinit var executor: ActionExecutor
     private lateinit var relay: RelayClient
+    private lateinit var mutating: MutatingActionHandler
 
     @Volatile
     private var allowlist: PackageAllowlist = PackageAllowlist()
@@ -52,6 +54,12 @@ class MobileAccessibilityService : AccessibilityService() {
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         observer = Observer(this)
         executor = ActionExecutor(this)
+        mutating = MutatingActionHandler(
+            executor = executor,
+            allowlistProvider = { allowlist },
+            currentPackageProvider = { currentForegroundPackage() },
+            currentSnapshotIdProvider = { currentSnapshotId },
+        )
         allowlist = PackageAllowlist.parse(prefs.getString(KEY_ALLOWLIST, ""))
         relay = RelayClient(this)
         relay.connect()
@@ -158,48 +166,7 @@ class MobileAccessibilityService : AccessibilityService() {
     }
 
     private fun handleMutating(action: JSONObject, type: String): JSONObject {
-        // allowlist 默认拒绝:只有显式白名单内的前台 App 可被操作。
-        val pkg = currentForegroundPackage() ?: ""
-        if (!allowlist.isAllowed(pkg)) {
-            return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $pkg")
-        }
-
-        // stale_ref:动作绑定的 snapshotId 必须等于最近一次 observe。
-        if (ActionType.requiresSnapshot(type)) {
-            val snap = action.optString("snapshotId", "")
-            if (currentSnapshotId == null || snap != currentSnapshotId) {
-                return errorResult(action, ErrorCode.STALE_REF, "node reference stale; re-observe")
-            }
-        }
-
-        val exec: ExecuteResult = when (type) {
-            ActionType.UI_TAP -> executor.tap(
-                action.optDouble("x").toFloat(),
-                action.optDouble("y").toFloat(),
-            )
-            ActionType.UI_SWIPE -> executor.swipe(
-                action.optDouble("startX").toFloat(),
-                action.optDouble("startY").toFloat(),
-                action.optDouble("endX").toFloat(),
-                action.optDouble("endY").toFloat(),
-                action.optLong("durationMs", 300),
-            )
-            ActionType.UI_BACK -> executor.back()
-            else -> return errorResult(action, ErrorCode.UNKNOWN_ACTION, "unknown action: $type")
-        }
-
-        return when (exec) {
-            is ExecuteResult.Completed -> {
-                val ok = okResult()
-                ok.put(
-                    "result",
-                    JSONObject().put("changed", exec.changed).put("foregroundPackage", currentForegroundPackage()),
-                )
-                ok
-            }
-            is ExecuteResult.Cancelled -> errorResult(action, ErrorCode.CANCELLED, "gesture cancelled")
-            is ExecuteResult.Failed -> errorResult(action, ErrorCode.EXEC_FAILED, exec.message)
-        }
+        return mutating.handle(action, type)
     }
 
     private fun okResult(): JSONObject {

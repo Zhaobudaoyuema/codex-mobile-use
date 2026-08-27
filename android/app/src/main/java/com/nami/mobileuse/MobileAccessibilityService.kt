@@ -21,6 +21,13 @@ class MobileAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: MobileAccessibilityService? = null
             private set
+
+        const val PREFS_NAME = "nami_mobile_use"
+        const val KEY_RELAY_URL = "relay_url"
+        const val KEY_DEVICE_ID = "device_id"
+        const val KEY_DEVICE_KEY = "device_key"
+        const val KEY_ALLOWLIST = "allowlist"
+        const val DEFAULT_RELAY_URL = "ws://127.0.0.1:8788"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -226,7 +233,7 @@ class MobileAccessibilityService : AccessibilityService() {
     fun relayUrl(): String = prefs.getString(KEY_RELAY_URL, DEFAULT_RELAY_URL) ?: DEFAULT_RELAY_URL
 
     fun deviceId(): String {
-        var id = prefs.getString(KEY_DEVICE_ID, "")
+        var id = prefs.getString(KEY_DEVICE_ID, "") ?: ""
         if (id.isBlank()) {
             id = "dev-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
             prefs.edit().putString(KEY_DEVICE_ID, id).apply()
@@ -243,13 +250,4 @@ class MobileAccessibilityService : AccessibilityService() {
 
     /** 供 UI 读取:当前前台 package(空时返回占位符)。 */
     fun currentForegroundPackageForUi(): String = currentForegroundPackage() ?: "—"
-
-    companion object {
-        const val PREFS_NAME = "nami_mobile_use"
-        const val KEY_RELAY_URL = "relay_url"
-        const val KEY_DEVICE_ID = "device_id"
-        const val KEY_DEVICE_KEY = "device_key"
-        const val KEY_ALLOWLIST = "allowlist"
-        const val DEFAULT_RELAY_URL = "ws://127.0.0.1:8788"
-    }
 }

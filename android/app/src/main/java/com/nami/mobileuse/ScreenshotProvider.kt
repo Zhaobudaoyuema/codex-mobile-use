@@ -60,17 +60,9 @@ object ScreenshotProvider {
     }
 
     private fun resultToBitmap(result: AccessibilityService.ScreenshotResult): Bitmap? {
-        if (Build.VERSION.SDK_INT >= 34) {
-            return result.bitmap
-        }
-        // API 31-33:HardwareBuffer → Bitmap。
-        if (Build.VERSION.SDK_INT >= 31) {
-            val buffer = result.hardwareBuffer ?: return null
-            val wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return null
-            return wrapped.copy(Bitmap.Config.ARGB_8888, false)
-        }
-        // API 30:反射 getHardwareBuffer(可能不存在)。
-        val buffer = reflectiveHardwareBuffer(result) ?: return null
+        // 统一走 HardwareBuffer → Bitmap(API 31+);API 30 反射兜底。
+        val buffer = if (Build.VERSION.SDK_INT >= 31) result.hardwareBuffer else reflectiveHardwareBuffer(result)
+        if (buffer == null) return null
         val wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return null
         return wrapped.copy(Bitmap.Config.ARGB_8888, false)
     }

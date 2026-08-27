@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nami Mobile Use</string>
+    <string name="accessibility_description">为 Agent 提供观察并执行单步受控操作的能力。只观察当前手机状态并执行 tap/swipe/input/back 单步动作，不自动支付或提交订单。</string>
+</resources>

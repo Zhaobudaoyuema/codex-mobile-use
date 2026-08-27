@@ -1,0 +1,165 @@
+"""Relay 单测:设备注册/授权/在线/中转/超时/幂等。"""
+import asyncio
+
+import pytest
+
+from server.relay import MobileRelay, RelayError
+from protocol import ActionType, build_action
+
+
+def _action(aid="act-1", **fields):
+    return build_action(
+        fields.pop("type", ActionType.UI_TAP),
+        aid,
+        "sess-1",
+        timeout=fields.pop("timeout", 5),
+        snapshot_id=fields.pop("snapshotId", "snap-1"),
+        x=fields.pop("x", 10),
+        y=fields.pop("y", 20),
+        **fields,
+    )
+
+
+class _FakeWS:
+    def __init__(self):
+        self.sent = []
+        self.closed = []
+
+    async def send_json(self, obj):
+        self.sent.append(obj)
+
+    async def close(self, code=1000, reason=""):
+        self.closed.append((code, reason))
+
+    async def receive_text(self):
+        return "{}"
+
+
+def test_register_device_returns_key():
+    async def run():
+        relay = MobileRelay()
+        info = await relay.register_device("dev-abc123", expires_in_minutes=10)
+        assert info["id"] == "dev-abc123"
+        assert info["device_key"]
+        assert relay.target_status("dev-abc123")["registered"] is True
+
+    asyncio.run(run())
+
+
+def test_anonymous_attach_registers():
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        session, key = await relay.attach(ws, "dev-fresh", None)
+        assert session.target_id == "dev-fresh"
+        assert relay.target_status("dev-fresh")["online"] is True
+        # 断开后 offline
+        await relay.detach(ws)
+        assert relay.target_status("dev-fresh")["online"] is False
+
+    asyncio.run(run())
+
+
+def test_attach_wrong_key_rejected():
+    async def run():
+        relay = MobileRelay()
+        await relay.register_device("dev-abc123", expires_in_minutes=10)
+        with pytest.raises(RelayError) as exc:
+            await relay.attach(_FakeWS(), "dev-abc123", "wrong-key")
+        assert exc.value.code == "invalid_device_key"
+
+    asyncio.run(run())
+
+
+def test_dispatch_routes_to_device_and_normalizes():
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        await relay.attach(ws, "dev-fresh", None)
+
+        async def respond():
+            await asyncio.sleep(0)
+            fut = list(relay._pending.values())[0]
+            fut.set_result({"status": "ok", "result": {"changed": True}})
+
+        task = asyncio.create_task(respond())
+        result = await relay.dispatch_action(target_id="dev-fresh", action=_action())
+        await task
+        assert result["status"] == "ok"
+        assert result["actionId"] == "act-1"
+        assert result["result"]["changed"] is True
+        # 发送给设备的是 action 封装消息
+        sent = ws.sent[0]
+        assert sent["type"] == "action"
+        assert sent["action"]["type"] == ActionType.UI_TAP
+
+    asyncio.run(run())
+
+
+def test_dispatch_offline():
+    async def run():
+        relay = MobileRelay()
+        await relay.register_device("dev-abc123", expires_in_minutes=10)
+        with pytest.raises(RelayError) as exc:
+            await relay.dispatch_action(target_id="dev-abc123", action=_action())
+        assert exc.value.code == "target_offline"
+
+    asyncio.run(run())
+
+
+def test_dispatch_idempotent():
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        await relay.attach(ws, "dev-fresh", None)
+
+        async def respond():
+            await asyncio.sleep(0)
+            fut = list(relay._pending.values())[0]
+            fut.set_result({"status": "ok", "result": {"n": 1}})
+
+        task = asyncio.create_task(respond())
+        first = await relay.dispatch_action(target_id="dev-fresh", action=_action())
+        await task
+        # 第二次同 actionId:不重新转发,直接缓存结果
+        second = await relay.dispatch_action(target_id="dev-fresh", action=_action())
+        assert first == second
+        assert len(ws.sent) == 1  # 只转发一次
+
+    asyncio.run(run())
+
+
+def test_dispatch_invalid_action_rejected():
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        await relay.attach(ws, "dev-fresh", None)
+        with pytest.raises(RelayError) as exc:
+            await relay.dispatch_action(
+                target_id="dev-fresh",
+                action={"type": ActionType.UI_TAP, "actionId": "a", "sessionId": "s", "timeout": 5, "x": 1, "y": 2},
+            )
+        assert exc.value.code == "missing_snapshot"
+
+    asyncio.run(run())
+
+
+def test_dispatch_timeout():
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        await relay.attach(ws, "dev-fresh", None)
+        with pytest.raises(RelayError) as exc:
+            await relay.dispatch_action(
+                target_id="dev-fresh",
+                action=_action("act-t", timeout=1),
+            )
+        assert exc.value.code == "timeout"
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

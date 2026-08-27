@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Accessibility 服务配置。
+  - canRetrieveWindowContent: 读取节点树 + API30 截图。
+  - canPerformGestures: dispatchGesture 手势(tap/swipe/back)。
+  - 不请求 flagRequestTouchExplorationMode:它可能改善微信节点暴露,但会改变用户触控体验,
+    仅作为日后真机 A/B 实验模式再开启。
+  - packageNames 留空:服务对所有窗口可用,动作层面由 allowlist 强制默认拒绝。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_description"
+    android:notificationTimeout="120" />

@@ -1,0 +1,135 @@
+"""protocol 单测:序列化往返、动作校验、错误模型、脱敏。"""
+import pytest
+
+from protocol import ActionType, ErrorCode, build_action, build_error, build_result
+from protocol.protocol import (
+    redact_input_text,
+    redact_node_tree,
+    validate_action,
+)
+
+
+def _base(action_type, **fields):
+    a = {
+        "type": action_type,
+        "actionId": "act-1",
+        "sessionId": "sess-1",
+        "timeout": 10,
+    }
+    a.update(fields)
+    return a
+
+
+def test_device_status_valid():
+    assert validate_action(_base(ActionType.DEVICE_STATUS)) == {}
+
+
+def test_observe_does_not_require_snapshot():
+    assert validate_action(_base(ActionType.UI_OBSERVE)) == {}
+
+
+def test_tap_requires_snapshot_and_coords():
+    err = validate_action(_base(ActionType.UI_TAP, x=100, y=200))
+    assert err["code"] == ErrorCode.MISSING_SNAPSHOT
+    ok = validate_action(_base(ActionType.UI_TAP, x=100, y=200, snapshotId="snap-1"))
+    assert ok == {}
+
+
+def test_swipe_requires_coords():
+    err = validate_action(
+        _base(ActionType.UI_SWIPE, startX=0, startY=0, endX=0, endY=100, snapshotId="s")
+    )
+    assert err == {}
+
+
+def test_input_requires_text():
+    err = validate_action(_base(ActionType.UI_INPUT, snapshotId="s"))
+    assert err["code"] == ErrorCode.INVALID_ACTION
+
+
+def test_unknown_action():
+    err = validate_action(_base("ui.launch"))
+    assert err["code"] == ErrorCode.UNKNOWN_ACTION
+
+
+def test_missing_action_id():
+    err = validate_action({"type": ActionType.DEVICE_STATUS, "sessionId": "s", "timeout": 10})
+    assert err["code"] == ErrorCode.INVALID_ACTION
+
+
+def test_timeout_range():
+    err = validate_action(_base(ActionType.DEVICE_STATUS, timeout=0.5))
+    assert err["code"] == ErrorCode.INVALID_ACTION
+    err = validate_action(_base(ActionType.DEVICE_STATUS, timeout=9999))
+    assert err["code"] == ErrorCode.INVALID_ACTION
+
+
+def test_build_action_roundtrip():
+    a = build_action(
+        ActionType.UI_TAP,
+        "act-9",
+        "sess-9",
+        timeout=15,
+        snapshot_id="snap-9",
+        x=10,
+        y=20,
+    )
+    assert a["type"] == ActionType.UI_TAP
+    assert a["snapshotId"] == "snap-9"
+    assert validate_action(a) == {}
+
+
+def test_build_result_and_error():
+    r = build_result("a", "s", result={"code": "x"})
+    assert r["status"] == ErrorCode.OK
+    e = build_error("a", "s", ErrorCode.STALE_REF, "node gone")
+    assert e["status"] == "error"
+    assert e["error"]["code"] == ErrorCode.STALE_REF
+
+
+def test_redact_password_node():
+    tree = {
+        "package": "com.x",
+        "text": "root",
+        "children": [
+            {
+                "className": "EditText",
+                "isPassword": True,
+                "text": "hunter2",
+                "hint": "enter password",
+                "viewId": "com.x:id/pwd",
+                "children": [{"text": "SECRET", "children": []}],
+            }
+        ],
+    }
+    out = redact_node_tree(tree)
+    child = out["children"][0]
+    assert child["text"] == "[REDACTED]"
+    assert child["hint"] == "[REDACTED]"
+    assert child["children"][0]["text"] == "[REDACTED]"
+    # 原始入参未被修改
+    assert tree["children"][0]["text"] == "hunter2"
+
+
+def test_redact_otp_keyword():
+    tree = {"text": "root", "children": [{"text": "短信验证码：123456", "children": []}]}
+    out = redact_node_tree(tree)
+    assert out["children"][0]["text"] == "[REDACTED]"
+
+
+def test_redact_non_sensitive_untouched():
+    tree = {"text": "root", "viewId": "com.x:id/nav", "children": [{"text": "首页", "children": []}]}
+    out = redact_node_tree(tree)
+    assert out["children"][0]["text"] == "首页"
+
+
+def test_redact_input_text_no_plaintext():
+    fingerprint = redact_input_text("my-secret-password-123")
+    assert "my-secret-password-123" not in fingerprint
+    assert fingerprint.startswith("input[len=")
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

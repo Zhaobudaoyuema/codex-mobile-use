@@ -1,0 +1,34 @@
+package com.nami.mobileuse.core
+
+/**
+ * 动作协议类型与错误码(与仓库根 protocol/protocol.py 语义一致,作为设备端真源)。
+ * 纯 Kotlin,无 Android 依赖,可 JVM 单测。
+ */
+object ActionType {
+    const val DEVICE_STATUS = "device.status"
+    const val UI_OBSERVE = "ui.observe"
+    const val UI_TAP = "ui.tap"
+    const val UI_SWIPE = "ui.swipe"
+    const val UI_INPUT = "ui.input"
+    const val UI_BACK = "ui.back"
+
+    val ALL = setOf(DEVICE_STATUS, UI_OBSERVE, UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK)
+    val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK)
+
+    fun requiresSnapshot(type: String): Boolean = type in REQUIRES_SNAPSHOT
+}
+
+object ErrorCode {
+    const val OK = "ok"
+    const val TIMEOUT = "timeout"
+    const val STALE_REF = "stale_ref"
+    const val FLAG_SECURE = "flag_secure"
+    const val ACCESSIBILITY_DISABLED = "accessibility_disabled"
+    const val NOT_ALLOWED = "not_allowed"
+    const val MISSING_SNAPSHOT = "missing_snapshot"
+    const val INVALID_ACTION = "invalid_action"
+    const val UNKNOWN_ACTION = "unknown_action"
+    const val EXEC_FAILED = "exec_failed"
+    const val CANCELLED = "cancelled"
+    const val INTERNAL = "internal"
+}

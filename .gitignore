@@ -1,0 +1,16 @@
+# Gradle / Android
+.gradle/
+build/
+android/app/build/
+android/.gradle/
+local.properties
+android/local.properties
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 内部交付物/临时
+.multica-contracts/

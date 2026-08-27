@@ -1,0 +1,87 @@
+# 安装 / 授权 / 连接 / 调试
+
+本文面向日后真机侧载 + 无障碍授权 + 连 Relay 的实际操作(用户自装,非本轮自动化验收项)。
+
+## 1. 构建 APK
+
+```bash
+cd android && ./build-apk.sh
+# 产物:app/build/outputs/apk/debug/app-debug.apk
+```
+
+要求本机 JDK17 + Android SDK(platforms-34、build-tools 34.0.0、platform-tools)+ Gradle 8.7。
+工具链默认读取 `~/.cache/nami-toolchain` 与 `~/Library/Android/sdk`,可用 `JAVA_HOME` / `ANDROID_HOME` / `GRADLE` 覆盖。
+
+签名(debug 包自带 debug 签名):
+
+```bash
+apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+aapt dump badging app/build/outputs/apk/debug/app-debug.apk
+```
+
+## 2. 部署 Relay
+
+```bash
+cd server && pip install -r requirements.txt
+uvicorn server.main:app --host 0.0.0.0 --port 8788
+# 生产可加操作者鉴权:
+NAMI_MOBILE_OPERATOR_TOKEN=<secret> uvicorn server.main:app --host 0.0.0.0 --port 8788
+```
+
+验证:
+
+```bash
+curl http://<relay-host>:8788/healthz   # {"status":"ok"}
+curl http://<relay-host>:8788/api/mobile/targets   # {"targets":[...]}
+```
+
+## 3. 侧载 APK 到手机
+
+- 开启「未知来源应用安装」。
+- `adb install app-debug.apk`,或把 APK 传到手机点安装。
+- 打开 App,点「开启无障碍服务」,在系统无障碍设置里开启「Nami Mobile Use」。
+
+## 4. 连接 Relay(手机主动连)
+
+当前版本 Relay 地址写死在 APK 默认 `ws://127.0.0.1:8788`(仅本机调试)。真机需改 `MobileAccessibilityService.DEFAULT_RELAY_URL` 为 Relay 公网地址后重打包,或用 adb 设置偏好:
+
+```bash
+adb shell am start -n com.nami.mobileuse/.MainActivity
+# 连接信息:
+adb shell run-as com.nami.mobileuse   # debug 包可查看 shared_prefs/nami_mobile_use.xml
+```
+
+连接成功后,App 首页显示「Relay:已连接」;Relay 端 `GET /api/mobile/targets/<device_id>` 返回 `"online": true`。
+
+## 5. 配置 allowlist
+
+allowlist 存 `shared_prefs/nami_mobile_use.xml` 的 `allowlist` 键,逗号分隔包名:
+
+```text
+com.android.settings,com.tencent.mm
+```
+
+未配置时默认拒绝所有 App(`not_allowed`)。
+
+## 6. CLI 操作闭环
+
+```bash
+# observe → 拿 snapshotId
+python cli/mobile_operator.py --base-url http://<relay-host>:8788 observe <device_id>
+
+# 用节点 bounds 中心坐标 tap(必须带最近 snapshotId)
+python cli/mobile_operator.py --base-url http://<relay-host>:8788 tap <device_id> <x> <y> --snapshot-id <snap>
+
+# 滑动 / 返回 / 输入
+python cli/mobile_operator.py swipe <device_id> <sx> <sy> <ex> <ey> --snapshot-id <snap>
+python cli/mobile_operator.py back <device_id> --snapshot-id <snap>
+python cli/mobile_operator.py input <device_id> "文本" --snapshot-id <snap>
+```
+
+## 7. 调试与日志
+
+- Relay 运行日志不含输入明文与节点明文(脱敏后)。
+- Android 端 `adb logcat` 不打印 `ui.input` 的 text。
+- 遇到 `stale_ref`:重新 `observe` 再动作。
+- 遇到 `flag_secure`:该页面(如支付/登录安全键盘)禁止截屏,属预期,不支持自动化。
+- 遇到 `accessibility_disabled`:手机端无障碍未开启。

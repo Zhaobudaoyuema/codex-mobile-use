@@ -30,9 +30,15 @@
 - `apksigner verify --print-certs`:exit 0,Signer #1 = `C=US, O=Android, CN=Android Debug`。
 - `aapt dump badging`:package `com.nami.mobileuse` versionName 0.1.0;`sdkVersion:30`(minSdk)、`targetSdkVersion:34`、`compileSdkVersion:34`;launchable-activity `com.nami.mobileuse.MainActivity`。
 
-## A3 (强化)emulator 安装 — 见状态
+## A3 (强化)emulator 安装 — PASS
 
-emulator + `system-images;android-34;google_apis;arm64-v8a` 安装后,`adb install` + `am start` 到无障碍授权入口。此项为可选强化,单独记录。
+emulator(`system-images;android-34;google_apis;arm64-v8a` + AVD `nami_test`)验证:
+
+- `adb install -r app-debug.apk` → `Success`。
+- `am start -n com.nami.mobileuse/.MainActivity` → 前台 `ACTIVITY com.nami.mobileuse/.MainActivity pid=2919`。
+- `pm list packages` 含 `com.nami.mobileuse`;`dumpsys package` 确认无障碍服务 `com.nami.mobileuse/.MobileAccessibilityService` 已注册(BIND_ACCESSIBILITY_SERVICE + AccessibilityService action)。
+
+(A3 只验安装+启动到无障碍授权入口,不判 UI 行为,符合契约口径。)
 
 ## A4 Relay 可部署 — PASS
 

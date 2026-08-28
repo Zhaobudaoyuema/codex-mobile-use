@@ -15,7 +15,7 @@ class MutatingActionHandler(
 ) {
 
     fun handle(action: JSONObject, type: String): JSONObject {
-        // allowlist 默认拒绝:只有显式白名单内的前台 App 可被操作。
+        // 空 allowlist 表示全开放;非空时仅允许精确匹配的前台 App。
         val pkg = currentPackageProvider() ?: ""
         if (!allowlistProvider().isAllowed(pkg)) {
             return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $pkg")

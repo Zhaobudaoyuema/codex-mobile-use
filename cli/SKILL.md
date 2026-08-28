@@ -47,7 +47,7 @@ python <skill目录>/mobile_operator.py back <device_id> --snapshot-id <snap>
 - **动作前必须重新 observe**：`tap`/`swipe`/`input`/`back` 需要携带最近一次 `observe` 得到的 `snapshotId`。节点过期后设备端会返回 `stale_ref`，此时必须重新 observe，不能复用旧坐标。
 - **先看状态再动作**：`status` 返回 `online=false` 或 `expired=true` 时不要下发动作，先让用户在手机上确认 APK 已连 Relay。
 - **input 的文本绝不打印**：`input` 的明文本内容不会出现在任何日志或响应里，只有长度指纹。不要试图从日志回读输入内容。
-- **安全门**：设备端默认拒绝未知 App（allowlist），`FLAG_SECURE`/锁屏/无障碍被关闭时明确报错，不会伪报成功。
+- **App 范围**：空 allowlist 代表全开放；`FLAG_SECURE`/锁屏/无障碍被关闭时仍明确报错，不会伪报成功。
 
 ## 报错速查
 
@@ -57,6 +57,6 @@ python <skill目录>/mobile_operator.py back <device_id> --snapshot-id <snap>
 | `target_offline` | 设备不在线 | 确认手机 APK 在线 |
 | `flag_secure` | 安全窗口无法截图 | 该页面不支持自动化 |
 | `accessibility_disabled` | 无障碍未开 | 用户在手机开无障碍 |
-| `not_allowed` | App 不在 allowlist | 用户在 APK 里加白 |
+| `not_allowed` | 已配置限制列表且 App 不匹配 | 清空 allowlist 全开放，或加入对应 package |
 | `missing_snapshot` | 缺少 snapshotId | 先 `observe` |
 | `timeout` | 动作超时 | 增加 `--timeout` 重试 |

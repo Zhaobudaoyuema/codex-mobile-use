@@ -5,7 +5,7 @@
   - canPerformGestures: dispatchGesture 手势(tap/swipe/back)。
   - 不请求 flagRequestTouchExplorationMode:它可能改善微信节点暴露,但会改变用户触控体验,
     仅作为日后真机 A/B 实验模式再开启。
-  - packageNames 留空:服务对所有窗口可用,动作层面由 allowlist 强制默认拒绝。
+  - packageNames 留空:服务对所有窗口可用;空 allowlist 表示全开放。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeViewFocused"

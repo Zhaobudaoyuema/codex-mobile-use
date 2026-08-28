@@ -61,7 +61,7 @@ allowlist 存 `shared_prefs/nami_mobile_use.xml` 的 `allowlist` 键,逗号分�
 com.android.settings,com.tencent.mm
 ```
 
-未配置时默认拒绝所有 App(`not_allowed`)。
+未配置或留空时允许所有非空 package。如果配置了包名,则只允许精确匹配的 App。
 
 ## 6. CLI 操作闭环
 

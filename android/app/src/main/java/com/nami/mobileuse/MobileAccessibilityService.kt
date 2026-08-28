@@ -148,6 +148,7 @@ class MobileAccessibilityService : AccessibilityService() {
                 .put("connected", relay.connected)
                 .put("currentPackage", foregroundPackage)
                 .put("snapshotId", currentSnapshotId ?: JSONObject.NULL)
+                .put("allowAll", allowlist.allowsAll())
                 .put("allowlist", allowlist.allowedPackages().joinToString(",")),
         )
         return ok

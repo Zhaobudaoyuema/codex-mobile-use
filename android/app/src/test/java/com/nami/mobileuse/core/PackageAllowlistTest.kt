@@ -8,9 +8,12 @@ import org.junit.Test
 class PackageAllowlistTest {
 
     @Test
-    fun defaultDenies() {
+    fun emptyAllowlistAllowsEveryNonEmptyPackage() {
         val allowlist = PackageAllowlist()
-        assertFalse(allowlist.isAllowed("com.android.settings"))
+        assertTrue(allowlist.isAllowed("com.android.settings"))
+        assertTrue(allowlist.isAllowed("com.tencent.mm"))
+        assertFalse(allowlist.isAllowed(""))
+        assertTrue(allowlist.allowsAll())
         assertTrue(allowlist.allowedPackages().isEmpty())
     }
 
@@ -20,6 +23,7 @@ class PackageAllowlistTest {
         assertTrue(allowlist.isAllowed("com.android.settings"))
         assertTrue(allowlist.isAllowed("com.tencent.mm"))
         assertFalse(allowlist.isAllowed("com.other"))
+        assertFalse(allowlist.allowsAll())
     }
 
     @Test

@@ -66,8 +66,13 @@ com.android.settings,com.tencent.mm
 ## 6. CLI 操作闭环
 
 ```bash
+# 枚举/启动应用
+python cli/mobile_operator.py apps <device_id>
+python cli/mobile_operator.py launch <device_id> com.tencent.mm
+
 # observe → 拿 snapshotId
 python cli/mobile_operator.py --base-url http://<relay-host>:8788 observe <device_id>
+python cli/mobile_operator.py observe <device_id> --no-screenshot
 
 # 用节点 bounds 中心坐标 tap(必须带最近 snapshotId)
 python cli/mobile_operator.py --base-url http://<relay-host>:8788 tap <device_id> <x> <y> --snapshot-id <snap>

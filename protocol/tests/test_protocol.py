@@ -26,6 +26,20 @@ def test_device_status_valid():
 
 def test_observe_does_not_require_snapshot():
     assert validate_action(_base(ActionType.UI_OBSERVE)) == {}
+    assert validate_action(_base(ActionType.UI_OBSERVE, includeScreenshot=False)) == {}
+
+
+def test_device_apps_and_system_actions_are_valid_without_snapshot():
+    assert validate_action(_base(ActionType.DEVICE_APPS)) == {}
+    assert validate_action(_base(ActionType.UI_HOME)) == {}
+    assert validate_action(_base(ActionType.UI_RECENTS)) == {}
+    assert validate_action(_base(ActionType.UI_NOTIFICATIONS)) == {}
+    assert validate_action(_base(ActionType.UI_QUICK_SETTINGS)) == {}
+
+
+def test_app_launch_requires_package_name():
+    assert validate_action(_base(ActionType.APP_LAUNCH, packageName="com.tencent.mm")) == {}
+    assert validate_action(_base(ActionType.APP_LAUNCH))["code"] == ErrorCode.INVALID_ACTION
 
 
 def test_tap_requires_snapshot_and_coords():

@@ -53,6 +53,10 @@ class MutatingActionHandlerTest {
             return inputResult
         }
         override fun back() = ExecuteResult.Completed(true)
+        override fun home() = ExecuteResult.Completed(true)
+        override fun recents() = ExecuteResult.Completed(true)
+        override fun notifications() = ExecuteResult.Completed(true)
+        override fun quickSettings() = ExecuteResult.Completed(true)
     }
 
     // --- ui.input 三态映射(缺陷核心) ---
@@ -98,6 +102,19 @@ class MutatingActionHandlerTest {
             ActionType.UI_TAP,
         )
         assertEquals(ErrorCode.OK, result.getString("status"))
+    }
+
+    @Test
+    fun systemNavigationDispatchesWithoutSnapshot() {
+        for (type in listOf(
+            ActionType.UI_HOME,
+            ActionType.UI_RECENTS,
+            ActionType.UI_NOTIFICATIONS,
+            ActionType.UI_QUICK_SETTINGS,
+        )) {
+            val result = handler(FakeOps()).handle(action(type, snapshotId = null), type)
+            assertEquals(ErrorCode.OK, result.getString("status"))
+        }
     }
 
     @Test

@@ -27,6 +27,15 @@ object ActionValidator {
         }
 
         return when (type) {
+            ActionType.APP_LAUNCH -> {
+                val packageName = action.optString("packageName", "")
+                if (packageName.isBlank() || packageName.length > 255) ErrorCode.INVALID_ACTION else null
+            }
+            ActionType.UI_OBSERVE -> {
+                if (action.has("includeScreenshot") && action.opt("includeScreenshot") !is Boolean) {
+                    ErrorCode.INVALID_ACTION
+                } else null
+            }
             ActionType.UI_TAP -> {
                 if (!action.has("x") || !action.has("y")) ErrorCode.INVALID_ACTION else null
             }

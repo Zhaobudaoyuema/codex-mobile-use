@@ -16,20 +16,32 @@ class ActionType:
     """动作类型。P0 最小闭环集合。"""
 
     DEVICE_STATUS = "device.status"
+    DEVICE_APPS = "device.apps"
+    APP_LAUNCH = "app.launch"
     UI_OBSERVE = "ui.observe"
     UI_TAP = "ui.tap"
     UI_SWIPE = "ui.swipe"
     UI_INPUT = "ui.input"
     UI_BACK = "ui.back"
+    UI_HOME = "ui.home"
+    UI_RECENTS = "ui.recents"
+    UI_NOTIFICATIONS = "ui.notifications"
+    UI_QUICK_SETTINGS = "ui.quick_settings"
 
     ALL: frozenset[str] = frozenset(
         {
             DEVICE_STATUS,
+            DEVICE_APPS,
+            APP_LAUNCH,
             UI_OBSERVE,
             UI_TAP,
             UI_SWIPE,
             UI_INPUT,
             UI_BACK,
+            UI_HOME,
+            UI_RECENTS,
+            UI_NOTIFICATIONS,
+            UI_QUICK_SETTINGS,
         }
     )
 
@@ -37,7 +49,9 @@ class ActionType:
     # 设备端在执行动作时会重新解析节点,旧 ref 失效即返回 stale_ref。
     REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK})
 
-    MUTATING: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK})
+    MUTATING: frozenset[str] = frozenset(
+        {UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK, APP_LAUNCH, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS}
+    )
 
     @staticmethod
     def requires_snapshot(action_type: str) -> bool:
@@ -122,6 +136,16 @@ def validate_action(action: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[str, Any]:
+    if action_type == ActionType.APP_LAUNCH:
+        package_name = action.get("packageName")
+        if not isinstance(package_name, str) or not package_name.strip() or len(package_name) > 255:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "app.launch requires packageName"}
+        return {}
+    if action_type == ActionType.UI_OBSERVE:
+        include_screenshot = action.get("includeScreenshot", True)
+        if not isinstance(include_screenshot, bool):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "includeScreenshot must be boolean"}
+        return {}
     if action_type == ActionType.UI_TAP:
         x = action.get("x")
         y = action.get("y")

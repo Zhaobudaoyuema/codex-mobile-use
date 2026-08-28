@@ -20,6 +20,18 @@ class ActionValidatorTest {
     @Test
     fun observeIsValid() {
         assertNull(ActionValidator.validate(action(ActionType.UI_OBSERVE)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_OBSERVE, "includeScreenshot" to false)))
+    }
+
+    @Test
+    fun appsLaunchAndSystemActionsAreValid() {
+        assertNull(ActionValidator.validate(action(ActionType.DEVICE_APPS)))
+        assertNull(ActionValidator.validate(action(ActionType.APP_LAUNCH, "packageName" to "com.tencent.mm")))
+        assertEquals(ErrorCode.INVALID_ACTION, ActionValidator.validate(action(ActionType.APP_LAUNCH)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_HOME)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_RECENTS)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_NOTIFICATIONS)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_QUICK_SETTINGS)))
     }
 
     @Test

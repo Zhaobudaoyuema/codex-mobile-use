@@ -1,7 +1,9 @@
 package com.nami.mobileuse
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.view.accessibility.AccessibilityEvent
 import com.nami.mobileuse.core.ActionType
 import com.nami.mobileuse.core.ActionValidator
@@ -9,6 +11,7 @@ import com.nami.mobileuse.core.ErrorCode
 import com.nami.mobileuse.core.IdempotencyStore
 import com.nami.mobileuse.core.MutatingActionHandler
 import com.nami.mobileuse.core.PackageAllowlist
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -131,7 +134,9 @@ class MobileAccessibilityService : AccessibilityService() {
         val type = action.optString("type")
         val result = when (type) {
             ActionType.DEVICE_STATUS -> handleStatus()
-            ActionType.UI_OBSERVE -> handleObserve()
+            ActionType.DEVICE_APPS -> handleApps()
+            ActionType.APP_LAUNCH -> handleLaunch(action)
+            ActionType.UI_OBSERVE -> handleObserve(action)
             else -> handleMutating(action, type)
         }
 
@@ -154,16 +159,64 @@ class MobileAccessibilityService : AccessibilityService() {
         return ok
     }
 
-    private fun handleObserve(): JSONObject {
+    private fun handleObserve(action: JSONObject): JSONObject {
         val pkg = currentForegroundPackage() ?: ""
         if (!allowlist.isAllowed(pkg)) {
             return errorResultRaw(ErrorCode.NOT_ALLOWED, "package not allowlisted: $pkg", null)
         }
-        val obs = observer.observe(includeScreenshot = true)
+        val obs = observer.observe(includeScreenshot = action.optBoolean("includeScreenshot", true))
         currentSnapshotId = obs.optString("snapshotId")
         val ok = okResult()
         ok.put("result", obs)
         return ok
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleApps(): JSONObject {
+        val apps = packageManager.getInstalledApplications(0)
+        val rows = JSONArray()
+        var userAppCount = 0
+        var launchableCount = 0
+        for (info in apps.sortedBy { packageManager.getApplicationLabel(it).toString().lowercase() }) {
+            val isSystem = (info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+            val launchable = packageManager.getLaunchIntentForPackage(info.packageName) != null
+            if (!isSystem) userAppCount += 1
+            if (launchable) launchableCount += 1
+            rows.put(
+                JSONObject()
+                    .put("label", packageManager.getApplicationLabel(info).toString())
+                    .put("packageName", info.packageName)
+                    .put("system", isSystem)
+                    .put("launchable", launchable),
+            )
+        }
+        return okResult().put(
+            "result",
+            JSONObject()
+                .put("installedCount", apps.size)
+                .put("userAppCount", userAppCount)
+                .put("launchableCount", launchableCount)
+                .put("apps", rows),
+        )
+    }
+
+    private fun handleLaunch(action: JSONObject): JSONObject {
+        val packageName = action.optString("packageName", "")
+        if (!allowlist.isAllowed(packageName)) {
+            return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $packageName")
+        }
+        val intent = packageManager.getLaunchIntentForPackage(packageName)
+            ?: return errorResult(action, ErrorCode.EXEC_FAILED, "package is not launchable: $packageName")
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            okResult().put(
+                "result",
+                JSONObject().put("changed", true).put("packageName", packageName),
+            )
+        } catch (_: Throwable) {
+            errorResult(action, ErrorCode.EXEC_FAILED, "failed to launch package: $packageName")
+        }
     }
 
     private fun handleMutating(action: JSONObject, type: String): JSONObject {

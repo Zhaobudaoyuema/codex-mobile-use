@@ -63,6 +63,10 @@ class MutatingActionHandler(
             )
             ActionType.UI_INPUT -> mapInput(executor.inputText(action.optString("text", "")))
             ActionType.UI_BACK -> executor.back()
+            ActionType.UI_HOME -> executor.home()
+            ActionType.UI_RECENTS -> executor.recents()
+            ActionType.UI_NOTIFICATIONS -> executor.notifications()
+            ActionType.UI_QUICK_SETTINGS -> executor.quickSettings()
             else -> null
         }
     }

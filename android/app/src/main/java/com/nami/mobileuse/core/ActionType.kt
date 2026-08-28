@@ -6,13 +6,22 @@ package com.nami.mobileuse.core
  */
 object ActionType {
     const val DEVICE_STATUS = "device.status"
+    const val DEVICE_APPS = "device.apps"
+    const val APP_LAUNCH = "app.launch"
     const val UI_OBSERVE = "ui.observe"
     const val UI_TAP = "ui.tap"
     const val UI_SWIPE = "ui.swipe"
     const val UI_INPUT = "ui.input"
     const val UI_BACK = "ui.back"
+    const val UI_HOME = "ui.home"
+    const val UI_RECENTS = "ui.recents"
+    const val UI_NOTIFICATIONS = "ui.notifications"
+    const val UI_QUICK_SETTINGS = "ui.quick_settings"
 
-    val ALL = setOf(DEVICE_STATUS, UI_OBSERVE, UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK)
+    val ALL = setOf(
+        DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, UI_OBSERVE, UI_TAP, UI_SWIPE,
+        UI_INPUT, UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
+    )
     val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK)
 
     fun requiresSnapshot(type: String): Boolean = type in REQUIRES_SNAPSHOT

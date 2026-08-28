@@ -1,6 +1,6 @@
 ---
 name: nami-mobile-use
-description: 作为操作者，运行本 skill 自带的 mobile_operator.py，通过 nami-mobile-use Relay 向 Android 执行器下发 status/observe/tap/swipe/input/back 单步动作；默认服务端 http://127.0.0.1:8788。用于让 Agent 观察并操作手机上的普通 App。
+description: 作为操作者，运行本 skill 自带的 mobile_operator.py，通过 nami-mobile-use Relay 向 Android 执行器下发 status/observe/tap/swipe/input/back 单步动作。用于让 Agent 观察并操作手机上的普通 App。
 ---
 
 # 手机执行器操作者
@@ -15,13 +15,13 @@ description: 作为操作者，运行本 skill 自带的 mobile_operator.py，�
 
 ## 默认配置
 
-默认服务端（Relay）：
+操作者配置默认从以下本机文件读取：
 
 ```text
-http://127.0.0.1:8788
+~/.config/nami-mobile-use/operator.env
 ```
 
-可用 `NAMI_MOBILE_BASE_URL` 环境变量覆盖；需要鉴权时设 `NAMI_MOBILE_OPERATOR_TOKEN`。
+文件内含 `NAMI_MOBILE_BASE_URL` 和 `NAMI_MOBILE_OPERATOR_TOKEN`，权限必须是 `0600`。也可用同名环境变量覆盖。不得在输出中显示 token。
 
 ## 基本用法
 

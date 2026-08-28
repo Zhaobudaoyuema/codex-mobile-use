@@ -43,7 +43,7 @@ curl http://<relay-host>:8788/api/mobile/targets   # {"targets":[...]}
 
 ## 4. 连接 Relay(手机主动连)
 
-当前版本 Relay 地址写死在 APK 默认 `ws://127.0.0.1:8788`(仅本机调试)。真机需改 `MobileAccessibilityService.DEFAULT_RELAY_URL` 为 Relay 公网地址后重打包,或用 adb 设置偏好:
+当前交付 APK 默认连接已部署的公网 WSS Relay。Relay 地址仍可通过 `nami_mobile_use` SharedPreferences 的 `relay_url` 覆盖；后续应在 App UI 中提供该配置项。
 
 ```bash
 adb shell am start -n com.nami.mobileuse/.MainActivity

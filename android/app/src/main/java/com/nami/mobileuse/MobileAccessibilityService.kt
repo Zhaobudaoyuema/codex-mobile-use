@@ -28,7 +28,7 @@ class MobileAccessibilityService : AccessibilityService() {
         const val KEY_DEVICE_ID = "device_id"
         const val KEY_DEVICE_KEY = "device_key"
         const val KEY_ALLOWLIST = "allowlist"
-        const val DEFAULT_RELAY_URL = "ws://127.0.0.1:8788"
+        const val DEFAULT_RELAY_URL = "wss://relay.example.com/your-private-route"
     }
 
     private lateinit var prefs: SharedPreferences

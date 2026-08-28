@@ -8,11 +8,38 @@ import json
 import os
 import sys
 import uuid
+from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-DEFAULT_BASE_URL = os.environ.get("NAMI_MOBILE_BASE_URL", "http://127.0.0.1:8788")
+USER_CONFIG_PATH = Path(
+    os.environ.get(
+        "NAMI_MOBILE_CONFIG",
+        "~/.config/nami-mobile-use/operator.env",
+    )
+).expanduser()
+
+
+def _load_user_config():
+    """Read the local operator endpoint/token without changing process-wide environment."""
+    try:
+        lines = USER_CONFIG_PATH.read_text(encoding="utf-8").splitlines()
+    except (FileNotFoundError, OSError):
+        return {}
+    config = {}
+    for line in lines:
+        key, separator, value = line.strip().partition("=")
+        if separator and key in {"NAMI_MOBILE_BASE_URL", "NAMI_MOBILE_OPERATOR_TOKEN"}:
+            config[key] = value
+    return config
+
+
+USER_CONFIG = _load_user_config()
+DEFAULT_BASE_URL = os.environ.get(
+    "NAMI_MOBILE_BASE_URL",
+    USER_CONFIG.get("NAMI_MOBILE_BASE_URL", "http://127.0.0.1:8788"),
+)
 
 
 def request_json(method, path, body=None, timeout=30, token=None):
@@ -45,7 +72,7 @@ def base_url_from_env():
 
 
 def operator_token():
-    return os.environ.get("NAMI_MOBILE_OPERATOR_TOKEN")
+    return os.environ.get("NAMI_MOBILE_OPERATOR_TOKEN") or USER_CONFIG.get("NAMI_MOBILE_OPERATOR_TOKEN")
 
 
 def print_json(value):

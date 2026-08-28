@@ -7,11 +7,13 @@ description: 作为操作者，运行本 skill 自带的 mobile_operator.py，�
 
 这个 skill 的核心逻辑在同目录的 `mobile_operator.py` 里。你不需要手写 `curl`。
 
-通过 Relay 中转站向 Android 执行器 APK 下发**单步动作**，观察手机当前状态并执行受控操作：
+通过 Relay 中转站向 Android 执行器 APK 下发**单步动作**，观察手机当前状态并执行操作：
 
 - 查看全部设备 / 单个设备在线状态
 - 观察当前页面（脱敏节点树 + 截图 + snapshotId）
 - 单步 tap / swipe / input / back
+- 枚举已安装 App，按 package 启动 App
+- Home / 最近任务 / 通知栏 / 快捷设置
 
 ## 默认配置
 
@@ -28,11 +30,18 @@ description: 作为操作者，运行本 skill 自带的 mobile_operator.py，�
 ```text
 python <skill目录>/mobile_operator.py list
 python <skill目录>/mobile_operator.py status <device_id>
+python <skill目录>/mobile_operator.py apps <device_id>
+python <skill目录>/mobile_operator.py launch <device_id> <package_name>
 python <skill目录>/mobile_operator.py observe <device_id>
+python <skill目录>/mobile_operator.py observe <device_id> --no-screenshot
 python <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap>
 python <skill目录>/mobile_operator.py swipe <device_id> <sx> <sy> <ex> <ey> --snapshot-id <snap>
 python <skill目录>/mobile_operator.py input <device_id> "要输入的内容" --snapshot-id <snap>
 python <skill目录>/mobile_operator.py back <device_id> --snapshot-id <snap>
+python <skill目录>/mobile_operator.py home <device_id>
+python <skill目录>/mobile_operator.py recents <device_id>
+python <skill目录>/mobile_operator.py notifications <device_id>
+python <skill目录>/mobile_operator.py quick-settings <device_id>
 ```
 
 ## 典型工作流（observe → act → verify）

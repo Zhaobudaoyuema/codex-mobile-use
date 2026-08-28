@@ -19,6 +19,34 @@ def test_build_action_observe():
     at, fields = _build_action(args)
     assert at == "ui.observe"
     assert fields["timeout"] == 20
+    assert fields["includeScreenshot"] is True
+
+
+def test_build_action_observe_without_screenshot():
+    args = _parse(["observe", "dev-1", "--no-screenshot"])
+    at, fields = _build_action(args)
+    assert at == "ui.observe"
+    assert fields["includeScreenshot"] is False
+
+
+def test_build_device_apps_and_launch():
+    at, fields = _build_action(_parse(["apps", "dev-1"]))
+    assert at == "device.apps"
+    at, fields = _build_action(_parse(["launch", "dev-1", "com.tencent.mm"]))
+    assert at == "app.launch"
+    assert fields["packageName"] == "com.tencent.mm"
+
+
+def test_build_system_navigation_actions():
+    for command, expected in (
+        ("home", "ui.home"),
+        ("recents", "ui.recents"),
+        ("notifications", "ui.notifications"),
+        ("quick-settings", "ui.quick_settings"),
+    ):
+        at, fields = _build_action(_parse([command, "dev-1"]))
+        assert at == expected
+        assert "snapshotId" not in fields
 
 
 def test_build_action_tap_requires_snapshot():

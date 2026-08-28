@@ -27,4 +27,8 @@ interface ActionOps {
     fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): ExecuteResult
     fun inputText(text: String): InputResult
     fun back(): ExecuteResult
+    fun home(): ExecuteResult
+    fun recents(): ExecuteResult
+    fun notifications(): ExecuteResult
+    fun quickSettings(): ExecuteResult
 }

@@ -114,9 +114,21 @@ def dispatch(args):
 def _build_action(args):
     """根据子命令返回 (action_type, fields)。input 的 text 不入日志。"""
     if args.command_name == "observe":
-        return "ui.observe", {"timeout": args.timeout}
+        return "ui.observe", {"timeout": args.timeout, "includeScreenshot": not args.no_screenshot}
+    if args.command_name == "apps":
+        return "device.apps", {"timeout": args.timeout}
+    if args.command_name == "launch":
+        return "app.launch", {"timeout": args.timeout, "packageName": args.package_name}
     if args.command_name == "back":
         return "ui.back", {"timeout": args.timeout, "snapshotId": args.snapshot_id}
+    if args.command_name == "home":
+        return "ui.home", {"timeout": args.timeout}
+    if args.command_name == "recents":
+        return "ui.recents", {"timeout": args.timeout}
+    if args.command_name == "notifications":
+        return "ui.notifications", {"timeout": args.timeout}
+    if args.command_name == "quick-settings":
+        return "ui.quick_settings", {"timeout": args.timeout}
     if args.command_name == "tap":
         return "ui.tap", {
             "timeout": args.timeout,
@@ -160,11 +172,31 @@ def build_parser():
     observe = sub.add_parser("observe", help="dump sanitized node tree + screenshot")
     observe.add_argument("target_id")
     observe.add_argument("--timeout", type=float, default=15)
+    observe.add_argument("--no-screenshot", action="store_true", help="return node tree only")
+
+    apps = sub.add_parser("apps", help="list installed and launchable apps")
+    apps.add_argument("target_id")
+    apps.add_argument("--timeout", type=float, default=15)
+
+    launch = sub.add_parser("launch", help="launch an app by package name")
+    launch.add_argument("target_id")
+    launch.add_argument("package_name")
+    launch.add_argument("--timeout", type=float, default=10)
 
     back = sub.add_parser("back", help="press back")
     back.add_argument("target_id")
     back.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(back)
+
+    for name, help_text in (
+        ("home", "go to Home"),
+        ("recents", "open recent apps"),
+        ("notifications", "open notification shade"),
+        ("quick-settings", "open quick settings"),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("target_id")
+        command.add_argument("--timeout", type=float, default=10)
 
     tap = sub.add_parser("tap", help="tap at screen coordinates")
     tap.add_argument("target_id")
@@ -200,7 +232,10 @@ def main():
         return list_devices(args)
     if args.command_name == "status":
         return device_status(args)
-    if args.command_name in {"observe", "tap", "swipe", "input", "back"}:
+    if args.command_name in {
+        "apps", "launch", "observe", "tap", "swipe", "input", "back",
+        "home", "recents", "notifications", "quick-settings",
+    }:
         return dispatch(args)
     parser.error("unknown command")
     return 2

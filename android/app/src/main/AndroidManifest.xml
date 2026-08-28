@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 仅网络权限:连接 Relay。不申请短信/通话/联系人/相机/文件等无关权限。 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 个人侧载执行器:用于 device.apps 枚举并启动任意已安装 App。 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <application
         android:allowBackup="false"

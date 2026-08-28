@@ -38,10 +38,26 @@ class ActionExecutor(private val service: AccessibilityService) : ActionOps {
     }
 
     override fun back(): ExecuteResult {
-        return if (service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) {
+        return performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK, "BACK")
+    }
+
+    override fun home(): ExecuteResult =
+        performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME, "HOME")
+
+    override fun recents(): ExecuteResult =
+        performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS, "RECENTS")
+
+    override fun notifications(): ExecuteResult =
+        performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "NOTIFICATIONS")
+
+    override fun quickSettings(): ExecuteResult =
+        performGlobalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "QUICK_SETTINGS")
+
+    private fun performGlobalAction(action: Int, name: String): ExecuteResult {
+        return if (service.performGlobalAction(action)) {
             ExecuteResult.Completed(changed = true)
         } else {
-            ExecuteResult.Failed("exec_failed", "performGlobalAction(BACK) returned false")
+            ExecuteResult.Failed("exec_failed", "performGlobalAction($name) returned false")
         }
     }
 

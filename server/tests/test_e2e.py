@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,14 @@ class _Server:
 
     def start(self):
         self.thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.server.started:
+                return
+            if not self.thread.is_alive():
+                break
+            time.sleep(0.01)
+        raise RuntimeError("uvicorn test server did not become ready")
 
     def stop(self):
         self.server.should_exit = True
@@ -63,7 +72,14 @@ def test_e2e_roundtrip():
                 if wire["type"] != "action":
                     continue
                 action = wire["action"]
-                if action["type"] == "ui.observe":
+                if action["type"] == "device.apps":
+                    result = {
+                        "installedCount": 2,
+                        "userAppCount": 1,
+                        "launchableCount": 1,
+                        "apps": [{"label": "Settings", "packageName": "com.android.settings"}],
+                    }
+                elif action["type"] == "ui.observe":
                     result = {
                         "snapshotId": "snap-e2e",
                         "package": "com.android.settings",
@@ -103,6 +119,16 @@ def test_e2e_roundtrip():
         code, out, _ = await asyncio.to_thread(run_cli, "observe", "dev-e2e")
         assert code == 0, out
         assert '"snapshotId": "snap-e2e"' in out
+
+        code, out, _ = await asyncio.to_thread(run_cli, "apps", "dev-e2e")
+        assert code == 0, out
+        assert '"installedCount": 2' in out
+
+        code, out, _ = await asyncio.to_thread(run_cli, "launch", "dev-e2e", "com.android.settings")
+        assert code == 0, out
+
+        code, out, _ = await asyncio.to_thread(run_cli, "home", "dev-e2e")
+        assert code == 0, out
 
         code, out, _ = await asyncio.to_thread(
             run_cli, "tap", "dev-e2e", "100", "200", "--snapshot-id", "snap-e2e"

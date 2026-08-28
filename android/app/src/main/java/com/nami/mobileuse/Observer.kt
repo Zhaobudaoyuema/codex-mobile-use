@@ -20,6 +20,7 @@ import java.util.UUID
 class Observer(private val service: AccessibilityService) {
 
     fun observe(includeScreenshot: Boolean = true): JSONObject {
+        nodesVisited = 0
         val result = JSONObject()
         result.put("snapshotId", "snap-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16))
         result.put("package", currentPackage() ?: "")
@@ -31,9 +32,12 @@ class Observer(private val service: AccessibilityService) {
 
         val nodes = JSONArray()
         for (root in windowRoots()) {
+            if (nodesVisited >= MAX_NODES) break
             nodes.put(Redaction.redactTree(buildNode(root, 0)))
         }
         result.put("nodes", nodes)
+        result.put("nodeCount", nodesVisited)
+        result.put("truncated", nodesVisited >= MAX_NODES)
 
         if (includeScreenshot) {
             val shot = ScreenshotProvider.capture(service)
@@ -98,8 +102,10 @@ class Observer(private val service: AccessibilityService) {
         )
 
         val children = JSONArray()
-        if (depth < MAX_DEPTH) {
+        nodesVisited += 1
+        if (depth < MAX_DEPTH && nodesVisited < MAX_NODES) {
             for (i in 0 until info.childCount) {
+                if (nodesVisited >= MAX_NODES) break
                 val child = info.getChild(i) ?: continue
                 children.put(buildNode(child, depth + 1))
             }
@@ -122,5 +128,8 @@ class Observer(private val service: AccessibilityService) {
 
     companion object {
         private const val MAX_DEPTH = 60
+        private const val MAX_NODES = 2000
     }
+
+    private var nodesVisited = 0
 }

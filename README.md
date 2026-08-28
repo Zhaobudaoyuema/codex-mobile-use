@@ -17,12 +17,12 @@ Android Executor APK(AccessibilityService + API30 截图 + 手势)
 | 产物 | 位置 | 说明 |
 |---|---|---|
 | Relay 中转站 | `server/` | 独立 FastAPI 服务,复用 ClawSocial remote-command 内存 relay 语义、负载换成动作协议,剥离社交与 DB |
-| Android 执行器 | `android/` | 无障碍 + API30 内存截图(不落盘)+ tap/swipe/back(等 GestureResultCallback)+ 主动连 Relay |
-| 操作者 CLI/Skill | `cli/` | Python CLI + SKILL.md,下发 status/observe/tap/swipe/input/back |
+| Android 执行器 | `android/` | 无障碍 + 应用枚举/启动 + API30 内存截图 + 手势 + 系统导航 + 主动连 Relay |
+| 操作者 CLI/Skill | `cli/` | Python CLI + SKILL.md,下发 apps/launch/observe/tap/swipe/input/back/home 等单步动作 |
 
 ## 通用动作协议(`protocol/`)
 
-P0 最小集合:`device.status`、`ui.observe`、`ui.tap`、`ui.swipe`、`ui.input`、`ui.back`。每个动作携带 `actionId`/`sessionId`/`timeout`/`snapshotId`;返回统一 `status` + `error`(仅失败)+ `result` + 动作后 `snapshot`。错误模型用稳定 `code` 字符串(`stale_ref`/`flag_secure`/`not_allowed`/`timeout` 等)。Python 版 `protocol/protocol.py` 是真源;Android 以 Kotlin `com.nami.mobileuse.core` 手写等价逻辑。
+动作集合:`device.status`、`device.apps`、`app.launch`、`ui.observe`、`ui.tap`、`ui.swipe`、`ui.input`、`ui.back`、`ui.home`、`ui.recents`、`ui.notifications`、`ui.quick_settings`。每个动作携带 `actionId`/`sessionId`/`timeout`;依赖当前页面的动作还携带 `snapshotId`。
 
 ## 安全门
 
@@ -55,9 +55,13 @@ cd android && ./build-apk.sh
 ```bash
 python cli/mobile_operator.py --base-url http://<relay-host>:8788 list
 python cli/mobile_operator.py status <device_id>
+python cli/mobile_operator.py apps <device_id>
+python cli/mobile_operator.py launch <device_id> com.tencent.mm
 python cli/mobile_operator.py observe <device_id>
+python cli/mobile_operator.py observe <device_id> --no-screenshot
 python cli/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap>
 python cli/mobile_operator.py back <device_id> --snapshot-id <snap>
+python cli/mobile_operator.py home <device_id>
 ```
 
 真机安装、无障碍授权、allowlist 配置、Relay 连接见 `docs/INSTALL.md`。

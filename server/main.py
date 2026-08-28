@@ -8,9 +8,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .relay import MobileRelay, RelayError
@@ -43,6 +45,18 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+@app.get("/updates/{filename}")
+async def mobile_update_file(filename: str):
+    if not filename or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in filename):
+        raise HTTPException(status_code=404, detail="update_not_found")
+    update_dir = Path(os.getenv("NAMI_MOBILE_UPDATE_DIR", "/opt/nami-mobile-use-relay/updates"))
+    path = update_dir / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="update_not_found")
+    media_type = "application/vnd.android.package-archive" if filename.endswith(".apk") else "application/json"
+    return FileResponse(path, media_type=media_type, filename=None)
 
 
 def _relay_from_request(request: Request) -> MobileRelay:

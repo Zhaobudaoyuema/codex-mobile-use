@@ -35,6 +35,8 @@ Android Executor APK(AccessibilityService + API30 截图 + 手势)
 
 ## 快速开始
 
+App 内置自托管 OTA:从 Relay 获取 `updates/latest.json`,下载 APK 后校验 SHA-256、包名与签名证书,最后调起 Android 系统安装器覆盖升级。无 Root 模式下仍需用户点击确认安装。
+
 ### 1. Relay
 
 ```bash

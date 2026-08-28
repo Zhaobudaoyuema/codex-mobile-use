@@ -32,4 +32,19 @@
         android:layout_height="wrap_content"
         android:text="开启无障碍服务" />
 
+    <TextView
+        android:id="@+id/update_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="20dp"
+        android:paddingBottom="8dp"
+        android:text="当前版本:0.3.0"
+        android:textSize="14sp" />
+
+    <Button
+        android:id="@+id/check_update"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="检查更新" />
+
 </LinearLayout>

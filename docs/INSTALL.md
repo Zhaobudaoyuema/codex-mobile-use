@@ -90,3 +90,15 @@ python cli/mobile_operator.py input <device_id> "文本" --snapshot-id <snap>
 - 遇到 `stale_ref`:重新 `observe` 再动作。
 - 遇到 `flag_secure`:该页面(如支付/登录安全键盘)禁止截屏,属预期,不支持自动化。
 - 遇到 `accessibility_disabled`:手机端无障碍未开启。
+
+## 8. App 内覆盖升级
+
+v0.3.0 起首页提供「检查更新」:
+
+1. 从 ClawSocial Relay 读取 `updates/latest.json`;
+2. 仅接受更高的 `versionCode` 和 HTTPS APK URL;
+3. 下载到 App 缓存,校验 SHA-256、`com.nami.mobileuse` 包名和当前签名证书;
+4. 首次需在系统页面允许 Nami Mobile Use 安装未知应用;
+5. 在系统安装器点击「更新」,保留 App 数据和 deviceId。
+
+非 Root 普通 App 无法绕过系统安装确认。后续发布必须继续使用相同签名证书,并递增 `versionCode`。

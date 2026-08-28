@@ -12,6 +12,7 @@ import android.app.Activity
  * 无障碍开启由系统强制要求用户手动操作,App 无法自动完成。
  */
 class MainActivity : Activity() {
+    private lateinit var updateManager: UpdateManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -20,11 +21,18 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.open_accessibility).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
+        val updateStatus = findViewById<TextView>(R.id.update_status)
+        updateStatus.text = "当前版本:${packageManager.getPackageInfo(packageName, 0).versionName}"
+        updateManager = UpdateManager(this) { message -> updateStatus.text = message }
+        findViewById<Button>(R.id.check_update).setOnClickListener {
+            updateManager.checkAndInstall()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         refresh()
+        if (::updateManager.isInitialized) updateManager.resumePendingInstall()
     }
 
     private fun refresh() {

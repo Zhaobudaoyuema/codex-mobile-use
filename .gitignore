@@ -14,3 +14,4 @@ __pycache__/
 
 # 内部交付物/临时
 .multica-contracts/
+dist/*.apk

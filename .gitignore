@@ -1,4 +1,5 @@
 # Gradle / Android
+.DS_Store
 .gradle/
 build/
 android/app/build/

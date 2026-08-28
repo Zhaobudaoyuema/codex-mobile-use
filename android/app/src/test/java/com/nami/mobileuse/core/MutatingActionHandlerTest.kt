@@ -108,7 +108,7 @@ class MutatingActionHandlerTest {
 
     @Test
     fun notAllowedRejectedBeforeDispatch() {
-        val result = handler(FakeOps(), allowed = emptySet())
+        val result = handler(FakeOps(), allowed = setOf("com.other"))
             .handle(action(ActionType.UI_TAP, "x" to 10.0, "y" to 20.0), ActionType.UI_TAP)
         assertEquals(ErrorCode.NOT_ALLOWED, errorCode(result))
     }

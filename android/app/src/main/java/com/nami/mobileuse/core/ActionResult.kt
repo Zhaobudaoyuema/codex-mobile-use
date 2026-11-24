@@ -24,8 +24,11 @@ sealed class InputResult {
  */
 interface ActionOps {
     fun tap(x: Float, y: Float): ExecuteResult
+    fun longPress(x: Float, y: Float, durationMs: Long): ExecuteResult
     fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): ExecuteResult
     fun inputText(text: String): InputResult
+    fun clipboardSet(text: String): ExecuteResult
+    fun clipboardClear(): ExecuteResult
     fun back(): ExecuteResult
     fun home(): ExecuteResult
     fun recents(): ExecuteResult

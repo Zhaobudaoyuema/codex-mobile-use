@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f8ff">
+  <meta name="description" content="下载 Nami Mobile Use Android App 与 Agent Skill。">
+  <title>Nami Mobile Use · 下载</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --sky: #f4f8ff;
+      --paper: #ffffff;
+      --ink: #18243a;
+      --muted: #68758c;
+      --blue: #3478f6;
+      --blue-dark: #2057b8;
+      --blue-soft: #e4eeff;
+      --mint: #19875e;
+      --line: #dce4ef;
+      --shadow: 0 18px 50px rgba(36, 73, 135, .10);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--sky);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; }
+
+    .page {
+      width: min(1040px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 34px 0 68px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 760;
+      letter-spacing: -.02em;
+    }
+
+    .mark {
+      display: grid;
+      width: 42px;
+      height: 42px;
+      place-items: center;
+      border-radius: 50%;
+      background: var(--blue);
+      color: white;
+      font-size: 20px;
+    }
+
+    .version {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .hero {
+      padding: 92px 0 58px;
+    }
+
+    h1 {
+      max-width: 760px;
+      margin: 0;
+      font-size: clamp(44px, 7vw, 76px);
+      line-height: 1.05;
+      letter-spacing: -.06em;
+    }
+
+    .lead {
+      max-width: 620px;
+      margin: 24px 0 0;
+      color: var(--muted);
+      font-size: clamp(17px, 2vw, 21px);
+      line-height: 1.65;
+    }
+
+    .pairing {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      margin-top: 54px;
+    }
+
+    .endpoint {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-weight: 700;
+    }
+
+    .endpoint:last-child { justify-content: flex-end; }
+
+    .endpoint-icon {
+      display: grid;
+      width: 48px;
+      height: 48px;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 15px;
+      background: var(--paper);
+      color: var(--blue-dark);
+      font-size: 14px;
+      box-shadow: 0 8px 24px rgba(36, 73, 135, .08);
+    }
+
+    .rail {
+      display: flex;
+      width: min(34vw, 330px);
+      align-items: center;
+      gap: 10px;
+      margin: 0 24px;
+      color: var(--blue-dark);
+      font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+    }
+
+    .rail::before,
+    .rail::after {
+      height: 1px;
+      flex: 1;
+      background: var(--blue);
+      content: "";
+    }
+
+    .downloads {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+
+    .download {
+      display: flex;
+      min-height: 300px;
+      flex-direction: column;
+      padding: 30px;
+      border: 1px solid var(--line);
+      border-radius: 28px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+
+    .download-number {
+      color: var(--blue);
+      font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .download h2 {
+      margin: 22px 0 8px;
+      font-size: 28px;
+      letter-spacing: -.035em;
+    }
+
+    .download p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+
+    .button {
+      display: flex;
+      min-height: 54px;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: auto;
+      padding: 0 18px;
+      border-radius: 16px;
+      background: var(--blue);
+      color: white;
+      font-weight: 700;
+      text-decoration: none;
+      transition: transform .18s ease, background .18s ease;
+    }
+
+    .button.secondary {
+      background: var(--blue-soft);
+      color: var(--blue-dark);
+    }
+
+    .button:hover {
+      background: var(--blue-dark);
+      transform: translateY(-2px);
+    }
+
+    .button.secondary:hover { color: white; }
+
+    .button:focus-visible,
+    summary:focus-visible {
+      outline: 3px solid rgba(52, 120, 246, .35);
+      outline-offset: 3px;
+    }
+
+    details {
+      margin-top: 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    summary { cursor: pointer; }
+
+    code {
+      overflow-wrap: anywhere;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .setup {
+      padding: 76px 0 34px;
+    }
+
+    .setup h2 {
+      margin: 0 0 28px;
+      font-size: 32px;
+      letter-spacing: -.04em;
+    }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      border-top: 1px solid var(--line);
+    }
+
+    .step {
+      padding: 24px 28px 10px 0;
+    }
+
+    .step + .step {
+      padding-left: 28px;
+      border-left: 1px solid var(--line);
+    }
+
+    .step b {
+      display: block;
+      margin-bottom: 9px;
+      font-size: 17px;
+    }
+
+    .step span {
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .note {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      margin-top: 48px;
+      padding-top: 22px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .note-dot {
+      width: 8px;
+      height: 8px;
+      flex: 0 0 auto;
+      margin-top: 6px;
+      border-radius: 50%;
+      background: var(--mint);
+    }
+
+    @media (max-width: 700px) {
+      .page { width: min(100% - 28px, 560px); padding-top: 20px; }
+      .hero { padding: 64px 0 42px; }
+      h1 { font-size: clamp(42px, 14vw, 60px); }
+      .pairing { margin-top: 40px; }
+      .endpoint { gap: 8px; font-size: 13px; }
+      .endpoint-icon { width: 42px; height: 42px; border-radius: 13px; }
+      .rail { width: auto; margin: 0 8px; }
+      .rail::before, .rail::after { display: none; }
+      .downloads { grid-template-columns: 1fr; }
+      .download { min-height: 268px; padding: 24px; border-radius: 22px; }
+      .setup { padding-top: 58px; }
+      .steps { grid-template-columns: 1fr; }
+      .step { padding: 20px 0; }
+      .step + .step { padding-left: 0; border-top: 1px solid var(--line); border-left: 0; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .button { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header>
+      <div class="brand"><span class="mark">N</span><span>Nami Mobile Use</span></div>
+      <span class="version">v0.5.8</span>
+    </header>
+
+    <section class="hero" aria-labelledby="title">
+      <h1 id="title">让 Agent 操作你的 Android 手机</h1>
+      <p class="lead">手机安装 App，Agent 安装 Skill。两边通过同一个设备码连接。</p>
+
+      <div class="pairing" aria-label="Android App 通过设备码连接 Agent Skill">
+        <div class="endpoint"><span class="endpoint-icon">APP</span><span>Android 手机</span></div>
+        <div class="rail">设备码</div>
+        <div class="endpoint"><span>Agent</span><span class="endpoint-icon">SKILL</span></div>
+      </div>
+    </section>
+
+    <section class="downloads" aria-label="下载">
+      <article class="download">
+        <span class="download-number">01 · ANDROID</span>
+        <h2>手机端 App</h2>
+        <p>安装后打开 App，完成两步授权并复制设备码。</p>
+        <a class="button" href="https://ns.chat.360.cn/zhaomi-so/client-up/9ef2c3505eb2e846a9310e9964c04c21fc98c368/nami-mobile-use-0.5.8.apk" download>
+          <span>下载 APK</span><span>6.2 MB ↓</span>
+        </a>
+        <details>
+          <summary>查看 SHA-256</summary>
+          <code>4180db251e4ea2fd2cd8f27d05eae4b36f2ef4495bf207d37dbe90f9cdc595e5</code>
+        </details>
+      </article>
+
+      <article class="download">
+        <span class="download-number">02 · AGENT</span>
+        <h2>Agent Skill</h2>
+        <p>适用于 Codex 与 Claude Code。服务 Token 请向管理员单独获取。</p>
+        <a class="button secondary" href="https://ns.chat.360.cn/zhaomi-so/client-up/059d5a960abaa1b8ea4cbe14a02ead723b0132a0/nami-mobile-use-skill-0.5.8.zip" download>
+          <span>下载 Skill</span><span>17 KB ↓</span>
+        </a>
+        <details>
+          <summary>查看 SHA-256</summary>
+          <code>11ef67cc46fa5702bea78943becb862022324aa9d237fa998c83ac863eab34a3</code>
+        </details>
+      </article>
+    </section>
+
+    <section class="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">三步开始</h2>
+      <div class="steps">
+        <div class="step"><b>1. 安装手机端</b><span>打开 App，按页面提示完成授权。</span></div>
+        <div class="step"><b>2. 安装 Skill</b><span>解压到 Agent 的 skills 目录，按包内说明配置 Token。</span></div>
+        <div class="step"><b>3. 使用设备码</b><span>把 App 首页的设备码交给 Agent，即可找到这台手机。</span></div>
+      </div>
+    </section>
+
+    <footer class="note">
+      <span class="note-dot" aria-hidden="true"></span>
+      <span>无障碍权限只用于查看页面和执行明确授权的操作；短信、通讯录和相册权限均不需要。</span>
+    </footer>
+  </main>
+</body>
+</html>

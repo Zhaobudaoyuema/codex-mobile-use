@@ -7,12 +7,16 @@ android {
     namespace = "com.nami.mobileuse"
     compileSdk = 34
 
+    buildFeatures {
+        aidl = true
+    }
+
     defaultConfig {
         applicationId = "com.nami.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 20
+        versionName = "0.8.0"
     }
 
     buildTypes {
@@ -38,4 +42,6 @@ dependencies {
     // JVM 单测环境无 Android 内置 org.json,单独提供。
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // 仅 JVM 假 TLS 设备测试；不进入正式 APK。
+    testImplementation("org.conscrypt:conscrypt-openjdk-uber:2.7.0")
 }

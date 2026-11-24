@@ -2,12 +2,17 @@ package com.nami.mobileuse
 
 import android.os.Handler
 import android.os.Looper
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -17,6 +22,12 @@ import java.util.concurrent.TimeUnit
 class RelayClient(
     private val service: MobileAccessibilityService,
 ) {
+    enum class ConnectionState {
+        CONNECTING,
+        CONNECTED,
+        AUTHORIZATION_REQUIRED,
+    }
+
     private val client = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
@@ -24,12 +35,21 @@ class RelayClient(
     private val handler = Handler(Looper.getMainLooper())
     private var ws: WebSocket? = null
     private var reconnectScheduled = false
+    private var reauthorizationInFlight = false
+    private val reconnectRunnable = Runnable {
+        reconnectScheduled = false
+        connect()
+    }
 
     @Volatile
-    var connected = false
+    var connectionState = ConnectionState.CONNECTING
         private set
 
+    val connected: Boolean
+        get() = connectionState == ConnectionState.CONNECTED
+
     fun connect() {
+        if (!service.relayEnabled() || ws != null) return
         val url = service.relayUrl()
         if (url.isBlank()) return
         val deviceId = service.deviceId()
@@ -41,8 +61,65 @@ class RelayClient(
     }
 
     fun disconnect() {
-        ws?.close(1000, "bye")
+        handler.removeCallbacks(reconnectRunnable)
+        reconnectScheduled = false
+        connectionState = ConnectionState.CONNECTING
+        val socket = ws
         ws = null
+        socket?.close(1000, "user disconnected")
+    }
+
+    fun reauthorize() {
+        if (reauthorizationInFlight) return
+        handler.removeCallbacks(reconnectRunnable)
+        reconnectScheduled = false
+        val socket = ws
+        ws = null
+        socket?.cancel()
+        val previousKey = service.deviceKey()
+        connectionState = ConnectionState.CONNECTING
+        reauthorizationInFlight = true
+
+        val body = JSONObject()
+            .put("target_id", service.deviceId())
+            .put("previous_device_key", previousKey)
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url(registrationUrl(service.relayUrl()))
+            .post(body)
+            .build()
+        client.newCall(request).enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    finishReauthorization(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        val deviceKey = if (it.isSuccessful) {
+                            runCatching { JSONObject(it.body?.string().orEmpty()).optString("device_key") }
+                                .getOrDefault("")
+                        } else {
+                            ""
+                        }
+                        finishReauthorization(deviceKey.ifBlank { null })
+                    }
+                }
+            },
+        )
+    }
+
+    private fun finishReauthorization(deviceKey: String?) {
+        handler.post {
+            reauthorizationInFlight = false
+            if (deviceKey == null) {
+                connectionState = ConnectionState.AUTHORIZATION_REQUIRED
+                return@post
+            }
+            service.onRegistered(deviceKey)
+            connect()
+        }
     }
 
     fun send(obj: JSONObject) {
@@ -51,17 +128,26 @@ class RelayClient(
 
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            connected = true
+            if (webSocket !== ws) return
+            connectionState = ConnectionState.CONNECTED
             reconnectScheduled = false
             service.onConnected()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (webSocket !== ws) return
             try {
                 val obj = JSONObject(text)
                 when (obj.optString("type")) {
                     "registered" -> service.onRegistered(obj.optString("device_key", ""))
-                    "action" -> service.onAction(obj.optString("request_id", ""), obj.optJSONObject("action"))
+                    "action" -> {
+                        val requestId = obj.optString("request_id", "")
+                        try {
+                            service.onAction(requestId, obj.optJSONObject("action"))
+                        } catch (_: Throwable) {
+                            sendExecutorFailure(requestId)
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // 非法消息静默忽略,不入日志。
@@ -69,23 +155,72 @@ class RelayClient(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            connected = false
+            if (webSocket !== ws) return
+            ws = null
+            if (requiresAuthorization(response?.code, null, service.deviceKey().isNotBlank())) {
+                connectionState = ConnectionState.AUTHORIZATION_REQUIRED
+                return
+            }
+            connectionState = ConnectionState.CONNECTING
             scheduleReconnect()
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            connected = false
+            if (webSocket !== ws) return
+            ws = null
+            if (requiresAuthorization(null, reason, service.deviceKey().isNotBlank())) {
+                connectionState = ConnectionState.AUTHORIZATION_REQUIRED
+                return
+            }
+            connectionState = ConnectionState.CONNECTING
             scheduleReconnect()
         }
     }
 
     private fun scheduleReconnect() {
-        if (reconnectScheduled) return
+        if (!service.relayEnabled() || reconnectScheduled) return
         reconnectScheduled = true
-        handler.postDelayed({ run { reconnectScheduled = false; connect() } }, RECONNECT_DELAY_MS)
+        handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
+    }
+
+    private fun sendExecutorFailure(requestId: String) {
+        if (requestId.isBlank()) return
+        send(
+            JSONObject()
+                .put("type", "result")
+                .put("request_id", requestId)
+                .put("status", "error")
+                .put(
+                    "error",
+                    JSONObject()
+                        .put("code", "internal")
+                        .put("message", "executor_failed"),
+                ),
+        )
     }
 
     companion object {
         private const val RECONNECT_DELAY_MS = 5000L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        internal fun registrationUrl(relayUrl: String): String {
+            val httpBase = when {
+                relayUrl.startsWith("wss://") -> "https://${relayUrl.removePrefix("wss://")}"
+                relayUrl.startsWith("ws://") -> "http://${relayUrl.removePrefix("ws://")}"
+                else -> relayUrl
+            }
+            return "${httpBase.trimEnd('/')}/api/mobile/devices/register"
+        }
+
+        internal fun requiresAuthorization(
+            httpStatus: Int?,
+            closeReason: String?,
+            hasStoredKey: Boolean,
+        ): Boolean {
+            if (!hasStoredKey) return false
+            return httpStatus == 403 ||
+                closeReason == "target_expired" ||
+                closeReason == "invalid_device_key"
+        }
     }
 }

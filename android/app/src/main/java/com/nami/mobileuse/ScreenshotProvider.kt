@@ -24,36 +24,47 @@ sealed class CaptureResult {
 
 object ScreenshotProvider {
 
-    fun capture(service: AccessibilityService): CaptureResult {
+    fun capture(service: AccessibilityService, displayId: Int = Display.DEFAULT_DISPLAY): CaptureResult {
         if (Build.VERSION.SDK_INT < 30) return CaptureResult.Unsupported
 
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference<CaptureResult>()
 
-        service.takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            service.mainExecutor,
-            object : AccessibilityService.TakeScreenshotCallback {
-                override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                    val bitmap = resultToBitmap(result)
-                    resultRef.set(
-                        if (bitmap != null) CaptureResult.Success(bitmap)
-                        else CaptureResult.FlagSecure,
-                    )
-                    latch.countDown()
-                }
+        try {
+            service.takeScreenshot(
+                displayId,
+                service.mainExecutor,
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        try {
+                            val bitmap = resultToBitmap(result)
+                            resultRef.set(
+                                if (bitmap != null) CaptureResult.Success(bitmap)
+                                else CaptureResult.Failed,
+                            )
+                        } catch (_: Throwable) {
+                            resultRef.set(CaptureResult.Failed)
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
 
-                override fun onFailure(errorCode: Int) {
-                    // 安全窗口 / 无权访问 => FLAG_SECURE 明确失败;其余失败不伪报。
-                    resultRef.set(
-                        if (errorCode == 6 /* ERROR_TAKE_SCREENSHOT_SECURE_WINDOW */ ||
-                            errorCode == 4 /* ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS */
-                        ) CaptureResult.FlagSecure else CaptureResult.Failed,
-                    )
-                    latch.countDown()
-                }
-            },
-        )
+                    override fun onFailure(errorCode: Int) {
+                        // 安全窗口 / 无权访问 => FLAG_SECURE 明确失败;其余失败不伪报。
+                        resultRef.set(
+                            if (errorCode == 6 /* ERROR_TAKE_SCREENSHOT_SECURE_WINDOW */ ||
+                                errorCode == 4 /* ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS */
+                            ) CaptureResult.FlagSecure else CaptureResult.Failed,
+                        )
+                        latch.countDown()
+                    }
+                },
+            )
+        } catch (_: SecurityException) {
+            return CaptureResult.Failed
+        } catch (_: IllegalStateException) {
+            return CaptureResult.Failed
+        }
 
         latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
         return resultRef.get() ?: CaptureResult.Failed
@@ -63,8 +74,14 @@ object ScreenshotProvider {
         // 统一走 HardwareBuffer → Bitmap(API 31+);API 30 反射兜底。
         val buffer = if (Build.VERSION.SDK_INT >= 31) result.hardwareBuffer else reflectiveHardwareBuffer(result)
         if (buffer == null) return null
-        val wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return null
-        return wrapped.copy(Bitmap.Config.ARGB_8888, false)
+        var wrapped: Bitmap? = null
+        return try {
+            wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+            wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+        } finally {
+            wrapped?.recycle()
+            buffer.close()
+        }
     }
 
     private fun reflectiveHardwareBuffer(result: AccessibilityService.ScreenshotResult): android.hardware.HardwareBuffer? {

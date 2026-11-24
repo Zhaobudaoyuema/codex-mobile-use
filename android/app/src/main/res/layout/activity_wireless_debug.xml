@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/screen"
+    android:fillViewport="true">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="无线调试设置"
+            android:textColor="@color/text_primary"
+            android:textSize="28sp"
+            android:textStyle="bold" />
+        <TextView
+            style="@style/DetailText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="先返回首页开启无障碍并允许后台虚拟屏，再按以下步骤配对。\n1. 在开发者选项中开启“USB 调试”和“无线调试”。USB 调试只是授权开关，不要求插线。\n2. 点下方“开始配对”，再回到系统无线调试，点“使用配对码配对”。不要关闭六位码窗口。\n3. 在弹出的天上飞通知中直接填写六位码。也可分屏后在此手填配对端口和码。\n4. 配对成功后保持“自动连接”，退出本页也会继续运行后台助手。\n\n重启手机或关闭无线调试后，需要手动重新开启无线调试；App 不会自动修改系统开关。" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="12dp">
+            <Button
+                android:id="@+id/open_developer_options"
+                style="@style/SecondaryButton"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:text="开发者选项" />
+            <Button
+                android:id="@+id/open_wireless_debugging"
+                style="@style/SecondaryButton"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="无线调试" />
+        </LinearLayout>
+        <TextView
+            android:id="@+id/wireless_status"
+            style="@style/StepCaption"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+        <TextView
+            android:id="@+id/wireless_detail"
+            style="@style/StepCaption"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+        <Switch
+            android:id="@+id/auto_connect"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="允许后台时自动连接（关闭只撤销待启动，不停止当前助手）"
+            android:textColor="@color/text_primary" />
+        <Button
+            android:id="@+id/start_pairing"
+            style="@style/PrimaryButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="开始配对 / 重试" />
+        <Button
+            android:id="@+id/stop_pairing"
+            style="@style/TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:text="停止本次配对" />
+        <TextView
+            style="@style/StepTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="配对端口与六位码（仅本次使用）" />
+        <EditText
+            android:id="@+id/pairing_port"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:hint="配对端口（系统配对窗口显示）"
+            android:inputType="number"
+            android:maxLength="5"
+            android:importantForAutofill="no" />
+        <EditText
+            android:id="@+id/pairing_code"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:hint="六位配对码（不保存）"
+            android:inputType="numberPassword"
+            android:maxLength="6"
+            android:saveEnabled="false"
+            android:importantForAutofill="no" />
+        <Button
+            android:id="@+id/submit_pairing"
+            style="@style/SecondaryButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="用手填配对端口和码配对" />
+        <TextView
+            style="@style/StepTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="连接端口（与配对端口不同）" />
+        <TextView
+            style="@style/StepCaption"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="通常自动发现；仅发现失败时填写无线调试首页“IP 地址和端口”中的端口。" />
+        <EditText
+            android:id="@+id/connection_port"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:hint="连接端口（不填则自动发现）"
+            android:inputType="number"
+            android:maxLength="5"
+            android:importantForAutofill="no" />
+        <Button
+            android:id="@+id/connect_now"
+            style="@style/PrimaryButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="立即连接 / 重试" />
+        <Button
+            android:id="@+id/forget_pairing"
+            style="@style/TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:text="解除配对并关闭助手" />
+        <TextView
+            style="@style/StepCaption"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="24dp"
+            android:text="解除配对只删除本 App 保存的身份；系统“已配对的设备”记录需在系统设置中另行撤销。" />
+    </LinearLayout>
+</ScrollView>

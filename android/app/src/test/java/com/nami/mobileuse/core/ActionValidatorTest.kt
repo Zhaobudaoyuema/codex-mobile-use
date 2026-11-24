@@ -54,6 +54,22 @@ class ActionValidatorTest {
     }
 
     @Test
+    fun displayTargetIsOptionalAndStrict() {
+        assertNull(ActionValidator.validate(action(ActionType.UI_OBSERVE)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_OBSERVE, "display" to "background")))
+        assertEquals(
+            ErrorCode.INVALID_ACTION,
+            ActionValidator.validate(action(ActionType.UI_OBSERVE, "display" to "main")),
+        )
+        for (value in listOf(JSONObject.NULL, false, 0)) {
+            assertEquals(
+                ErrorCode.INVALID_ACTION,
+                ActionValidator.validate(action(ActionType.UI_OBSERVE, "display" to value)),
+            )
+        }
+    }
+
+    @Test
     fun unknownActionRejected() {
         assertEquals(
             ErrorCode.UNKNOWN_ACTION,
@@ -77,6 +93,17 @@ class ActionValidatorTest {
                 action(ActionType.UI_INPUT, "text" to "x".repeat(10001), "snapshotId" to "s"),
             ),
         )
+    }
+
+    @Test
+    fun clipboardAndLongPressValidation() {
+        assertNull(ActionValidator.validate(action(ActionType.UI_CLIPBOARD_SET, "text" to "中文，标点。")))
+        assertNull(ActionValidator.validate(action(ActionType.UI_CLIPBOARD_CLEAR)))
+        assertEquals(ErrorCode.INVALID_ACTION, ActionValidator.validate(action(ActionType.UI_CLIPBOARD_SET)))
+        assertEquals(ErrorCode.INVALID_ACTION, ActionValidator.validate(action(ActionType.UI_CLIPBOARD_SET, "text" to "x".repeat(10001))))
+        assertEquals(ErrorCode.MISSING_SNAPSHOT, ActionValidator.validate(action(ActionType.UI_LONG_PRESS, "x" to 1, "y" to 2)))
+        assertNull(ActionValidator.validate(action(ActionType.UI_LONG_PRESS, "x" to 1, "y" to 2, "snapshotId" to "s")))
+        assertEquals(ErrorCode.INVALID_ACTION, ActionValidator.validate(action(ActionType.UI_LONG_PRESS, "x" to 1, "y" to 2, "durationMs" to 2001, "snapshotId" to "s")))
     }
 
     @Test

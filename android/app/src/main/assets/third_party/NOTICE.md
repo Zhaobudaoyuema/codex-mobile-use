@@ -1,0 +1,15 @@
+# 第三方来源与许可
+
+后台虚拟屏最小实现参考并改编了以下源代码：
+
+- **Mika**，`https://github.com/wangzan101/Mika`，参考版本 `ebb0e44`（0.1.33），Copyright 2026 wangzan101，Apache License 2.0。
+  - `ShellContext.kt`：保留 Mika 文件中注明的 scrcpy 来源与版权。
+  - `NamiShellService.kt`：只保留可信虚拟屏、按屏启动、任务可见性与显示路由所需思路，并由天上飞修改。
+  - `NamiHelperMain.kt`：只保留 shell 助手交接方式，由天上飞裁剪为无自动恢复、无任意命令的版本。
+  - `adb/`：迁入并接线 ADB 数据帧、TLS、RSA 身份、SPAKE2/Ed25519 配对实现及 JVM 测试；包名改为天上飞。`AndroidAdb.kt` 使用 Android Keystore AES-GCM 包装身份，平台 `SSLSockets` 导出 TLS keying material。
+  - `NsdLocalAdbFinder.kt`、配对通知和 `HelperLaunch.command`：参考 Mika 的本机 NSD 过滤、RemoteInput 与 setsid 交接思路，由天上飞改为 Java executor 和现有小型 Binder 接口。
+- **scrcpy**，`https://github.com/Genymobile/scrcpy`，Copyright (C) 2018 Genymobile，Copyright (C) 2018-2024 Romain Vimont，Apache License 2.0；其来源经 Mika 的 `ShellContext.kt` 注释保留。
+
+完整 Apache License 2.0 文本见 [`licenses/Mika-Apache-2.0.txt`](licenses/Mika-Apache-2.0.txt)。未复制 Mika 的 Agent、模型、MCP、浏览器、沙箱、远程解锁、剪贴板或任意 shell 命令实现。
+
+JVM 假 TLS 测试另使用 Conscrypt 2.7.0（Apache License 2.0），仅为测试依赖，不进入本 APK。

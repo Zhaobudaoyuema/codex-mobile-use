@@ -22,6 +22,9 @@ class ActionType:
     UI_TAP = "ui.tap"
     UI_SWIPE = "ui.swipe"
     UI_INPUT = "ui.input"
+    UI_CLIPBOARD_SET = "ui.clipboard_set"
+    UI_CLIPBOARD_CLEAR = "ui.clipboard_clear"
+    UI_LONG_PRESS = "ui.long_press"
     UI_BACK = "ui.back"
     UI_HOME = "ui.home"
     UI_RECENTS = "ui.recents"
@@ -37,6 +40,9 @@ class ActionType:
             UI_TAP,
             UI_SWIPE,
             UI_INPUT,
+            UI_CLIPBOARD_SET,
+            UI_CLIPBOARD_CLEAR,
+            UI_LONG_PRESS,
             UI_BACK,
             UI_HOME,
             UI_RECENTS,
@@ -47,10 +53,10 @@ class ActionType:
 
     # 执行这些动作前,调用方必须持有目标已在最近一次 observe 得到的 snapshotId;
     # 设备端在执行动作时会重新解析节点,旧 ref 失效即返回 stale_ref。
-    REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK})
+    REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK})
 
     MUTATING: frozenset[str] = frozenset(
-        {UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK, APP_LAUNCH, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS}
+        {UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS, UI_BACK, APP_LAUNCH, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS}
     )
 
     @staticmethod
@@ -77,6 +83,13 @@ class ErrorCode:
     EXEC_FAILED = "exec_failed"
     CANCELLED = "cancelled"
     INTERNAL = "internal"
+    BACKGROUND_DISABLED = "background_disabled"
+    BACKGROUND_UNAVAILABLE = "background_unavailable"
+    HELPER_UNAVAILABLE = "helper_unavailable"
+    DISPLAY_UNAVAILABLE = "display_unavailable"
+    APP_IN_USE_ON_MAIN = "app_in_use_on_main"
+    UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
+    DEVICE_LOCKED = "device_locked"
 
 
 _ACTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -124,6 +137,10 @@ def validate_action(action: dict[str, Any]) -> dict[str, Any]:
             "message": f"timeout must be between {_MIN_TIMEOUT} and {_MAX_TIMEOUT}",
         }
 
+    display = action.get("display", "foreground")
+    if display not in {"foreground", "background"}:
+        return {"code": ErrorCode.INVALID_ACTION, "message": "display must be foreground or background"}
+
     snapshot_id = action.get("snapshotId")
     if ActionType.requires_snapshot(action_type) and not _valid_snapshot(snapshot_id):
         return {
@@ -152,6 +169,13 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         if not _is_number(x) or not _is_number(y):
             return {"code": ErrorCode.INVALID_ACTION, "message": "ui.tap requires numeric x,y"}
         return {}
+    if action_type == ActionType.UI_LONG_PRESS:
+        if not _is_number(action.get("x")) or not _is_number(action.get("y")):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.long_press requires numeric x,y"}
+        duration = action.get("durationMs", 800)
+        if not isinstance(duration, int) or isinstance(duration, bool) or not 500 <= duration <= 2000:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.long_press durationMs must be 500-2000"}
+        return {}
     if action_type == ActionType.UI_SWIPE:
         for key in ("startX", "startY", "endX", "endY"):
             if not _is_number(action.get(key)):
@@ -163,12 +187,12 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         if not _is_number(duration):
             return {"code": ErrorCode.INVALID_ACTION, "message": "ui.swipe durationMs must be a number"}
         return {}
-    if action_type == ActionType.UI_INPUT:
+    if action_type in (ActionType.UI_INPUT, ActionType.UI_CLIPBOARD_SET):
         text = action.get("text")
         if not isinstance(text, str):
-            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.input requires string text"}
+            return {"code": ErrorCode.INVALID_ACTION, "message": "text must be a string"}
         if len(text) > 10000:
-            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.input text too long (max 10000)"}
+            return {"code": ErrorCode.INVALID_ACTION, "message": "text too long (max 10000)"}
         return {}
     return {}
 

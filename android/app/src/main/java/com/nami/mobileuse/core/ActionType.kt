@@ -12,6 +12,9 @@ object ActionType {
     const val UI_TAP = "ui.tap"
     const val UI_SWIPE = "ui.swipe"
     const val UI_INPUT = "ui.input"
+    const val UI_CLIPBOARD_SET = "ui.clipboard_set"
+    const val UI_CLIPBOARD_CLEAR = "ui.clipboard_clear"
+    const val UI_LONG_PRESS = "ui.long_press"
     const val UI_BACK = "ui.back"
     const val UI_HOME = "ui.home"
     const val UI_RECENTS = "ui.recents"
@@ -20,9 +23,10 @@ object ActionType {
 
     val ALL = setOf(
         DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, UI_OBSERVE, UI_TAP, UI_SWIPE,
-        UI_INPUT, UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
+        UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
+        UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
     )
-    val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_BACK)
+    val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK)
 
     fun requiresSnapshot(type: String): Boolean = type in REQUIRES_SNAPSHOT
 }
@@ -40,4 +44,11 @@ object ErrorCode {
     const val EXEC_FAILED = "exec_failed"
     const val CANCELLED = "cancelled"
     const val INTERNAL = "internal"
+    const val BACKGROUND_DISABLED = "background_disabled"
+    const val BACKGROUND_UNAVAILABLE = "background_unavailable"
+    const val HELPER_UNAVAILABLE = "helper_unavailable"
+    const val DISPLAY_UNAVAILABLE = "display_unavailable"
+    const val APP_IN_USE_ON_MAIN = "app_in_use_on_main"
+    const val UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
+    const val DEVICE_LOCKED = "device_locked"
 }

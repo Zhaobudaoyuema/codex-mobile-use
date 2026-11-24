@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="screen">#F4F8FF</color>
+    <color name="accent">#3478F6</color>
+    <color name="accent_dark">#2057B8</color>
+    <color name="accent_soft">#E4EEFF</color>
+    <color name="text_primary">#18243A</color>
+    <color name="text_secondary">#66738A</color>
+    <color name="text_muted">#8B96A8</color>
+    <color name="status_ok">#19875E</color>
+    <color name="status_attention">#B26022</color>
+    <color name="stroke">#DCE4EF</color>
+</resources>

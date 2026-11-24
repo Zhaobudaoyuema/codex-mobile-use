@@ -1,11 +1,13 @@
 package com.nami.mobileuse
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -84,7 +86,32 @@ class UpdateManager(
 
     fun resumePendingInstall() {
         val apk = pendingApk ?: return
-        if (activity.packageManager.canRequestPackageInstalls()) install(apk)
+        if (activity.packageManager.canRequestPackageInstalls()) {
+            pendingApk = null
+            install(apk)
+        }
+    }
+
+    fun handleInstallStatus(intent: Intent?) {
+        if (intent?.action != ACTION_INSTALL_STATUS) return
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmation = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmation == null) {
+                    status("无法打开系统安装确认页")
+                } else {
+                    activity.startActivity(confirmation)
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> status("更新安装完成")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> status("已取消更新")
+            else -> status("更新失败:${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "unknown error"}")
+        }
     }
 
     private fun download(manifest: UpdateManifest) {
@@ -144,18 +171,44 @@ class UpdateManager(
                 )
                 return@runOnUiThread
             }
+            pendingApk = null
             install(apk)
         }
     }
 
     private fun install(apk: File) {
-        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apk)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            val installer = activity.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(activity.packageName)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                }
+            }
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                apk.inputStream().buffered().use { input ->
+                    session.openWrite("base.apk", 0, apk.length()).use { output ->
+                        input.copyTo(output)
+                        session.fsync(output)
+                    }
+                }
+                val callback = Intent(activity, MainActivity::class.java).apply {
+                    action = ACTION_INSTALL_STATUS
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                val statusReceiver = PendingIntent.getActivity(
+                    activity,
+                    sessionId,
+                    callback,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                )
+                session.commit(statusReceiver.intentSender)
+            }
+            status("安装包已提交,请在系统页面确认更新")
+        } catch (e: Exception) {
+            status("提交更新失败:${e.message ?: "unknown error"}")
         }
-        status("校验通过,请在系统页面确认更新")
-        activity.startActivity(intent)
     }
 
     private fun status(message: String) {
@@ -163,6 +216,7 @@ class UpdateManager(
     }
 
     companion object {
+        const val ACTION_INSTALL_STATUS = "com.nami.mobileuse.INSTALL_STATUS"
         const val LATEST_URL =
             "https://relay.example.com/your-private-route/updates/latest.json"
     }

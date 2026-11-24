@@ -54,6 +54,11 @@ class MutatingActionHandler(
                 action.optDouble("x").toFloat(),
                 action.optDouble("y").toFloat(),
             )
+            ActionType.UI_LONG_PRESS -> executor.longPress(
+                action.optDouble("x").toFloat(),
+                action.optDouble("y").toFloat(),
+                action.optLong("durationMs", 800),
+            )
             ActionType.UI_SWIPE -> executor.swipe(
                 action.optDouble("startX").toFloat(),
                 action.optDouble("startY").toFloat(),
@@ -62,6 +67,8 @@ class MutatingActionHandler(
                 action.optLong("durationMs", 300),
             )
             ActionType.UI_INPUT -> mapInput(executor.inputText(action.optString("text", "")))
+            ActionType.UI_CLIPBOARD_SET -> executor.clipboardSet(action.optString("text", ""))
+            ActionType.UI_CLIPBOARD_CLEAR -> executor.clipboardClear()
             ActionType.UI_BACK -> executor.back()
             ActionType.UI_HOME -> executor.home()
             ActionType.UI_RECENTS -> executor.recents()
@@ -81,7 +88,7 @@ class MutatingActionHandler(
             )
             InputResult.Unknown -> ExecuteResult.Failed(
                 ErrorCode.EXEC_FAILED,
-                "no focused editable node; controlled IME not implemented",
+                "no focused editable node; use clipboard paste fallback",
             )
         }
     }

@@ -61,6 +61,23 @@ def test_input_requires_text():
     assert err["code"] == ErrorCode.INVALID_ACTION
 
 
+def test_clipboard_and_long_press_validation_never_echoes_text():
+    secret = "中文，标点！"
+    assert validate_action(_base(ActionType.UI_CLIPBOARD_SET, text=secret)) == {}
+    assert validate_action(_base(ActionType.UI_CLIPBOARD_CLEAR)) == {}
+    assert secret not in str(validate_action(_base(ActionType.UI_CLIPBOARD_SET, text=secret * 10000)))
+    assert validate_action(_base(ActionType.UI_LONG_PRESS, x=1, y=2))["code"] == ErrorCode.MISSING_SNAPSHOT
+    assert validate_action(_base(ActionType.UI_LONG_PRESS, x=1, y=2, snapshotId="s", durationMs=800)) == {}
+    assert validate_action(_base(ActionType.UI_LONG_PRESS, x=1, y=2, snapshotId="s", durationMs=2001))["code"] == ErrorCode.INVALID_ACTION
+
+
+def test_display_target_is_optional_and_strict():
+    assert "display" not in _base(ActionType.UI_OBSERVE)
+    assert validate_action(_base(ActionType.UI_OBSERVE, display="background")) == {}
+    assert validate_action(_base(ActionType.UI_OBSERVE, display="main"))["code"] == ErrorCode.INVALID_ACTION
+    assert validate_action(_base(ActionType.UI_OBSERVE, display=None))["code"] == ErrorCode.INVALID_ACTION
+
+
 def test_unknown_action():
     err = validate_action(_base("ui.launch"))
     assert err["code"] == ErrorCode.UNKNOWN_ACTION

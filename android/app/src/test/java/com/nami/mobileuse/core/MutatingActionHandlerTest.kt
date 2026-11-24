@@ -45,9 +45,25 @@ class MutatingActionHandlerTest {
     private class FakeOps : ActionOps {
         var inputResult: InputResult = InputResult.Verified
         var lastText: String? = null
+        var lastLongPress: Long? = null
+        var clipboardSetCount = 0
+        var clipboardClearCount = 0
         override fun tap(x: Float, y: Float) = ExecuteResult.Completed(true)
+        override fun longPress(x: Float, y: Float, durationMs: Long): ExecuteResult {
+            lastLongPress = durationMs
+            return ExecuteResult.Completed(true)
+        }
         override fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
             ExecuteResult.Completed(true)
+        override fun clipboardSet(text: String): ExecuteResult {
+            clipboardSetCount++
+            lastText = text
+            return ExecuteResult.Completed(true)
+        }
+        override fun clipboardClear(): ExecuteResult {
+            clipboardClearCount++
+            return ExecuteResult.Completed(true)
+        }
         override fun inputText(text: String): InputResult {
             lastText = text
             return inputResult
@@ -135,5 +151,32 @@ class MutatingActionHandlerTest {
         val result = handler(FakeOps(), currentSnap = "snap-2")
             .handle(action(ActionType.UI_INPUT, "text" to "hello"), ActionType.UI_INPUT)
         assertEquals(ErrorCode.STALE_REF, errorCode(result))
+    }
+
+    @Test
+    fun longPressDispatchesAndRejectsStaleSnapshot() {
+        val ops = FakeOps()
+        val request = action(ActionType.UI_LONG_PRESS, "x" to 50, "y" to 80, "durationMs" to 850)
+        assertEquals(ErrorCode.STALE_REF, errorCode(handler(ops, currentSnap = "snap-2").handle(request, ActionType.UI_LONG_PRESS)))
+        assertEquals(null, ops.lastLongPress)
+        assertEquals(ErrorCode.OK, handler(ops).handle(request, ActionType.UI_LONG_PRESS).getString("status"))
+        assertEquals(850L, ops.lastLongPress)
+    }
+
+    @Test
+    fun clipboardActionsRespectAllowlistAndNeverEchoText() {
+        val ops = FakeOps()
+        val secret = "敏感中文，标点！123"
+        val request = action(ActionType.UI_CLIPBOARD_SET, "text" to secret, snapshotId = null)
+        val denied = handler(ops, allowed = setOf("com.other")).handle(request, ActionType.UI_CLIPBOARD_SET)
+        assertEquals(ErrorCode.NOT_ALLOWED, errorCode(denied))
+        assertEquals(0, ops.clipboardSetCount)
+        val accepted = handler(ops).handle(request, ActionType.UI_CLIPBOARD_SET)
+        assertEquals(ErrorCode.OK, accepted.getString("status"))
+        assertEquals(secret, ops.lastText)
+        assertTrue(!accepted.toString().contains(secret))
+        val cleared = handler(ops).handle(action(ActionType.UI_CLIPBOARD_CLEAR, snapshotId = null), ActionType.UI_CLIPBOARD_CLEAR)
+        assertEquals(ErrorCode.OK, cleared.getString("status"))
+        assertEquals(1, ops.clipboardClearCount)
     }
 }

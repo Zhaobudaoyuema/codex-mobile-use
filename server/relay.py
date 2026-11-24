@@ -133,6 +133,8 @@ class MobileRelay:
         target_id: str | None,
         *,
         expires_in_minutes: int = _DEFAULT_EXPIRES_IN_MINUTES,
+        previous_device_key: str | None = None,
+        authenticate_existing: bool = False,
     ) -> dict[str, Any]:
         target_id = self.normalize_target_id(target_id)
         if expires_in_minutes not in _ALLOWED_EXPIRES_IN_MINUTES:
@@ -145,6 +147,9 @@ class MobileRelay:
             expires_at=now + expires_in_minutes * 60,
         )
         async with self._lock:
+            existing = self._grants.get(target_id)
+            if authenticate_existing and existing and not secrets.compare_digest(previous_device_key or "", existing.device_key):
+                raise RelayError(401, "previous_device_key_required", "previous_device_key_required")
             self._grants[target_id] = grant
         return {
             "id": target_id,

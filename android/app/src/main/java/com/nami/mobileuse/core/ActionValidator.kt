@@ -22,6 +22,10 @@ object ActionValidator {
         val timeout = action.optDouble("timeout", -1.0)
         if (timeout < 1.0 || timeout > 600.0) return ErrorCode.INVALID_ACTION
 
+        if (action.has("display") && action.opt("display") !is String) return ErrorCode.INVALID_ACTION
+        val display = action.optString("display", "foreground")
+        if (display != "foreground" && display != "background") return ErrorCode.INVALID_ACTION
+
         if (ActionType.requiresSnapshot(type)) {
             if (action.optString("snapshotId", "").isEmpty()) return ErrorCode.MISSING_SNAPSHOT
         }
@@ -39,14 +43,20 @@ object ActionValidator {
             ActionType.UI_TAP -> {
                 if (!action.has("x") || !action.has("y")) ErrorCode.INVALID_ACTION else null
             }
+            ActionType.UI_LONG_PRESS -> {
+                val duration = action.opt("durationMs") ?: 800
+                if (action.opt("x") !is Number || action.opt("y") !is Number ||
+                    duration !is Int && duration !is Long || (duration as Number).toLong() !in 500..2000
+                ) ErrorCode.INVALID_ACTION else null
+            }
             ActionType.UI_SWIPE -> {
                 for (k in listOf("startX", "startY", "endX", "endY")) {
                     if (!action.has(k)) return ErrorCode.INVALID_ACTION
                 }
                 null
             }
-            ActionType.UI_INPUT -> {
-                if (!action.has("text")) return ErrorCode.INVALID_ACTION
+            ActionType.UI_INPUT, ActionType.UI_CLIPBOARD_SET -> {
+                if (action.opt("text") !is String) return ErrorCode.INVALID_ACTION
                 if (action.optString("text", "").length > 10000) ErrorCode.INVALID_ACTION else null
             }
             else -> null

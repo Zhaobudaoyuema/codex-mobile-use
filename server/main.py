@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field
 
 from .relay import MobileRelay, RelayError
+from .sms import SmsInbox, router as sms_router, sms_lifespan
 
 router = APIRouter(prefix="/api/mobile", tags=["mobile"])
 ws_router = APIRouter(tags=["mobile"])
@@ -24,6 +27,7 @@ ws_router = APIRouter(tags=["mobile"])
 class RegisterDeviceIn(BaseModel):
     target_id: str | None = Field(default=None, min_length=3, max_length=64)
     expires_in_minutes: int = 720
+    previous_device_key: str | None = Field(default=None, max_length=128)
 
 
 class DispatchActionIn(BaseModel):
@@ -32,8 +36,16 @@ class DispatchActionIn(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="nami-mobile-use relay", version="0.1.0")
+    app = FastAPI(title="nami-mobile-use relay", version="0.6.0", lifespan=sms_lifespan)
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        if "/sms" in request.url.path:
+            return JSONResponse(status_code=422, content={"detail": "invalid_sms_payload"})
+        return await request_validation_exception_handler(request, exc)
+
     app.state.mobile_relay = MobileRelay()
+    app.state.sms_inbox = SmsInbox()
+    app.include_router(sms_router)
     app.include_router(router)
     app.include_router(ws_router)
 
@@ -79,7 +91,8 @@ def _require_operator_token(authorization: str | None) -> None:
 async def register_device(request: Request, payload: RegisterDeviceIn):
     relay = _relay_from_request(request)
     try:
-        return await relay.register_device(payload.target_id, expires_in_minutes=payload.expires_in_minutes)
+        return await relay.register_device(payload.target_id, expires_in_minutes=payload.expires_in_minutes,
+                                           previous_device_key=payload.previous_device_key, authenticate_existing=True)
     except RelayError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -137,7 +150,7 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
             except json.JSONDecodeError:
                 continue
             if isinstance(msg, dict):
-                msg.setdefault("target_id", target_id)
+                msg["target_id"] = target_id
                 await relay.handle_message(msg)
     except WebSocketDisconnect:
         pass

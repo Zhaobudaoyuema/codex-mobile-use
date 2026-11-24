@@ -96,6 +96,28 @@ def test_dispatch_routes_to_device_and_normalizes():
     asyncio.run(run())
 
 
+def test_clipboard_set_routes_without_echoing_text(caplog):
+    async def run():
+        relay = MobileRelay()
+        ws = _FakeWS()
+        await relay.attach(ws, "dev-fresh", None)
+        secret = "一次粘贴完整中文，标点！"
+        action = build_action(ActionType.UI_CLIPBOARD_SET, "act-clipboard", "sess-1", text=secret)
+
+        async def respond():
+            await asyncio.sleep(0)
+            list(relay._pending.values())[0].set_result({"status": "ok", "result": {"changed": True}})
+
+        task = asyncio.create_task(respond())
+        result = await relay.dispatch_action(target_id="dev-fresh", action=action)
+        await task
+        assert ws.sent[0]["action"]["text"] == secret
+        assert secret not in str(result)
+        assert secret not in caplog.text
+
+    asyncio.run(run())
+
+
 def test_dispatch_offline():
     async def run():
         relay = MobileRelay()

@@ -299,46 +299,21 @@ class FloatingPreviewController(
         }
         overlay.addView(closeBtn)
 
-        // 右上角：⤢ 切到主屏亲自操作（仅在用户主动点击时才移至主屏，并切为极简「✓ 交还 AI」胶囊）
-        val handoffBtn = RoundActionButton(app, RoundActionButton.Glyph.HANDOFF, COLOR_CHIP_BG).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.END).apply {
-                setMargins(0, dp(8f), dp(8f), 0)
-            }
-            contentDescription = "主屏接管"
-            setOnClickListener {
-                onHandoffToMain()
-            }
-        }
-        overlay.addView(handoffBtn)
-
-        // 底部柔和渐变 + 极简应用名胶囊（点击收起回 96dp 迷你画中画）
-        val bottomScrim = View(app).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(42f),
-                Gravity.BOTTOM,
-            )
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(0x7A000000, Color.TRANSPARENT),
-            )
-        }
-        overlay.addView(bottomScrim)
-
-        val bottomPill = LinearLayout(app).apply {
+        // 右上角：仅展示只读应用名状态标签（彻底移除易误触的 ⤢ 图标，点击收起回小屏）
+        val topLabelChip = LinearLayout(app).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
                 setColor(COLOR_CHIP_BG)
                 cornerRadius = dpf(13f)
             }
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                Gravity.TOP or Gravity.END,
             ).apply {
-                bottomMargin = dp(8f)
+                setMargins(0, dp(9f), dp(8f), 0)
             }
             setOnClickListener { setExpanded(false) }
         }
@@ -355,7 +330,7 @@ class FloatingPreviewController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(110f)
+            maxWidth = dp(104f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -363,17 +338,69 @@ class FloatingPreviewController(
                 marginStart = dp(5f)
             }
         }
-        val collapseHint = TextView(app).apply {
-            text = " · 收起"
-            setTextColor(0xB3FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            maxLines = 1
-        }
         labelView = label
-        bottomPill.addView(dot)
-        bottomPill.addView(label)
-        bottomPill.addView(collapseHint)
-        overlay.addView(bottomPill)
+        topLabelChip.addView(dot)
+        topLabelChip.addView(label)
+        overlay.addView(topLabelChip)
+
+        // 底部柔和渐变 + 明确文字操作栏：「收起」与「切主屏」物理分离、语义清晰，杜绝误触
+        val bottomScrim = View(app).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(48f),
+                Gravity.BOTTOM,
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0x99000000.toInt(), Color.TRANSPARENT),
+            )
+        }
+        overlay.addView(bottomScrim)
+
+        val bottomRow = LinearLayout(app).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = dp(8f)
+            }
+        }
+        val collapseBtn = TextView(app).apply {
+            text = "收起"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                cornerRadius = dpf(13f)
+            }
+            setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+            setOnClickListener { setExpanded(false) }
+        }
+        val handoffBtn = TextView(app).apply {
+            text = "切主屏"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                setColor(0xD910B981.toInt())
+                cornerRadius = dpf(13f)
+            }
+            setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+            contentDescription = "切到主屏接管"
+            setOnClickListener { onHandoffToMain() }
+        }
+        bottomRow.addView(collapseBtn)
+        bottomRow.addView(
+            handoffBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8f) },
+        )
+        overlay.addView(bottomRow)
 
         inner.addView(overlay)
         root.addView(inner)

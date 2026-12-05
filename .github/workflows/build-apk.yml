@@ -40,23 +40,21 @@ jobs:
             printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
           fi
 
-      - name: Build debug APK and run JVM tests
-        env:
-          GRADLE: ${{ github.workspace }}/android/gradlew
+      - name: Build minified release APK and run JVM tests
         run: |
           chmod +x android/gradlew
-          bash android/build-apk.sh
+          cd android && ./gradlew testDebugUnitTest assembleRelease --console=plain
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: tianshangfei-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
       - name: Publish APK to release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-latest
-          name: Latest debug APK
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Latest APK
+          files: android/app/build/outputs/apk/release/app-release.apk

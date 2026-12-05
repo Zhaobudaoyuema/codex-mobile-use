@@ -179,7 +179,8 @@ class FlyShellService(
         val up = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0).apply {
             source = InputDevice.SOURCE_KEYBOARD
         }
-        return injectEvent(down, displayId) && injectEvent(up, displayId)
+        val ok = injectEvent(down, displayId) && injectEvent(up, displayId)
+        return ok || runCommandSuccess("input", "-d", displayId.toString(), "keyevent", KeyEvent.KEYCODE_BACK.toString())
     }
 
     override fun injectTap(displayId: Int, x: Float, y: Float): Boolean {
@@ -188,12 +189,16 @@ class FlyShellService(
         val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
         val okDown = injectEvent(down, displayId)
         down.recycle()
-        if (!okDown) return false
-        SystemClock.sleep(TAP_DURATION_MS)
-        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
-        val okUp = injectEvent(up, displayId)
-        up.recycle()
-        return okUp
+        val ok = if (!okDown) {
+            false
+        } else {
+            SystemClock.sleep(TAP_DURATION_MS)
+            val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+            val okUp = injectEvent(up, displayId)
+            up.recycle()
+            okUp
+        }
+        return ok || runCommandSuccess("input", "-d", displayId.toString(), "tap", x.toInt().toString(), y.toInt().toString())
     }
 
     override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean {
@@ -203,12 +208,21 @@ class FlyShellService(
         val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
         val okDown = injectEvent(down, displayId)
         down.recycle()
-        if (!okDown) return false
-        SystemClock.sleep(clamped)
-        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
-        val okUp = injectEvent(up, displayId)
-        up.recycle()
-        return okUp
+        val ok = if (!okDown) {
+            false
+        } else {
+            SystemClock.sleep(clamped)
+            val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+            val okUp = injectEvent(up, displayId)
+            up.recycle()
+            okUp
+        }
+        return ok || runCommandSuccess(
+            "input", "-d", displayId.toString(), "swipe",
+            x.toInt().toString(), y.toInt().toString(),
+            x.toInt().toString(), y.toInt().toString(),
+            clamped.toString(),
+        )
     }
 
     override fun injectSwipe(
@@ -226,25 +240,35 @@ class FlyShellService(
         val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY)
         val okDown = injectEvent(down, displayId)
         down.recycle()
-        if (!okDown) return false
-
-        for (i in 1..steps) {
-            val targetTime = downTime + (clamped * i) / steps
-            val wait = targetTime - SystemClock.uptimeMillis()
-            if (wait > 0) SystemClock.sleep(wait)
-            val fraction = i.toFloat() / steps.toFloat()
-            val curX = startX + (endX - startX) * fraction
-            val curY = startY + (endY - startY) * fraction
-            val move = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY)
-            val okMove = injectEvent(move, displayId)
-            move.recycle()
-            if (!okMove) return false
+        var ok = okDown
+        if (ok) {
+            for (i in 1..steps) {
+                val targetTime = downTime + (clamped * i) / steps
+                val wait = targetTime - SystemClock.uptimeMillis()
+                if (wait > 0) SystemClock.sleep(wait)
+                val fraction = i.toFloat() / steps.toFloat()
+                val curX = startX + (endX - startX) * fraction
+                val curY = startY + (endY - startY) * fraction
+                val move = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY)
+                val okMove = injectEvent(move, displayId)
+                move.recycle()
+                if (!okMove) {
+                    ok = false
+                    break
+                }
+            }
         }
-
-        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, endX, endY)
-        val okUp = injectEvent(up, displayId)
-        up.recycle()
-        return okUp
+        if (ok) {
+            val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, endX, endY)
+            ok = injectEvent(up, displayId)
+            up.recycle()
+        }
+        return ok || runCommandSuccess(
+            "input", "-d", displayId.toString(), "swipe",
+            startX.toInt().toString(), startY.toInt().toString(),
+            endX.toInt().toString(), endY.toInt().toString(),
+            clamped.toString(),
+        )
     }
 
     override fun observeDisplay(displayId: Int): String? {
@@ -455,24 +479,58 @@ class FlyShellService(
         return runCommandSuccess("am", "display", "move-stack", taskId.toString(), targetDisplayId.toString())
     }
 
-    private fun obtainTouchEvent(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float): MotionEvent {
-        return MotionEvent.obtain(downTime, eventTime, action, x, y, 0).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
-        }
+    private val inputService: Any? by lazy {
+        runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "input") as? android.os.IBinder
+                ?: return@runCatching null
+            Class.forName("android.hardware.input.IInputManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java)
+                .invoke(null, binder)
+        }.getOrNull()
     }
 
-    private fun injectEvent(event: InputEvent, displayId: Int): Boolean = try {
-        event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
-        val managerClass = runCatching {
-            Class.forName("android.hardware.input.InputManagerGlobal")
-        }.getOrElse {
-            Class.forName("android.hardware.input.InputManager")
+    private fun obtainTouchEvent(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            },
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+                size = 1f
+            },
+        )
+        return MotionEvent.obtain(
+            downTime, eventTime, action, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
+    }
+
+    private fun injectEvent(event: InputEvent, displayId: Int): Boolean {
+        return try {
+            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
+            val service = inputService
+            if (service != null) {
+                service.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .invoke(service, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
+            } else {
+                val managerClass = runCatching {
+                    Class.forName("android.hardware.input.InputManagerGlobal")
+                }.getOrElse {
+                    Class.forName("android.hardware.input.InputManager")
+                }
+                val manager = managerClass.getMethod("getInstance").invoke(null) ?: return false
+                managerClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .invoke(manager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
+            }
+        } catch (_: Throwable) {
+            false
         }
-        val manager = managerClass.getMethod("getInstance").invoke(null)!!
-        managerClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-            .invoke(manager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
-    } catch (_: Throwable) {
-        false
     }
 
     private fun injectAsciiTextOnDisplay(displayId: Int, text: String): Boolean {

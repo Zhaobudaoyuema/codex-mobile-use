@@ -2,7 +2,6 @@
 <resources>
     <string name="app_name">天上飞</string>
     <string name="checking">检查中</string>
-    <string name="checking_relay">正在检查连接…</string>
     <string name="setup_title_pending">还差 1 步就能用了</string>
     <string name="setup_title_reconnect">后台虚拟屏未连接</string>
     <string name="setup_title_ready">已就绪，随时待命</string>
@@ -25,8 +24,6 @@
     <string name="device_code_copied">设备码已复制</string>
     <string name="continue_action">继续</string>
     <string name="cancel">取消</string>
-    <string name="later">稍后</string>
-    <string name="sensitive_actions_description">空闲 3 分钟自动销毁虚拟屏；使用支付宝或银行 App 前也可一键「暂停让开」。</string>
     <string name="not_needed_permissions">不需要无障碍服务、不需要短信权限、不需要通讯录或相册权限。</string>
     <string name="preferences_toggle">功能开关（悬浮小窗 / 自动静音 / 防误划）  ＋</string>
     <string name="hide_preferences">收起功能开关  －</string>

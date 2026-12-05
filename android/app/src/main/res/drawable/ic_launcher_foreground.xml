@@ -1,19 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- 柔和云底阴影 -->
-    <path
-        android:fillColor="#26123B8A"
-        android:pathData="M34,72 L73,72 C80.2,72 86,66.4 86,59.4 C86,53.0 81.2,47.7 75.0,46.9 C73.2,37.8 65.2,31 55.6,31 C47.1,31 39.8,36.4 37.0,44.0 C30.2,44.9 25,50.7 25,57.8 C25,65.6 29.0,72 34,72 Z" />
-    <!-- 极简纯白云朵主体（居中安全区 24..84） -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M34,69 L72.5,69 C79.4,69 85,63.4 85,56.5 C85,50.2 80.3,45.0 74.2,44.1 C72.3,35.4 64.6,29 55.3,29 C46.9,29 39.8,34.4 37.1,41.9 C30.3,42.7 25,48.5 25,55.5 C25,63.0 28.8,69 34,69 Z" />
-    <!-- 轻盈上扬飞翔尾迹 -->
-    <path
-        android:fillColor="#D9ECFF"
-        android:pathData="M33,74.5 C41,78.5 57,78.5 69,73.5 C70.5,72.9 71.8,74.8 70.3,75.8 C58.5,82.5 41.5,82.0 31.8,76.6 C30.6,75.9 31.6,73.8 33,74.5 Z" />
-</vector>
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="14%">
+    <bitmap
+        android:gravity="fill"
+        android:src="@drawable/app_icon_art" />
+</inset>

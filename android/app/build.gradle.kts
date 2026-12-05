@@ -15,13 +15,23 @@ android {
         applicationId = "com.tianshangfei.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 33
-        versionName = "0.10.2"
+        versionCode = 34
+        versionName = "0.10.3"
+    }
+
+    lint {
+        checkReleaseBuilds = false
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
@@ -38,7 +48,6 @@ dependencies {
     // 主代码用 Android 内置 org.json(android.jar),不额外 implementation 以免 duplicate class。
     // WebSocket 客户端(主动连 Relay 的 WSS/WS 通道)。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.core:core-ktx:1.13.1")
     // JVM 单测环境无 Android 内置 org.json,单独提供。
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

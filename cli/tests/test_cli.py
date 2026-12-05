@@ -177,5 +177,99 @@ def test_device_status_uses_live_executor_action():
     assert fields["timeout"] == 10
 
 
+def test_shortcut_save_list_run_and_delete(tmp_path, monkeypatch, capsys):
+    playbooks = tmp_path / "playbooks.json"
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(playbooks))
+
+    steps_json = '[{"action":"launch","packageName":"com.example"},{"action":"input","text":"{{query}}"}]'
+    assert mobile_operator.shortcut_save(
+        _parse(["shortcut-save", "search_demo", "--steps", steps_json, "--package-name", "com.example", "--description", "Demo search"])
+    ) == 0
+    capsys.readouterr()
+
+    assert mobile_operator.shortcut_list(_parse(["shortcut-list", "--package-name", "com.example"])) == 0
+    assert "search_demo" in capsys.readouterr().out
+
+    at, fields = _build_action(_parse(["shortcut-run", "dev-1", "search_demo", "--var", "query=hello"]))
+    assert at == "ui.batch"
+    assert fields["display"] == "background"
+    assert fields["steps"][1]["text"] == "hello"
+
+    with pytest.raises(SystemExit):
+        _build_action(_parse(["shortcut-run", "dev-1", "search_demo"]))
+
+    assert mobile_operator.shortcut_delete(_parse(["shortcut-delete", "search_demo"])) == 0
+
+
+def test_tips_crud_and_auto_surface_on_observe(tmp_path, monkeypatch, capsys):
+    playbooks = tmp_path / "playbooks.json"
+    state_file = tmp_path / "loop_state.json"
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(playbooks))
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(state_file))
+
+    assert mobile_operator.tip_add(_parse(["tip-add", "com.demo.app", "首页先关开屏广告"])) == 0
+    assert mobile_operator.tip_add(_parse(["tip-add", "com.demo.app", "首页先关开屏广告"])) == 0  # dedup
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        mobile_operator,
+        "request_json",
+        lambda *a, **k: (200, {"status": "ok", "result": {"package": "com.demo.app", "nodes": [{"text": "首页"}]}}),
+    )
+    assert mobile_operator.dispatch(_parse(["observe", "dev-1", "--no-screenshot"])) == 0
+    out = capsys.readouterr().out
+    assert "首页先关开屏广告" in out
+
+    assert mobile_operator.tip_delete(_parse(["tip-delete", "com.demo.app", "1"])) == 0
+    assert mobile_operator.tip_delete(_parse(["tip-delete", "com.demo.app", "1"])) == 1
+
+
+def test_loop_guard_detects_stagnant_screen_and_resets_per_slot(tmp_path, monkeypatch, capsys):
+    import json
+    state_file = tmp_path / "loop_state.json"
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(state_file))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+
+    same_page = lambda *a, **k: (
+        200,
+        {"status": "ok", "result": {"package": "com.demo", "nodes": [{"text": "静止页", "clickable": True, "bounds": {"x1": 0, "y1": 0, "x2": 100, "y2": 50}}]}},
+    )
+    monkeypatch.setattr(mobile_operator, "request_json", same_page)
+
+    # Turn 1: initial observe
+    mobile_operator.dispatch(_parse(["--slot", "alpha", "observe", "dev-1", "--no-screenshot"]))
+    r1 = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert r1["unchangedStreak"] == 0
+    assert "screenChanged" not in r1
+    assert "stagnantWarning" not in r1
+
+    # Turn 2: unchanged once
+    mobile_operator.dispatch(_parse(["--slot", "alpha", "observe", "dev-1", "--no-screenshot"]))
+    r2 = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert r2["screenChanged"] is False
+    assert r2["unchangedStreak"] == 1
+    assert "stagnantWarning" not in r2
+
+    # Turn 3: unchanged twice -> stagnantWarning fires
+    mobile_operator.dispatch(_parse(["--slot", "alpha", "observe", "dev-1", "--no-screenshot"]))
+    r3 = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert r3["screenChanged"] is False
+    assert r3["unchangedStreak"] == 2
+    assert "stagnantWarning" in r3
+
+    # Different slot is isolated
+    mobile_operator.dispatch(_parse(["--slot", "beta", "observe", "dev-1", "--no-screenshot"]))
+    rb = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert rb["unchangedStreak"] == 0
+    assert "stagnantWarning" not in rb
+
+    # release-display resets alpha
+    mobile_operator.dispatch(_parse(["--slot", "alpha", "release-display", "dev-1"]))
+    capsys.readouterr()
+    mobile_operator.dispatch(_parse(["--slot", "alpha", "observe", "dev-1", "--no-screenshot"]))
+    r4 = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert r4["unchangedStreak"] == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

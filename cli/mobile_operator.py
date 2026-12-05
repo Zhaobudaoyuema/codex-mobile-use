@@ -4,10 +4,12 @@
 默认所有界面动作均发往后台虚拟屏，不抢占用户主屏。
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -28,6 +30,23 @@ USER_CONFIG_PATH = Path(
         "~/.config/mobile-use/operator.env",
     )
 ).expanduser()
+
+PLAYBOOKS_PATH = Path(
+    os.environ.get(
+        "MOBILE_USE_PLAYBOOKS",
+        "~/.config/mobile-use/playbooks.json",
+    )
+).expanduser()
+
+LOOP_STATE_PATH = Path(
+    os.environ.get(
+        "MOBILE_USE_STATE_FILE",
+        "~/.config/mobile-use/loop_state.json",
+    )
+).expanduser()
+
+_STAGNANT_THRESHOLD = 2
+_VAR_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_.-]+)\}\}")
 
 
 def _load_user_config():
@@ -130,8 +149,14 @@ def dispatch(args):
     )
     if args.command_name == "observe" and getattr(args, "som", None):
         body = _render_som_overlay(body, args.som)
-    if args.command_name in {"observe", "batch"} and (args.compact or args.match):
-        body = _compact_observation(body, args.match)
+    if args.command_name in {"observe", "batch", "shortcut-run"}:
+        body = _apply_loop_guard(args, body)
+    elif args.command_name == "release-display" and status == 200:
+        _reset_loop_state(args.target_id, _resolve_slot(args))
+    if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url"}:
+        body = _attach_app_tips(args, body)
+    if args.command_name in {"observe", "batch", "shortcut-run"} and (getattr(args, "compact", False) or getattr(args, "match", None)):
+        body = _compact_observation(body, getattr(args, "match", None))
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
     print_json({"status": status, "body": body})
@@ -273,10 +298,261 @@ def _render_som_overlay(body, output_path):
 
 
 _DISPLAY_SCOPED_COMMANDS = {
-    "observe", "launch", "open-url", "tap", "swipe", "long-press", "input", "back", "batch",
+    "observe", "launch", "open-url", "tap", "swipe", "long-press", "input", "back", "batch", "shortcut-run",
     "home", "recents", "notifications", "quick-settings",
     "clipboard-set", "clipboard-clear",
 }
+
+
+def _resolve_slot(args):
+    return getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT") or "default"
+
+
+def _playbooks_file():
+    env_path = os.environ.get("MOBILE_USE_PLAYBOOKS")
+    return Path(env_path).expanduser() if env_path else PLAYBOOKS_PATH
+
+
+def _loop_state_file():
+    env_path = os.environ.get("MOBILE_USE_STATE_FILE")
+    return Path(env_path).expanduser() if env_path else LOOP_STATE_PATH
+
+
+def _load_json_file(path, default):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else dict(default)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return dict(default)
+
+
+def _save_json_file(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _load_playbooks():
+    data = _load_json_file(_playbooks_file(), {"shortcuts": {}, "tips": {}})
+    if not isinstance(data.get("shortcuts"), dict):
+        data["shortcuts"] = {}
+    if not isinstance(data.get("tips"), dict):
+        data["tips"] = {}
+    return data
+
+
+def _save_playbooks(data):
+    _save_json_file(_playbooks_file(), data)
+
+
+def _substitute_vars(obj, variables):
+    if isinstance(obj, str):
+        def _repl(match):
+            key = match.group(1)
+            if key not in variables:
+                raise ValueError(f"missing required shortcut variable: {{{{{key}}}}}")
+            return str(variables[key])
+        return _VAR_PATTERN.sub(_repl, obj)
+    if isinstance(obj, list):
+        return [_substitute_vars(item, variables) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute_vars(v, variables) for k, v in obj.items()}
+    return obj
+
+
+def _parse_kv_vars(pairs):
+    result = {}
+    for item in pairs or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"invalid --var format (expected key=value): {item}")
+        result[key.strip()] = value
+    return result
+
+
+def compute_ui_hash(nodes, package_name=""):
+    """Compute a deterministic structural fingerprint of a UI tree for reflection & loop detection."""
+    hasher = hashlib.sha256()
+    hasher.update((package_name or "").encode("utf-8"))
+    for node in _walk_nodes(nodes):
+        b = node.get("bounds") if isinstance(node.get("bounds"), dict) else {}
+        sig = (
+            str(node.get("className") or ""),
+            str(node.get("viewId") or ""),
+            str(node.get("text") or ""),
+            str(node.get("contentDescription") or ""),
+            "1" if node.get("clickable") else "0",
+            "1" if node.get("checked") else "0",
+            "1" if node.get("selected") else "0",
+            "1" if node.get("focused") else "0",
+            f"{b.get('x1', '')},{b.get('y1', '')},{b.get('x2', '')},{b.get('y2', '')}",
+        )
+        hasher.update("|".join(sig).encode("utf-8"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()[:16]
+
+
+def _apply_loop_guard(args, body):
+    """Track uiHash across turns per (target_id, slot) and warn on stagnant loops."""
+    if not isinstance(body, dict) or body.get("status") != "ok":
+        return body
+    result = body.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("nodes"), (dict, list)):
+        return body
+
+    pkg = result.get("package") or result.get("packageName") or ""
+    ui_hash = compute_ui_hash(result["nodes"], pkg)
+    state_path = _loop_state_file()
+    state = _load_json_file(state_path, {})
+    slot_key = f"{args.target_id}:{_resolve_slot(args)}"
+    prev = state.get(slot_key) if isinstance(state.get(slot_key), dict) else None
+
+    if prev and prev.get("lastUiHash"):
+        changed = ui_hash != prev["lastUiHash"]
+        streak = 0 if changed else int(prev.get("unchangedStreak", 0)) + 1
+    else:
+        changed = None
+        streak = 0
+
+    state[slot_key] = {
+        "lastUiHash": ui_hash,
+        "unchangedStreak": streak,
+        "lastPackage": pkg,
+        "updatedAt": int(time.time()),
+    }
+    try:
+        _save_json_file(state_path, state)
+    except OSError:
+        pass
+
+    result["uiHash"] = ui_hash
+    if changed is not None:
+        result["screenChanged"] = changed
+    result["unchangedStreak"] = streak
+    if streak >= _STAGNANT_THRESHOLD:
+        result["stagnantWarning"] = (
+            f"页面已连续 {streak} 次未发生变化（uiHash={ui_hash}）。"
+            "请勿原样重试：建议改用 back、observe --som 视觉定位、换入口，或调用 handoff-to-main 请用户接管。"
+        )
+    return body
+
+
+def _reset_loop_state(target_id, slot):
+    state_path = _loop_state_file()
+    state = _load_json_file(state_path, {})
+    slot_key = f"{target_id}:{slot}"
+    if slot_key in state:
+        state.pop(slot_key, None)
+        try:
+            _save_json_file(state_path, state)
+        except OSError:
+            pass
+
+
+def _attach_app_tips(args, body):
+    """Automatically surface saved App Tips when operating on a known package."""
+    if not isinstance(body, dict):
+        return body
+    result = body.get("result")
+    if not isinstance(result, dict):
+        return body
+    pkg = (
+        result.get("package")
+        or result.get("packageName")
+        or getattr(args, "package_name", None)
+        or ""
+    )
+    if not pkg:
+        return body
+    tips = _load_playbooks().get("tips", {}).get(pkg)
+    if tips:
+        result["appTips"] = list(tips)
+    return body
+
+
+def shortcut_save(args):
+    try:
+        steps = json.loads(args.steps)
+    except json.JSONDecodeError as exc:
+        print_json({"status": "error", "detail": f"invalid --steps JSON: {exc}"})
+        return 1
+    if not isinstance(steps, list) or not (1 <= len(steps) <= 8) or not all(isinstance(s, dict) for s in steps):
+        print_json({"status": "error", "detail": "steps must be a JSON array of 1-8 step objects"})
+        return 1
+    data = _load_playbooks()
+    entry = {"steps": steps, "updatedAt": int(time.time())}
+    if args.package_name:
+        entry["package"] = args.package_name
+    if args.description:
+        entry["description"] = args.description
+    data["shortcuts"][args.name] = entry
+    _save_playbooks(data)
+    print_json({"status": "ok", "saved": args.name, "shortcut": entry})
+    return 0
+
+
+def shortcut_list(args):
+    shortcuts = _load_playbooks().get("shortcuts", {})
+    if args.package_name:
+        shortcuts = {k: v for k, v in shortcuts.items() if v.get("package") == args.package_name}
+    print_json({"status": "ok", "shortcuts": shortcuts})
+    return 0
+
+
+def shortcut_delete(args):
+    data = _load_playbooks()
+    removed = data["shortcuts"].pop(args.name, None)
+    if removed is None:
+        print_json({"status": "error", "detail": f"shortcut not found: {args.name}"})
+        return 1
+    _save_playbooks(data)
+    print_json({"status": "ok", "deleted": args.name})
+    return 0
+
+
+def tip_add(args):
+    tip = args.tip.strip()
+    if not tip:
+        print_json({"status": "error", "detail": "tip must not be empty"})
+        return 1
+    data = _load_playbooks()
+    tips = data["tips"].setdefault(args.package_name, [])
+    if tip not in tips:
+        tips.append(tip)
+        _save_playbooks(data)
+    print_json({"status": "ok", "package": args.package_name, "tips": tips})
+    return 0
+
+
+def tip_list(args):
+    all_tips = _load_playbooks().get("tips", {})
+    if args.package_name:
+        print_json({"status": "ok", "package": args.package_name, "tips": all_tips.get(args.package_name, [])})
+    else:
+        print_json({"status": "ok", "tips": all_tips})
+    return 0
+
+
+def tip_delete(args):
+    data = _load_playbooks()
+    tips = data["tips"].get(args.package_name)
+    if not tips:
+        print_json({"status": "error", "detail": f"no tips for package: {args.package_name}"})
+        return 1
+    if args.all:
+        data["tips"].pop(args.package_name, None)
+        _save_playbooks(data)
+        print_json({"status": "ok", "package": args.package_name, "tips": []})
+        return 0
+    idx = args.index
+    if idx is None or idx < 1 or idx > len(tips):
+        print_json({"status": "error", "detail": f"index out of range (1..{len(tips)})"})
+        return 1
+    removed = tips.pop(idx - 1)
+    if not tips:
+        data["tips"].pop(args.package_name, None)
+    _save_playbooks(data)
+    print_json({"status": "ok", "package": args.package_name, "deleted": removed, "tips": tips})
+    return 0
 
 
 def _build_action(args):
@@ -363,6 +639,24 @@ def _build_action_fields(args):
         }
     if args.command_name == "batch":
         steps = json.loads(args.steps)
+        fields = {
+            "timeout": args.timeout,
+            "steps": steps,
+            "observeAfter": not args.no_observe,
+        }
+        if args.snapshot_id:
+            fields["snapshotId"] = args.snapshot_id
+        return "ui.batch", fields
+    if args.command_name == "shortcut-run":
+        shortcuts = _load_playbooks().get("shortcuts", {})
+        entry = shortcuts.get(args.name)
+        if not entry:
+            raise SystemExit(f"shortcut not found: {args.name}")
+        try:
+            variables = _parse_kv_vars(args.var)
+            steps = _substitute_vars(entry["steps"], variables)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
         fields = {
             "timeout": args.timeout,
             "steps": steps,
@@ -508,6 +802,41 @@ def build_parser():
     batch.add_argument("--match", default=None, help="filter compact nodes by regex")
     add_snapshot_flag(batch)
     add_display_flags(batch)
+
+    sc_save = sub.add_parser("shortcut-save", help="save a reusable ui.batch shortcut macro to local playbooks")
+    sc_save.add_argument("name")
+    sc_save.add_argument("--steps", required=True, help="JSON array of 1-8 steps (supports {{var}} placeholders)")
+    sc_save.add_argument("--package-name", default=None, help="associated app package name")
+    sc_save.add_argument("--description", default=None, help="human-readable description")
+
+    sc_list = sub.add_parser("shortcut-list", help="list saved shortcut macros")
+    sc_list.add_argument("--package-name", default=None, help="filter by package name")
+
+    sc_del = sub.add_parser("shortcut-delete", help="delete a saved shortcut macro")
+    sc_del.add_argument("name")
+
+    sc_run = sub.add_parser("shortcut-run", help="run a saved shortcut macro on the background virtual display")
+    sc_run.add_argument("target_id")
+    sc_run.add_argument("name")
+    sc_run.add_argument("--var", action="append", default=[], help="placeholder variable in key=value form (repeatable)")
+    sc_run.add_argument("--timeout", type=float, default=30)
+    sc_run.add_argument("--no-observe", action="store_true", help="skip final observe snapshot")
+    sc_run.add_argument("--compact", action="store_true", help="flatten useful nodes from final observe")
+    sc_run.add_argument("--match", default=None, help="filter compact nodes by regex")
+    add_snapshot_flag(sc_run)
+    add_display_flags(sc_run)
+
+    t_add = sub.add_parser("tip-add", help="record a persistent App tip / pitfall note for a package")
+    t_add.add_argument("package_name")
+    t_add.add_argument("tip")
+
+    t_list = sub.add_parser("tip-list", help="list saved App tips")
+    t_list.add_argument("package_name", nargs="?", default=None)
+
+    t_del = sub.add_parser("tip-delete", help="delete a saved App tip by 1-based index or --all")
+    t_del.add_argument("package_name")
+    t_del.add_argument("index", type=int, nargs="?", default=None)
+    t_del.add_argument("--all", action="store_true", help="delete all tips for this package")
     return parser
 
 
@@ -520,9 +849,21 @@ def main():
         return list_devices(args)
     if args.command_name == "status":
         return device_status(args)
+    if args.command_name == "shortcut-save":
+        return shortcut_save(args)
+    if args.command_name == "shortcut-list":
+        return shortcut_list(args)
+    if args.command_name == "shortcut-delete":
+        return shortcut_delete(args)
+    if args.command_name == "tip-add":
+        return tip_add(args)
+    if args.command_name == "tip-list":
+        return tip_list(args)
+    if args.command_name == "tip-delete":
+        return tip_delete(args)
     if args.command_name in {
         "device-status", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
-        "observe", "tap", "swipe", "long-press", "input", "batch",
+        "observe", "tap", "swipe", "long-press", "input", "batch", "shortcut-run",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",
     }:

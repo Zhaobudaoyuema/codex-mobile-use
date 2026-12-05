@@ -35,11 +35,13 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 1. 多 AI 并行时传入 `--slot <name>`（或在 `operator.env` 设置 `MOBILE_USE_SLOT`，最多 3 块并发虚拟屏互不干扰）。
 2. 用 `launch <device_id> <package_name>` 或 `open-url <device_id> <url>`（DeepLink 直达）在后台虚拟屏启动目标页；对于固定多步流程优先用 `batch <device_id> --steps '[...]' --compact` 一次下发连续执行，减少往返。
-3. `observe <device_id> --no-screenshot --compact` 获取脱敏节点（含 `checked/selected/focused` 控件状态）和 `snapshotId`；已知目标时加 `--match '<关键词|viewId片段>'`。节点不足或需视觉定位时用 `observe <device_id> --som /tmp/som.jpg` 生成 Set-of-Marks 编号框截图。
-4. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
-5. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
-6. 遇到登录密码、短信验证码、图形验证、人脸/指纹、扫码或支付时，执行 `handoff-to-main <device_id>` 把 App 移回主屏请用户接管。
-7. 任务完成后调用 `release-display <device_id>` 及时销毁当前槽位后台虚拟屏并还原静音（即使未显式调用，空闲 3 分钟也会自动销毁）。
+3. `observe <device_id> --no-screenshot --compact` 获取脱敏节点（含 `checked/selected/focused` 控件状态）、`snapshotId` 与结构指纹 `uiHash`；已知目标时加 `--match '<关键词|viewId片段>'`。节点不足或需视觉定位时用 `observe <device_id> --som /tmp/som.jpg` 生成 Set-of-Marks 编号框截图。
+4. **状态核验与死循环熔断**：每次 `observe` / `batch` / `shortcut-run` 自动返回 `uiHash`、`screenChanged`、`unchangedStreak`。一旦出现 `stagnantWarning`（同一槽位连续 ≥2 次页面无变化），禁止原样重试，必须切换策略（`back`、改用 `observe --som`、换入口或 `handoff-to-main`）。
+5. **Shortcut 宏与 Tips 记忆**：高频固定路径用 `shortcut-save` 沉淀成带 `{{var}}` 占位符的宏，后续用 `shortcut-run` 一键跑完；踩过的 App 坑用 `tip-add <pkg> "<经验>"` 记录，之后操作该 App 时返回结果会自动附带 `appTips`。
+6. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
+7. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
+8. 遇到登录密码、短信验证码、图形验证、人脸/指纹、扫码或支付时，执行 `handoff-to-main <device_id>` 把 App 移回主屏请用户接管。
+9. 任务完成后调用 `release-display <device_id>` 及时销毁当前槽位后台虚拟屏并还原静音（同时重置该槽位的死循环计数；即使未显式调用，空闲 3 分钟也会自动销毁）。
 
 页面变化后不得复用旧坐标或旧 `snapshotId`。收到 `stale_ref` 时重新观察，不要原样重试。同一页面连续两次观察无实质变化时不要空观察，应基于已有依据走下一步，或说明缺失节点请用户接管。默认使用 `--no-screenshot`，仅在节点不足时带截图观察一次。
 
@@ -53,9 +55,17 @@ python3 <skill目录>/mobile_operator.py status <device_id>
 python3 <skill目录>/mobile_operator.py device-status <device_id>
 python3 <skill目录>/mobile_operator.py apps <device_id> --timeout 30
 python3 <skill目录>/mobile_operator.py launch <device_id> <package_name>
+python3 <skill目录>/mobile_operator.py open-url <device_id> "<scheme://...>"
 python3 <skill目录>/mobile_operator.py take-from-main <device_id>
 python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --compact
 python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --match '搜索|日期|city|date'
+python3 <skill目录>/mobile_operator.py observe <device_id> --som /tmp/som.jpg
+python3 <skill目录>/mobile_operator.py batch <device_id> --steps '[...]' --compact
+python3 <skill目录>/mobile_operator.py shortcut-save <name> --steps '[...]' --package-name <pkg> --description "<说明>"
+python3 <skill目录>/mobile_operator.py shortcut-run <device_id> <name> --var key=value --compact
+python3 <skill目录>/mobile_operator.py shortcut-list [--package-name <pkg>]
+python3 <skill目录>/mobile_operator.py tip-add <package_name> "<避坑经验>"
+python3 <skill目录>/mobile_operator.py tip-list [package_name]
 python3 <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py swipe <device_id> <sx> <sy> <ex> <ey> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py long-press <device_id> <x> <y> --duration-ms 800 --snapshot-id <snap>

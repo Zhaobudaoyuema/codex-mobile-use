@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Switch
@@ -19,11 +20,13 @@ import android.widget.Toast
 import com.nami.mobileuse.R
 import com.nami.mobileuse.core.WirelessAdbPolicy
 
-/** 手机内无线调试配对、连接与解除配对；不需要电脑终端。 */
+/** 极简 3 步向导式无线调试配对页；手动填端口与高级选项默认折叠。 */
 class WirelessDebugActivity : Activity() {
     private lateinit var manager: WirelessAdbManager
     private var pendingNotificationStart = false
     private var pendingPairingPort: Int? = null
+    private var primaryMode: PrimaryMode = PrimaryMode.START_PAIRING
+
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() {
@@ -32,24 +35,45 @@ class WirelessDebugActivity : Activity() {
         }
     }
 
+    private enum class PrimaryMode {
+        START_PAIRING,
+        REOPEN_WIRELESS_SETTINGS,
+        CONNECT_NOW,
+        DONE_RETURN,
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_wireless_debug)
         manager = WirelessAdbManager.get(this)
+
+        findViewById<Button>(R.id.back_button).setOnClickListener { finish() }
         findViewById<Button>(R.id.open_developer_options).setOnClickListener {
             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
         }
         findViewById<Button>(R.id.open_wireless_debugging).setOnClickListener { openWirelessDebugging() }
+
         findViewById<Button>(R.id.start_pairing).setOnClickListener {
-            val raw = findViewById<EditText>(R.id.pairing_port).text.toString()
-            val port = if (raw.isBlank()) null else WirelessAdbPolicy.port(raw)
-            if (raw.isNotBlank() && port == null) {
-                toast("配对端口必须是 1–65535")
-            } else if (ensurePairingPrerequisites()) {
-                beginPairingWithNotifications(port)
+            when (primaryMode) {
+                PrimaryMode.START_PAIRING -> startPairingFlow()
+                PrimaryMode.REOPEN_WIRELESS_SETTINGS -> openWirelessDebugging()
+                PrimaryMode.CONNECT_NOW -> {
+                    manager.requestConnect(null)
+                    toast("正在连接后台助手…")
+                }
+                PrimaryMode.DONE_RETURN -> finish()
             }
         }
+        findViewById<Button>(R.id.re_pair_button).setOnClickListener { startPairingFlow() }
         findViewById<Button>(R.id.stop_pairing).setOnClickListener { manager.cancelPairing() }
+
+        findViewById<Button>(R.id.advanced_toggle).setOnClickListener { view ->
+            val section = findViewById<View>(R.id.advanced_section)
+            val expanding = section.visibility != View.VISIBLE
+            section.visibility = if (expanding) View.VISIBLE else View.GONE
+            (view as Button).text = if (expanding) "收起高级选项  －" else "高级选项与手动填端口  ＋"
+        }
+
         findViewById<Button>(R.id.submit_pairing).setOnClickListener {
             val rawPort = findViewById<EditText>(R.id.pairing_port).text.toString()
             val port = WirelessAdbPolicy.port(rawPort)
@@ -79,6 +103,16 @@ class WirelessDebugActivity : Activity() {
         }
     }
 
+    private fun startPairingFlow() {
+        val raw = findViewById<EditText>(R.id.pairing_port).text.toString()
+        val port = if (raw.isBlank()) null else WirelessAdbPolicy.port(raw)
+        if (raw.isNotBlank() && port == null) {
+            toast("配对端口必须是 1–65535")
+        } else if (ensurePairingPrerequisites()) {
+            beginPairingWithNotifications(port)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val auto = findViewById<Switch>(R.id.auto_connect)
@@ -93,25 +127,93 @@ class WirelessDebugActivity : Activity() {
     override fun onPause() {
         handler.removeCallbacks(refresh)
         super.onPause()
-        // 不停止 helper；只有用户停用后台、暂停 Relay 或解除配对才撤销执行面。
     }
 
     private fun render() {
-        val wireless = when (manager.wirelessDebuggingEnabled()) {
-            true -> "无线调试：已开启"
-            false -> "无线调试：未开启（请手动打开）"
-            null -> "无线调试：状态不可读"
+        val pill = findViewById<TextView>(R.id.wireless_pill)
+        val statusText = findViewById<TextView>(R.id.wireless_status)
+        val detailText = findViewById<TextView>(R.id.wireless_detail)
+        val primaryButton = findViewById<Button>(R.id.start_pairing)
+        val rePairButton = findViewById<Button>(R.id.re_pair_button)
+        val stopButton = findViewById<Button>(R.id.stop_pairing)
+        val guideCard = findViewById<View>(R.id.guide_card)
+        val step1Caption = findViewById<TextView>(R.id.step1_caption)
+        val wirelessOn = manager.wirelessDebuggingEnabled()
+
+        step1Caption.text = when (wirelessOn) {
+            true -> "已检测到「无线调试」已开启 ✓"
+            false -> "尚未开启，请先点右侧「去开启」打开无线调试开关"
+            null -> "在开发者选项中打开「USB 调试」和「无线调试」（不用插线）"
         }
-        val pairing = if (manager.paired()) "已保存配对身份" else "未配对"
-        val helper = if (manager.helperReady()) "后台助手已连接" else "后台助手未连接"
-        findViewById<TextView>(R.id.wireless_status).text = "$wireless · $pairing · $helper"
-        findViewById<TextView>(R.id.wireless_detail).text = manager.detail.ifBlank {
-            when (manager.state) {
-                WirelessAdbManager.STATE_READY -> "后台助手已独立运行"
-                WirelessAdbManager.STATE_PAIRED -> "已配对，可自动或手动连接"
-                else -> "配对由你显式开始，不会自动开启 ADB"
+        step1Caption.setTextColor(getColor(if (wirelessOn == true) R.color.status_ok else R.color.text_secondary))
+
+        val isPairingActive = manager.state == WirelessAdbManager.STATE_DISCOVERING ||
+            manager.state == WirelessAdbManager.STATE_PAIR_INPUT ||
+            manager.state == WirelessAdbManager.STATE_PAIRING
+
+        when {
+            manager.helperReady() -> {
+                setPill(pill, "已连接", R.drawable.bg_pill_ok, R.color.status_ok)
+                statusText.text = "后台助手已连接 ✓"
+                detailText.text = "可以返回首页了，现在天上飞能在后台虚拟屏稳定运行。"
+                primaryMode = PrimaryMode.DONE_RETURN
+                primaryButton.text = "完成，返回首页"
+                rePairButton.visibility = View.GONE
+                stopButton.visibility = View.GONE
+                guideCard.visibility = View.GONE
+            }
+            isPairingActive -> {
+                setPill(pill, "监听配对中", R.drawable.bg_pill_attention, R.color.status_attention)
+                statusText.text = "正在等待你填入 6 位配对码"
+                detailText.text = manager.detail.ifBlank {
+                    "请打开系统「无线调试」→ 点「使用配对码配对」，然后直接下拉通知栏填码。"
+                }
+                primaryMode = PrimaryMode.REOPEN_WIRELESS_SETTINGS
+                primaryButton.text = "打开系统「无线调试」"
+                rePairButton.visibility = View.GONE
+                stopButton.visibility = View.VISIBLE
+                guideCard.visibility = View.VISIBLE
+            }
+            manager.state == WirelessAdbManager.STATE_CONNECTING -> {
+                setPill(pill, "连接中", R.drawable.bg_pill_attention, R.color.status_attention)
+                statusText.text = "正在连接后台助手…"
+                detailText.text = manager.detail.ifBlank { "正在自动发现无线调试连接端口，请稍候。" }
+                primaryMode = PrimaryMode.CONNECT_NOW
+                primaryButton.text = "重试连接"
+                rePairButton.visibility = View.VISIBLE
+                stopButton.visibility = View.GONE
+                guideCard.visibility = View.VISIBLE
+            }
+            manager.paired() -> {
+                setPill(pill, "已配对", R.drawable.bg_pill_attention, R.color.status_attention)
+                statusText.text = "已配对，点下方一键连接"
+                detailText.text = manager.detail.ifBlank {
+                    if (wirelessOn == false) "请先在系统设置里打开「无线调试」开关，再点下方连接。"
+                    else "无需重新配对，直接点击下方按钮连接后台助手。"
+                }
+                primaryMode = PrimaryMode.CONNECT_NOW
+                primaryButton.text = "一键连接后台助手"
+                rePairButton.visibility = View.VISIBLE
+                stopButton.visibility = View.GONE
+                guideCard.visibility = View.VISIBLE
+            }
+            else -> {
+                setPill(pill, "未配对", R.drawable.bg_pill_attention, R.color.status_attention)
+                statusText.text = "按下面 3 步完成配对"
+                detailText.text = manager.detail.ifBlank { "全程不用插数据线，也不用手动抄端口号。" }
+                primaryMode = PrimaryMode.START_PAIRING
+                primaryButton.text = "一键开始配对（自动打开无线调试）"
+                rePairButton.visibility = View.GONE
+                stopButton.visibility = View.GONE
+                guideCard.visibility = View.VISIBLE
             }
         }
+    }
+
+    private fun setPill(view: TextView, text: String, bgRes: Int, colorRes: Int) {
+        view.text = text
+        view.setBackgroundResource(bgRes)
+        view.setTextColor(getColor(colorRes))
     }
 
     private fun beginPairingWithNotifications(port: Int?) {
@@ -119,7 +221,7 @@ class WirelessDebugActivity : Activity() {
             pendingNotificationStart = false
             pendingPairingPort = null
             manager.startPairing(port)
-            toast("已开始后台监听，即将打开系统无线调试；点“使用配对码配对”后直接在通知栏填码")
+            toast("已开始后台监听，点“使用配对码配对”后直接下拉通知栏填码")
             openWirelessDebugging()
             return
         }
@@ -130,7 +232,7 @@ class WirelessDebugActivity : Activity() {
             pendingNotificationStart = true
             pendingPairingPort = port
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
-            toast("允许通知后会继续本次配对；不会提前静默开始")
+            toast("允许通知后会继续本次配对")
         } else {
             showNotificationBlocked()
         }
@@ -145,7 +247,6 @@ class WirelessDebugActivity : Activity() {
         if (grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED &&
             WirelessPairingNotifier.canPost(this)
         ) {
-            // 只恢复这一次待处理点击，不由 onResume 再重复启动。
             manager.startPairing(port)
             openWirelessDebugging()
         } else {
@@ -155,22 +256,22 @@ class WirelessDebugActivity : Activity() {
 
     private fun showNotificationBlocked() {
         AlertDialog.Builder(this)
-            .setTitle("未开始通知配对")
-            .setMessage("请允许天上飞通知，并确认“无线调试配对”频道未被关闭。也可使用分屏，在本页手填配对端口和六位码后直接配对。")
+            .setTitle("需要开启通知权限")
+            .setMessage("免切后台配对需要通过通知栏输入 6 位码。请允许天上飞通知，或展开下方“高级选项”手填端口。")
             .setPositiveButton("打开通知设置") { _, _ ->
                 startActivity(
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
                 )
             }
-            .setNegativeButton("使用分屏手填", null)
+            .setNegativeButton("稍后", null)
             .show()
     }
 
     private fun ensurePairingPrerequisites(): Boolean {
         val problem = manager.pairingPrerequisiteProblem() ?: return true
         AlertDialog.Builder(this)
-            .setTitle("先完成手机控制设置")
+            .setTitle("先完成前置设置")
             .setMessage(problem)
             .setPositiveButton(R.string.continue_action, null)
             .show()

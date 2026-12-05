@@ -19,19 +19,35 @@ import com.nami.mobileuse.wireless.WirelessAdbManager
 import com.nami.mobileuse.wireless.WirelessDebugActivity
 
 /**
- * 天上飞 v0.9.0 入口 UI：
- * 纯后台虚拟屏模式，无须无障碍权限、无短信权限。
- * 提供一键「暂停让开 / 恢复」、无线调试配对、悬浮预览小窗、后台静音与防误划保活开关。
+ * 天上飞 v0.9.3 极简引导首页：
+ * 顶栏状态胶囊 + 单一焦点状态卡（只给当前唯一主动作）+ 两行健康清单 + 折叠开关与设置。
  */
 class MainActivity : Activity() {
     private lateinit var updateManager: UpdateManager
     private lateinit var deviceCode: String
+    private var primaryActionMode: PrimaryActionMode = PrimaryActionMode.OPEN_PAIRING
+    private var secondaryActionMode: SecondaryActionMode = SecondaryActionMode.NONE
+
     private val handler = Handler(Looper.getMainLooper())
     private val refreshRunnable = object : Runnable {
         override fun run() {
             refresh()
             handler.postDelayed(this, 1000L)
         }
+    }
+
+    private enum class PrimaryActionMode {
+        OPEN_PAIRING,
+        RECONNECT_HELPER,
+        REAUTHORIZE_RELAY,
+        RESUME_FROM_PAUSE,
+        NONE,
+    }
+
+    private enum class SecondaryActionMode {
+        OPEN_WIRELESS_SETTINGS,
+        RELEASE_DISPLAY,
+        NONE,
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,32 +62,55 @@ class MainActivity : Activity() {
         deviceCode = MobileUseForegroundService.getOrCreateDeviceId(this)
         findViewById<TextView>(R.id.device_code).text = deviceCode
 
-        findViewById<Button>(R.id.open_wireless_debug_settings).setOnClickListener {
-            startActivity(Intent(this, WirelessDebugActivity::class.java))
+        findViewById<Button>(R.id.primary_action).setOnClickListener {
+            when (primaryActionMode) {
+                PrimaryActionMode.OPEN_PAIRING -> openWirelessDebug()
+                PrimaryActionMode.RECONNECT_HELPER -> {
+                    WirelessAdbManager.get(this).requestConnect(null)
+                    Toast.makeText(this, "正在重连后台助手…", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+                PrimaryActionMode.REAUTHORIZE_RELAY -> {
+                    MobileUseForegroundService.instance?.reauthorizeRelay()
+                    refresh()
+                }
+                PrimaryActionMode.RESUME_FROM_PAUSE -> {
+                    prefs.edit().putBoolean(MobileUseForegroundService.KEY_PAUSED, false).commit()
+                    MobileUseForegroundService.startService(this, MobileUseForegroundService.ACTION_RESUME)
+                    Toast.makeText(this, "已恢复后台运行", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+                PrimaryActionMode.NONE -> Unit
+            }
         }
+
         findViewById<Button>(R.id.step_aside_toggle).setOnClickListener {
             val service = MobileUseForegroundService.instance
-            val paused = service?.isPaused() ?: prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false)
-            if (!paused) {
-                if (service != null) {
-                    service.stepAside()
-                } else {
-                    prefs.edit().putBoolean(MobileUseForegroundService.KEY_PAUSED, true).commit()
-                    KeepAliveJobService.cancel(this)
-                }
-                Toast.makeText(this, "已暂停让开，虚拟屏与助手已关闭", Toast.LENGTH_SHORT).show()
+            if (service != null) {
+                service.stepAside()
             } else {
-                prefs.edit().putBoolean(MobileUseForegroundService.KEY_PAUSED, false).commit()
-                MobileUseForegroundService.startService(this, MobileUseForegroundService.ACTION_RESUME)
-                Toast.makeText(this, "已恢复后台运行", Toast.LENGTH_SHORT).show()
+                prefs.edit().putBoolean(MobileUseForegroundService.KEY_PAUSED, true).commit()
+                KeepAliveJobService.cancel(this)
             }
+            Toast.makeText(this, "已暂停让开，虚拟屏与助手已关闭", Toast.LENGTH_SHORT).show()
             refresh()
         }
-        findViewById<Button>(R.id.release_display_now).setOnClickListener {
-            MobileUseForegroundService.instance?.releaseVirtualDisplay("已手动销毁后台屏")
-            Toast.makeText(this, "已销毁后台虚拟屏", Toast.LENGTH_SHORT).show()
-            refresh()
+
+        findViewById<Button>(R.id.secondary_text_action).setOnClickListener {
+            when (secondaryActionMode) {
+                SecondaryActionMode.OPEN_WIRELESS_SETTINGS -> openWirelessDebug()
+                SecondaryActionMode.RELEASE_DISPLAY -> {
+                    MobileUseForegroundService.instance?.releaseVirtualDisplay("已手动销毁后台屏")
+                    Toast.makeText(this, "已关闭后台虚拟屏", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+                SecondaryActionMode.NONE -> Unit
+            }
         }
+
+        findViewById<View>(R.id.row_helper_state).setOnClickListener { openWirelessDebug() }
+        findViewById<Button>(R.id.open_wireless_debug_settings).setOnClickListener { openWirelessDebug() }
+
         findViewById<Button>(R.id.copy_device_code).setOnClickListener {
             val clipboard = getSystemService(ClipboardManager::class.java)
             clipboard.setPrimaryClip(ClipData.newPlainText("${getString(R.string.app_name)} device code", deviceCode))
@@ -88,12 +127,12 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.open_install_settings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
         }
-        findViewById<Button>(R.id.permission_details_toggle).setOnClickListener { button ->
+        findViewById<Button>(R.id.preferences_toggle).setOnClickListener { button ->
             toggleSection(
                 button as Button,
-                findViewById(R.id.permission_details),
-                R.string.why_permissions,
-                R.string.hide_permissions,
+                findViewById(R.id.preferences_section),
+                R.string.preferences_toggle,
+                R.string.hide_preferences,
             )
         }
         findViewById<Button>(R.id.more_settings_toggle).setOnClickListener { button ->
@@ -113,10 +152,6 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, !enabled).commit()
             }
             WirelessAdbManager.get(this).onSettingsChanged()
-            refresh()
-        }
-        findViewById<Button>(R.id.reauthorize_relay).setOnClickListener {
-            MobileUseForegroundService.instance?.reauthorizeRelay()
             refresh()
         }
 
@@ -185,25 +220,34 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    private fun openWirelessDebug() {
+        startActivity(Intent(this, WirelessDebugActivity::class.java))
+    }
+
     private fun refresh() {
         val prefs = getSharedPreferences(MobileUseForegroundService.PREFS_NAME, MODE_PRIVATE)
         val service = MobileUseForegroundService.instance
+        val wireless = WirelessAdbManager.get(this)
         val paused = service?.isPaused() ?: prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false)
         val relayEnabled = service?.relayEnabled() ?: prefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true)
+        val relayConnected = service?.relayConnected() == true
+        val authRequired = service?.relayAuthorizationRequired() == true
+        val paired = wireless.paired()
 
+        val statusPill = findViewById<TextView>(R.id.service_status)
         val setupTitle = findViewById<TextView>(R.id.setup_title)
-        val serviceStatus = findViewById<TextView>(R.id.service_status)
-        val relayStatus = findViewById<TextView>(R.id.relay_status)
-        val reauthorizeRelay = findViewById<Button>(R.id.reauthorize_relay)
+        val heroDesc = findViewById<TextView>(R.id.hero_description)
+        val primaryButton = findViewById<Button>(R.id.primary_action)
         val stepAsideToggle = findViewById<Button>(R.id.step_aside_toggle)
-        val releaseDisplayNow = findViewById<Button>(R.id.release_display_now)
-        val backgroundStatus = findViewById<TextView>(R.id.background_status)
+        val secondaryTextAction = findViewById<Button>(R.id.secondary_text_action)
+        val checkRelayState = findViewById<TextView>(R.id.check_relay_state)
+        val checkHelperState = findViewById<TextView>(R.id.check_helper_state)
+
         val overlayStatus = findViewById<TextView>(R.id.overlay_permission_status)
         val batteryPermission = findViewById<TextView>(R.id.battery_permission_status)
         val installPermission = findViewById<TextView>(R.id.install_permission_status)
         val relayToggle = findViewById<Button>(R.id.relay_toggle)
 
-        stepAsideToggle.setText(if (paused) R.string.resume_from_step_aside else R.string.step_aside)
         relayToggle.setText(if (relayEnabled) R.string.pause_connection else R.string.resume_connection)
 
         val overlayGranted = Settings.canDrawOverlays(this)
@@ -218,64 +262,137 @@ class MainActivity : Activity() {
         installPermission.setText(if (installAllowed) R.string.permission_on else R.string.install_when_needed)
         installPermission.setTextColor(getColor(if (installAllowed) R.color.status_ok else R.color.text_muted))
 
-        if (paused) {
-            reauthorizeRelay.visibility = View.GONE
-            releaseDisplayNow.visibility = View.GONE
-            setupTitle.setText(R.string.setup_title_paused)
-            serviceStatus.setText(R.string.status_paused)
-            serviceStatus.setTextColor(getColor(R.color.text_muted))
-            relayStatus.setText(R.string.relay_step_aside)
-            backgroundStatus.setText(R.string.background_paused)
-            return
-        }
-
-        if (service == null) {
-            reauthorizeRelay.visibility = View.GONE
-            releaseDisplayNow.visibility = View.GONE
-            setupTitle.setText(R.string.setup_title_pending)
-            serviceStatus.setText(R.string.status_waiting)
-            serviceStatus.setTextColor(getColor(R.color.status_attention))
-            relayStatus.setText(if (relayEnabled) R.string.relay_connecting else R.string.relay_paused)
-            backgroundStatus.setText(R.string.background_helper_needed)
-            return
-        }
-
-        val bg = service.backgroundStatusForUi()
-        val bgState = bg.optString("state")
-        val hasDisplay = !bg.isNull("displayId")
-        releaseDisplayNow.visibility = if (hasDisplay) View.VISIBLE else View.GONE
-        backgroundStatus.text = when (bgState) {
-            "helper_unavailable" -> getString(R.string.background_helper_needed)
-            "ready" -> getString(R.string.background_helper_ready)
-            "background" -> {
-                val pkg = if (bg.isNull("package")) "—" else bg.optString("package", "—")
-                getString(R.string.background_active, bg.optInt("displayId"), pkg)
+        // 更新两行状态清单 - 1. 云端连接
+        when {
+            paused -> {
+                checkRelayState.text = "已暂停"
+                checkRelayState.setTextColor(getColor(R.color.text_muted))
             }
-            "locked" -> getString(R.string.background_locked)
-            else -> getString(R.string.background_disabled)
+            !relayEnabled -> {
+                checkRelayState.text = "已手动断开"
+                checkRelayState.setTextColor(getColor(R.color.text_muted))
+            }
+            authRequired -> {
+                checkRelayState.text = "授权已过期"
+                checkRelayState.setTextColor(getColor(R.color.status_attention))
+            }
+            relayConnected -> {
+                checkRelayState.text = "● 已连接"
+                checkRelayState.setTextColor(getColor(R.color.status_ok))
+            }
+            else -> {
+                checkRelayState.text = "连接中…"
+                checkRelayState.setTextColor(getColor(R.color.text_secondary))
+            }
         }
 
-        val authRequired = service.relayAuthorizationRequired()
-        reauthorizeRelay.visibility = if (authRequired) View.VISIBLE else View.GONE
-        val ready = !authRequired && service.relayConnected() && bg.optBoolean("helperReady", false)
-        setupTitle.setText(
-            when {
-                authRequired -> R.string.setup_title_authorization_expired
-                ready -> R.string.setup_title_ready
-                else -> R.string.setup_title_pending
-            },
-        )
-        serviceStatus.setText(if (ready) R.string.status_ready else R.string.status_attention)
-        serviceStatus.setTextColor(getColor(if (ready) R.color.status_ok else R.color.status_attention))
-        relayStatus.setText(
-            when {
-                !relayEnabled -> R.string.relay_paused
-                authRequired -> R.string.relay_authorization_expired
-                service.relayConnected() -> R.string.relay_online
-                else -> R.string.relay_connecting
-            },
-        )
-        relayStatus.setTextColor(getColor(if (authRequired) R.color.status_attention else R.color.text_secondary))
+        val bg = service?.backgroundStatusForUi()
+        val bgState = bg?.optString("state").orEmpty()
+        val helperReady = bg?.optBoolean("helperReady", false) == true
+        val hasDisplay = bg != null && !bg.isNull("displayId")
+
+        // 更新两行状态清单 - 2. 后台助手
+        when {
+            paused -> {
+                checkHelperState.text = "已暂停"
+                checkHelperState.setTextColor(getColor(R.color.text_muted))
+            }
+            helperReady -> {
+                checkHelperState.text = "● 已连接 ›"
+                checkHelperState.setTextColor(getColor(R.color.status_ok))
+            }
+            paired -> {
+                checkHelperState.text = "未连接，去重连 ›"
+                checkHelperState.setTextColor(getColor(R.color.status_attention))
+            }
+            else -> {
+                checkHelperState.text = "未配对，去配对 ›"
+                checkHelperState.setTextColor(getColor(R.color.accent_dark))
+            }
+        }
+
+        // 更新顶部胶囊与焦点卡片（保证同一时刻只有一个清晰主动作）
+        when {
+            paused -> {
+                setPill(statusPill, R.string.status_paused, R.drawable.bg_pill_muted, R.color.text_muted)
+                setupTitle.setText(R.string.setup_title_paused)
+                heroDesc.setText(R.string.hero_desc_paused)
+                primaryActionMode = PrimaryActionMode.RESUME_FROM_PAUSE
+                primaryButton.setText(R.string.resume_from_step_aside)
+                primaryButton.visibility = View.VISIBLE
+                stepAsideToggle.visibility = View.GONE
+                secondaryActionMode = SecondaryActionMode.NONE
+                secondaryTextAction.visibility = View.GONE
+            }
+            authRequired -> {
+                setPill(statusPill, R.string.status_attention, R.drawable.bg_pill_attention, R.color.status_attention)
+                setupTitle.setText(R.string.setup_title_authorization_expired)
+                heroDesc.setText(R.string.hero_desc_auth_expired)
+                primaryActionMode = PrimaryActionMode.REAUTHORIZE_RELAY
+                primaryButton.setText(R.string.reauthorize)
+                primaryButton.visibility = View.VISIBLE
+                stepAsideToggle.visibility = View.GONE
+                secondaryActionMode = SecondaryActionMode.NONE
+                secondaryTextAction.visibility = View.GONE
+            }
+            helperReady -> {
+                val activeRunning = bgState == "background" && hasDisplay
+                if (activeRunning) {
+                    val pkg = bg?.optString("package", "").orEmpty().ifBlank { "应用" }
+                    setPill(statusPill, R.string.status_running, R.drawable.bg_pill_ok, R.color.status_ok)
+                    setupTitle.setText(R.string.setup_title_running)
+                    heroDesc.text = getString(R.string.hero_desc_running, pkg)
+                } else if (bgState == "locked") {
+                    setPill(statusPill, R.string.status_ready, R.drawable.bg_pill_ok, R.color.status_ok)
+                    setupTitle.setText(R.string.setup_title_ready)
+                    heroDesc.setText(R.string.hero_desc_locked)
+                } else {
+                    setPill(statusPill, R.string.status_ready, R.drawable.bg_pill_ok, R.color.status_ok)
+                    setupTitle.setText(R.string.setup_title_ready)
+                    heroDesc.setText(R.string.hero_desc_ready)
+                }
+                primaryActionMode = PrimaryActionMode.NONE
+                primaryButton.visibility = View.GONE
+                stepAsideToggle.visibility = View.VISIBLE
+                if (hasDisplay) {
+                    secondaryActionMode = SecondaryActionMode.RELEASE_DISPLAY
+                    secondaryTextAction.setText(R.string.release_display_now)
+                    secondaryTextAction.visibility = View.VISIBLE
+                } else {
+                    secondaryActionMode = SecondaryActionMode.NONE
+                    secondaryTextAction.visibility = View.GONE
+                }
+            }
+            paired -> {
+                setPill(statusPill, R.string.status_reconnect, R.drawable.bg_pill_attention, R.color.status_attention)
+                setupTitle.setText(R.string.setup_title_reconnect)
+                heroDesc.setText(R.string.hero_desc_reconnect)
+                primaryActionMode = PrimaryActionMode.RECONNECT_HELPER
+                primaryButton.setText(R.string.action_reconnect_now)
+                primaryButton.visibility = View.VISIBLE
+                stepAsideToggle.visibility = View.GONE
+                secondaryActionMode = SecondaryActionMode.OPEN_WIRELESS_SETTINGS
+                secondaryTextAction.setText(R.string.action_open_wireless_settings)
+                secondaryTextAction.visibility = View.VISIBLE
+            }
+            else -> {
+                setPill(statusPill, R.string.status_waiting, R.drawable.bg_pill_attention, R.color.status_attention)
+                setupTitle.setText(R.string.setup_title_pending)
+                heroDesc.setText(R.string.hero_desc_pending)
+                primaryActionMode = PrimaryActionMode.OPEN_PAIRING
+                primaryButton.setText(R.string.action_go_pair)
+                primaryButton.visibility = View.VISIBLE
+                stepAsideToggle.visibility = View.GONE
+                secondaryActionMode = SecondaryActionMode.NONE
+                secondaryTextAction.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun setPill(view: TextView, textRes: Int, bgRes: Int, colorRes: Int) {
+        view.setText(textRes)
+        view.setBackgroundResource(bgRes)
+        view.setTextColor(getColor(colorRes))
     }
 
     private fun toggleSection(

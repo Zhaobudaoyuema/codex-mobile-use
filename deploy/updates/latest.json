@@ -1,6 +1,6 @@
 {
-  "versionCode": 23,
-  "versionName": "0.9.2",
-  "apkUrl": "https://relay.example.com/your-private-route/updates/nami-mobile-use-0.9.2.apk",
-  "sha256": "9eea990ba20c6a834e1d6aa513a2f7588f2013cd49d193ea0ba6c14433056dab"
+  "versionCode": 24,
+  "versionName": "0.9.3",
+  "apkUrl": "https://relay.example.com/your-private-route/updates/nami-mobile-use-0.9.3.apk",
+  "sha256": "753c3a007d20bcdf99045a12446b6a88e31a0fd45f5ac4f7d13c2275df5edcac"
 }

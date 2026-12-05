@@ -10,20 +10,21 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingStart="24dp"
-        android:paddingTop="28dp"
-        android:paddingEnd="24dp"
+        android:paddingStart="20dp"
+        android:paddingTop="24dp"
+        android:paddingEnd="20dp"
         android:paddingBottom="28dp">
 
+        <!-- 顶栏：图标 + 名称 + 状态胶囊 -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="56dp"
+            android:layout_height="48dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <ImageView
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:background="@drawable/bg_brand_mark"
                 android:clipToOutline="true"
                 android:contentDescription="@string/app_name"
@@ -45,138 +46,147 @@
                 android:id="@+id/service_status"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:background="@drawable/bg_pill_attention"
                 android:fontFamily="sans-serif-medium"
+                android:paddingStart="12dp"
+                android:paddingTop="5dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="5dp"
                 android:text="@string/checking"
                 android:textColor="@color/status_attention"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
         </LinearLayout>
 
-        <TextView
-            android:id="@+id/setup_title"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
-            android:fontFamily="sans-serif-rounded"
-            android:text="@string/setup_title_pending"
-            android:textColor="@color/text_primary"
-            android:textSize="28sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/relay_status"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="@string/checking_relay"
-            android:textColor="@color/text_secondary"
-            android:textSize="14sp" />
-
-        <Button
-            android:id="@+id/reauthorize_relay"
-            style="@style/PrimaryButton"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:layout_marginTop="12dp"
-            android:text="@string/reauthorize"
-            android:visibility="gone" />
-
+        <!-- 核心焦点卡：只展示当前最需要知道的一句话 + 唯一主操作 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:background="@drawable/bg_device_code"
+            android:background="@drawable/bg_hero_card"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="20dp">
 
             <TextView
-                style="@style/StepTitle"
+                android:id="@+id/setup_title"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/background_title" />
+                android:fontFamily="sans-serif-rounded"
+                android:text="@string/setup_title_pending"
+                android:textColor="@color/text_primary"
+                android:textSize="22sp"
+                android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/background_status"
-                style="@style/StepCaption"
+                android:id="@+id/hero_description"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="@string/background_helper_needed" />
+                android:layout_marginTop="8dp"
+                android:lineSpacingExtra="3dp"
+                android:text="@string/hero_desc_pending"
+                android:textColor="@color/text_secondary"
+                android:textSize="14sp" />
 
+            <!-- 主动作按钮（根据状态动态切换文案与行为） -->
             <Button
-                android:id="@+id/open_wireless_debug_settings"
+                android:id="@+id/primary_action"
                 style="@style/PrimaryButton"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="12dp"
-                android:text="@string/wireless_debug_settings" />
+                android:layout_height="50dp"
+                android:layout_marginTop="18dp"
+                android:text="@string/action_go_pair"
+                android:textSize="15sp" />
 
+            <!-- 次动作按钮（仅在就绪/运行中显示「暂停让开」） -->
             <Button
                 android:id="@+id/step_aside_toggle"
                 style="@style/SecondaryButton"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="8dp"
-                android:text="@string/step_aside" />
+                android:layout_height="46dp"
+                android:layout_marginTop="10dp"
+                android:text="@string/step_aside"
+                android:visibility="gone" />
 
+            <!-- 辅助文字按钮（重连状态下进设置，或运行中立即毁屏） -->
             <Button
-                android:id="@+id/release_display_now"
+                android:id="@+id/secondary_text_action"
                 style="@style/TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="40dp"
+                android:layout_gravity="center_horizontal"
                 android:layout_marginTop="4dp"
-                android:text="@string/release_display_now"
+                android:text="@string/action_open_wireless_settings"
                 android:visibility="gone" />
         </LinearLayout>
 
+        <!-- 两行连接清单：一眼看懂哪步已绿、哪步需处理 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_device_code"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp">
 
-            <Switch
-                android:id="@+id/switch_floating_preview"
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:text="后台运行悬浮预览小窗"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                android:layout_height="52dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/overlay_permission_status"
-                style="@style/StepCaption"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="8dp"
-                android:text="@string/checking" />
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="1. 云端连接"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/check_relay_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/checking"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
 
             <View style="@style/Divider" />
 
-            <Switch
-                android:id="@+id/switch_audio_mute"
+            <LinearLayout
+                android:id="@+id/row_helper_state"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:text="后台 App 自动静音（结束/主屏打开自动还原）"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                android:layout_height="52dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-            <View style="@style/Divider" />
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="2. 后台助手（无线调试）"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
 
-            <Switch
-                android:id="@+id/switch_keep_alive"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:text="防误划后台保活（主动暂停让开时不自启）"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                <TextView
+                    android:id="@+id/check_helper_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/checking"
+                    android:textColor="@color/status_attention"
+                    android:textSize="13sp" />
+            </LinearLayout>
         </LinearLayout>
 
+        <!-- 紧凑设备码 -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="64dp"
-            android:layout_marginTop="16dp"
+            android:layout_height="56dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_device_code"
             android:gravity="center_vertical"
             android:orientation="horizontal"
@@ -208,51 +218,67 @@
             <Button
                 android:id="@+id/copy_device_code"
                 style="@style/TextButton"
-                android:layout_width="64dp"
+                android:layout_width="60dp"
                 android:layout_height="44dp"
                 android:text="@string/copy" />
         </LinearLayout>
 
+        <!-- 折叠区 1：功能开关（默认已全开，收起避免干扰主流程） -->
         <Button
-            android:id="@+id/permission_details_toggle"
+            android:id="@+id/preferences_toggle"
             style="@style/DisclosureButton"
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginTop="14dp"
-            android:text="@string/why_permissions" />
+            android:layout_marginTop="12dp"
+            android:text="@string/preferences_toggle" />
 
         <LinearLayout
-            android:id="@+id/permission_details"
+            android:id="@+id/preferences_section"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:background="@drawable/bg_device_code"
             android:orientation="vertical"
-            android:paddingStart="4dp"
-            android:paddingTop="4dp"
-            android:paddingEnd="4dp"
-            android:paddingBottom="10dp"
+            android:padding="16dp"
             android:visibility="gone">
 
-            <TextView
-                style="@style/DetailText"
+            <Switch
+                android:id="@+id/switch_floating_preview"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/background_permission_description" />
+                android:layout_height="44dp"
+                android:text="后台运行悬浮预览小窗"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
 
             <TextView
-                style="@style/DetailText"
+                android:id="@+id/overlay_permission_status"
+                style="@style/StepCaption"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="7dp"
-                android:text="@string/sensitive_actions_description" />
+                android:layout_marginBottom="8dp"
+                android:text="@string/checking" />
 
-            <TextView
-                style="@style/DetailText"
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_audio_mute"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="7dp"
-                android:text="@string/not_needed_permissions" />
+                android:layout_height="44dp"
+                android:text="后台 App 自动静音"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
+
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_keep_alive"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="防误划后台保活"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
+        <!-- 折叠区 2：更多设置与保活 -->
         <Button
             android:id="@+id/more_settings_toggle"
             style="@style/DisclosureButton"
@@ -267,6 +293,41 @@
             android:orientation="vertical"
             android:paddingTop="4dp"
             android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/StepTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/action_open_wireless_settings" />
+
+                    <TextView
+                        style="@style/StepCaption"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="重新配对、手动填端口或解除配对" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/open_wireless_debug_settings"
+                    style="@style/TextButton"
+                    android:layout_width="76dp"
+                    android:layout_height="44dp"
+                    android:text="@string/go_set" />
+            </LinearLayout>
+
+            <View style="@style/Divider" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -375,18 +436,34 @@
 
             <View style="@style/Divider" />
 
+            <TextView
+                style="@style/DetailText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="@string/background_permission_description" />
+
+            <TextView
+                style="@style/DetailText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="@string/not_needed_permissions" />
+
             <Button
                 android:id="@+id/relay_toggle"
                 style="@style/TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="44dp"
+                android:layout_marginTop="6dp"
                 android:text="@string/pause_connection" />
         </LinearLayout>
 
+        <!-- 底部版本与更新 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 

@@ -208,7 +208,7 @@ class BackgroundDisplayController(
         if (width <= 0 || height <= 0) return null
         return runCatching {
             val cropped = if (source.width == width) source else Bitmap.createBitmap(source, 0, 0, width, height)
-            val maxEdge = 360f
+            val maxEdge = 960f
             val scale = minOf(maxEdge / cropped.width, maxEdge / cropped.height, 1f)
             val tw = (cropped.width * scale).toInt().coerceAtLeast(1)
             val th = (cropped.height * scale).toInt().coerceAtLeast(1)

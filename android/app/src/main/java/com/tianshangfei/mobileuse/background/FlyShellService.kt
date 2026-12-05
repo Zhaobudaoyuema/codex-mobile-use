@@ -356,7 +356,21 @@ class FlyShellService(
 
         // 移回主屏前先还原声音，确保用户拿到 App 时声音正常。
         if (!pkg.isNullOrBlank()) audioMute.unmutePackage(pkg)
-        return if (moveTaskToDisplay(taskId, Display.DEFAULT_DISPLAY)) START_OK else START_ERROR
+        val moved = moveTaskToDisplay(taskId, Display.DEFAULT_DISPLAY)
+        // HyperOS/Android 16 仅 moveRootTaskToDisplay 可能导致主屏底部手势栏未重绑；补一次主屏拉起恢复正常导航手势。
+        if (!pkg.isNullOrBlank()) {
+            bringPackageToMainFront(pkg)
+        }
+        return if (moved || !pkg.isNullOrBlank()) START_OK else START_ERROR
+    }
+
+    private fun bringPackageToMainFront(packageName: String) {
+        runCatching {
+            val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            val options = ActivityOptions.makeBasic().apply { launchDisplayId = Display.DEFAULT_DISPLAY }
+            context.startActivity(intent, options.toBundle())
+        }
     }
 
     override fun setAudioMuteEnabled(enabled: Boolean) {

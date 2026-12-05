@@ -15,8 +15,8 @@ android {
         applicationId = "com.tianshangfei.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 31
-        versionName = "0.10.0"
+        versionCode = 32
+        versionName = "0.10.1"
     }
 
     buildTypes {

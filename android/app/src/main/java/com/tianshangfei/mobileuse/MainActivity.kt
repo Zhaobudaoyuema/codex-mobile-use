@@ -310,8 +310,8 @@ class MainActivity : Activity() {
         val activeClientsCount = clientsStore?.activeClientCount() ?: 0
         when {
             pendingAuthCount > 0 -> {
-                checkClientsState.text = "$pendingAuthCount 条待审批 ›"
-                checkClientsState.setTextColor(getColor(R.color.status_attention))
+                checkClientsState.text = "● $pendingAuthCount 条待审批 ›"
+                checkClientsState.setTextColor(getColor(R.color.accent))
             }
             activeClientsCount > 0 -> {
                 checkClientsState.text = "$activeClientsCount 台已授权 ›"

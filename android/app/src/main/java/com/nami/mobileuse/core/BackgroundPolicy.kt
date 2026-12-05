@@ -1,6 +1,6 @@
 package com.nami.mobileuse.core
 
-/** 后台显示的纯判定逻辑。任何不确定状态都拒绝，不回退主屏。 */
+/** 后台虚拟屏的纯判定逻辑（v0.9.0 不依赖无障碍服务）。任何不确定状态都拒绝，绝不回退主屏。 */
 object BackgroundPolicy {
     const val MAIN_UNKNOWN = -1
     const val MAIN_CLEAR = 0
@@ -25,14 +25,14 @@ object BackgroundPolicy {
         displayId: Int?,
         sdkInt: Int,
         keyguardLocked: Boolean,
-        accessibilityReady: Boolean = true,
+        paused: Boolean = false,
         targetPackage: String? = null,
         mainVisibility: Int = MAIN_UNKNOWN,
         requireDisplay: Boolean = true,
     ): Rejection? {
+        if (paused) return Rejection(ErrorCode.PAUSED, "executor is paused by user (step-aside mode)")
         if (!enabled) return Rejection(ErrorCode.BACKGROUND_DISABLED, "background mode is disabled by user")
         if (sdkInt < 34) return Rejection(ErrorCode.BACKGROUND_UNAVAILABLE, "background display requires Android 14+")
-        if (!accessibilityReady) return Rejection(ErrorCode.ACCESSIBILITY_DISABLED, "accessibility service unavailable")
         if (keyguardLocked) return Rejection(ErrorCode.DEVICE_LOCKED, "background actions are paused while device is locked")
         if (!helperReady) return Rejection(ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper is not connected")
         if (actionType in unsupported) {
@@ -43,7 +43,7 @@ object BackgroundPolicy {
         }
         if (targetPackage != null) {
             if (targetPackage.isBlank()) {
-                return Rejection(ErrorCode.DISPLAY_UNAVAILABLE, "no accessibility window on the requested background display")
+                return Rejection(ErrorCode.DISPLAY_UNAVAILABLE, "no window on the requested background display")
             }
             if (mainVisibility != MAIN_CLEAR) {
                 val code = if (mainVisibility == MAIN_VISIBLE) ErrorCode.APP_IN_USE_ON_MAIN else ErrorCode.BACKGROUND_UNAVAILABLE
@@ -59,7 +59,7 @@ object BackgroundPolicy {
     }
 }
 
-/** Android 14 可信虚拟屏标志；不提供去掉可信标志的降级路径。 */
+/** Android 14+ 可信虚拟屏标志；不提供去掉可信标志的降级路径。 */
 object TrustedVirtualDisplayFlags {
     const val PUBLIC = 1 shl 0
     const val OWN_CONTENT_ONLY = 1 shl 3

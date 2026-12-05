@@ -5,7 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import com.nami.mobileuse.MobileAccessibilityService
+import com.nami.mobileuse.MobileUseForegroundService
 import com.nami.mobileuse.adb.AdbConnection
 import com.nami.mobileuse.adb.AdbConnectionException
 import com.nami.mobileuse.adb.AdbKeyUnreadableException
@@ -32,7 +32,7 @@ class WirelessAdbManager private constructor(context: Context) {
     private val hub = BackgroundHelperHub.get(app)
     private val finder = NsdLocalAdbFinder(app)
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val mainPrefs = app.getSharedPreferences(MobileAccessibilityService.PREFS_NAME, Context.MODE_PRIVATE)
+    private val mainPrefs = app.getSharedPreferences(MobileUseForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
     private val connectExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "nami-wireless-connect").apply { isDaemon = true }
     }
@@ -81,10 +81,10 @@ class WirelessAdbManager private constructor(context: Context) {
     }.getOrNull()
 
     fun pairingPrerequisiteProblem(): String? = when {
-        !mainPrefs.getBoolean(MobileAccessibilityService.KEY_BACKGROUND_ENABLED, false) ->
+        mainPrefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) ->
+            "当前处于「暂停让开」状态，请先返回首页恢复运行后再配对"
+        !mainPrefs.getBoolean(MobileUseForegroundService.KEY_BACKGROUND_ENABLED, true) ->
             "请先返回首页允许后台虚拟屏，再开始无线调试配对"
-        MobileAccessibilityService.instance == null ->
-            "请先开启天上飞无障碍服务，再开始无线调试配对"
         else -> null
     }
 
@@ -141,7 +141,7 @@ class WirelessAdbManager private constructor(context: Context) {
             return
         }
         if (!gates().copy(autoConnectEnabled = true).allowed) {
-            detail = "请先允许后台、开启无障碍并恢复 Relay"
+            detail = "请先恢复运行并确保后台虚拟屏和 Relay 已开启"
             return
         }
         scheduleConnect(reset = true, manualPort = manualPort, ignoreAutoSwitch = true)
@@ -537,11 +537,12 @@ class WirelessAdbManager private constructor(context: Context) {
     }
 
     private fun gates() = WirelessAdbPolicy.Gates(
-        backgroundEnabled = mainPrefs.getBoolean(MobileAccessibilityService.KEY_BACKGROUND_ENABLED, false),
+        backgroundEnabled = mainPrefs.getBoolean(MobileUseForegroundService.KEY_BACKGROUND_ENABLED, true),
         autoConnectEnabled = autoConnectEnabled(),
         paired = paired(),
-        relayEnabled = mainPrefs.getBoolean(MobileAccessibilityService.KEY_RELAY_ENABLED, true),
-        accessibilityReady = MobileAccessibilityService.instance != null,
+        relayEnabled = mainPrefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true),
+        serviceReady = MobileUseForegroundService.instance != null,
+        paused = mainPrefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false),
     )
 
     private fun connectAllowed(ignoreAutoSwitch: Boolean): Boolean =

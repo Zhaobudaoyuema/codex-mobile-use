@@ -131,7 +131,7 @@ def test_long_press_defaults_and_snapshot():
     assert fields["snapshotId"] == "s"
 
 
-def test_background_actions_are_opt_in_and_legacy_shape_is_unchanged(monkeypatch):
+def test_background_is_default_and_foreground_is_opt_in(monkeypatch):
     sent = []
 
     def request(method, path, body, **kwargs):
@@ -141,7 +141,9 @@ def test_background_actions_are_opt_in_and_legacy_shape_is_unchanged(monkeypatch
     monkeypatch.setattr(mobile_operator, "request_json", request)
     monkeypatch.setattr(mobile_operator, "print_json", lambda value: None)
     mobile_operator.dispatch(_parse(["observe", "dev-1"]))
-    assert "display" not in sent[-1]
+    assert sent[-1]["display"] == "background"
+    mobile_operator.dispatch(_parse(["observe", "dev-1", "--foreground"]))
+    assert sent[-1]["display"] == "foreground"
     for argv in (
         ["observe", "dev-1", "--background"],
         ["launch", "dev-1", "com.example", "--background"],
@@ -152,6 +154,23 @@ def test_background_actions_are_opt_in_and_legacy_shape_is_unchanged(monkeypatch
         assert sent[-1]["display"] == "background"
 
 
+def test_handoff_and_release_display_commands():
+    at, fields = _build_action(_parse(["take-from-main", "dev-1"]))
+    assert at == "app.take_from_main"
+    assert "display" not in fields
+
+    at, fields = _build_action(_parse(["handoff-to-main", "dev-1", "com.example"]))
+    assert at == "app.handoff_to_main"
+    assert fields["packageName"] == "com.example"
+
+    at, fields = _build_action(_parse(["handoff-to-main", "dev-1"]))
+    assert at == "app.handoff_to_main"
+    assert "packageName" not in fields
+
+    at, fields = _build_action(_parse(["release-display", "dev-1"]))
+    assert at == "display.release"
+
+
 def test_device_status_uses_live_executor_action():
     at, fields = _build_action(_parse(["device-status", "dev-1"]))
     assert at == "device.status"
@@ -160,50 +179,3 @@ def test_device_status_uses_live_executor_action():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
-
-
-def test_sms_wait_captures_cursor_and_uses_token(monkeypatch, capsys):
-    calls = []
-    def request(method, path, **kwargs):
-        calls.append((path, kwargs))
-        return (200, {'cursor':'epoch:7'}) if path.endswith('/status') else (200, {'events':[], 'next_cursor':'epoch:7'})
-    monkeypatch.setattr(mobile_operator, 'operator_token', lambda: 'test-only')
-    monkeypatch.setattr(mobile_operator, 'request_json', request)
-    assert mobile_operator.sms_command(_parse(['sms-wait', 'dev-1', '--timeout', '2'])) == 0
-    assert len(calls) == 2
-    assert 'after=epoch%3A7' in calls[1][0]
-    assert 'include_test=false' in calls[1][0]
-    assert all(call[1]['token'] == 'test-only' for call in calls)
-    assert 'test-only' not in capsys.readouterr().out
-
-
-def test_sms_wait_explicit_cursor_does_not_skip_events(monkeypatch):
-    calls = []
-    monkeypatch.setattr(mobile_operator, 'operator_token', lambda: 'test-only')
-    def request(method, path, **kwargs):
-        calls.append(path)
-        return 200, {'events':[]}
-    monkeypatch.setattr(mobile_operator, 'request_json', request)
-    assert mobile_operator.sms_command(_parse(['sms-wait','dev-1','--after','epoch:1','--sender','10690'])) == 0
-    assert len(calls) == 1
-    assert 'after=epoch%3A1' in calls[0] and 'sender=10690' in calls[0]
-
-
-def test_live_sms_diagnostic_is_read_only_and_not_cached_server_status():
-    args = _parse(['sms-diagnostics', 'dev-1'])
-    at, fields = _build_action(args)
-    assert at == 'device.status'
-    assert 'snapshotId' not in fields
-
-
-def test_live_sms_diagnostic_requires_instrumented_app(monkeypatch, capsys):
-    monkeypatch.setattr(mobile_operator, 'request_json', lambda *a, **k: (200, {'status':'ok','result':{'connected':True}}))
-    assert mobile_operator.dispatch(_parse(['sms-diagnostics','dev-1'])) == 1
-    assert 'live_sms_diagnostics_unavailable' in capsys.readouterr().out
-
-
-def test_live_sms_diagnostic_outputs_only_diagnostics(monkeypatch, capsys):
-    monkeypatch.setattr(mobile_operator, 'request_json', lambda *a, **k: (200, {'status':'ok','result':{'currentPackage':'unrelated-package', 'smsDiagnostics':{'captured_at':1, 'broadcast_count':0}}}))
-    assert mobile_operator.dispatch(_parse(['sms-diagnostics','dev-1'])) == 0
-    out=capsys.readouterr().out
-    assert 'broadcast_count' in out and 'unrelated-package' not in out

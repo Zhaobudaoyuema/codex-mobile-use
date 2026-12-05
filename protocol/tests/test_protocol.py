@@ -31,6 +31,10 @@ def test_observe_does_not_require_snapshot():
 
 def test_device_apps_and_system_actions_are_valid_without_snapshot():
     assert validate_action(_base(ActionType.DEVICE_APPS)) == {}
+    assert validate_action(_base(ActionType.APP_TAKE_FROM_MAIN)) == {}
+    assert validate_action(_base(ActionType.APP_HANDOFF_TO_MAIN)) == {}
+    assert validate_action(_base(ActionType.APP_HANDOFF_TO_MAIN, packageName="com.example")) == {}
+    assert validate_action(_base(ActionType.DISPLAY_RELEASE)) == {}
     assert validate_action(_base(ActionType.UI_HOME)) == {}
     assert validate_action(_base(ActionType.UI_RECENTS)) == {}
     assert validate_action(_base(ActionType.UI_NOTIFICATIONS)) == {}

@@ -45,13 +45,14 @@ class WirelessAdbPolicyTest {
 
     @Test
     fun disabledOrCancelledStateCannotReconnect() {
-        val allowed = WirelessAdbPolicy.Gates(true, true, true, true, true)
+        val allowed = WirelessAdbPolicy.Gates(true, true, true, true, true, false)
         assertTrue(allowed.allowed)
         assertFalse(allowed.copy(backgroundEnabled = false).allowed)
         assertFalse(allowed.copy(autoConnectEnabled = false).allowed)
         assertFalse(allowed.copy(paired = false).allowed)
         assertFalse(allowed.copy(relayEnabled = false).allowed)
-        assertFalse(allowed.copy(accessibilityReady = false).allowed)
+        assertFalse(allowed.copy(serviceReady = false).allowed)
+        assertFalse(allowed.copy(paused = true).allowed)
     }
 
     @Test

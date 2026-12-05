@@ -2,15 +2,23 @@ package com.nami.mobileuse.background
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import com.nami.mobileuse.CaptureResult
+import com.nami.mobileuse.core.DisplayOrientationPolicy
 
-/** App 侧的单个后台虚拟屏及 ImageReader 帧缓存；截图只保存在内存。 */
+sealed class CaptureResult {
+    data class Success(val bitmap: Bitmap) : CaptureResult()
+    object FlagSecure : CaptureResult()
+    object Unsupported : CaptureResult()
+    object Failed : CaptureResult()
+}
+
+/** App 侧的单个后台虚拟屏及 ImageReader 帧缓存；截图只保存在内存，并向悬浮小窗提供限频预览帧。 */
 class BackgroundDisplayController(
     context: Context,
     private val hub: BackgroundHelperHub,
@@ -20,11 +28,12 @@ class BackgroundDisplayController(
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     private var reader: ImageReader? = null
-    // 始终保留 rowStride 对应的完整缓存，只有 capture 时才裁剪实际显示宽度。
+    // 始终保留 rowStride 对应的完整缓存，只有 capture/preview 时才裁剪实际显示宽度。
     private var frame: Bitmap? = null
     private var hasFrame = false
     private var processScheduled = false
     private var lastProcessedAt = 0L
+    private var lastPreviewAt = 0L
     private val processRunnable = Runnable {
         processScheduled = false
         lastProcessedAt = SystemClock.uptimeMillis()
@@ -42,6 +51,15 @@ class BackgroundDisplayController(
     @Volatile
     var height: Int = 0
         private set
+
+    /** 仅在悬浮预览小窗展开时拉取缩略帧；收成小球时返回 false，零额外开销。 */
+    @Volatile
+    var previewSink: PreviewSink? = null
+
+    interface PreviewSink {
+        fun isPreviewActive(): Boolean
+        fun onPreviewFrame(bitmap: Bitmap)
+    }
 
     fun ensureDisplay(): Int = synchronized(lock) {
         displayId?.let { return@synchronized it }
@@ -75,12 +93,13 @@ class BackgroundDisplayController(
         height = h
         displayId = id
         lastProcessedAt = 0L
+        lastPreviewAt = 0L
         processScheduled = false
         newReader.setOnImageAvailableListener({ scheduleFrame() }, newHandler)
         id
     }
 
-    fun capture(): CaptureResult = synchronized(lock) {
+    fun capture(surfaceRotation: Int = DisplayOrientationPolicy.ROTATION_0): CaptureResult = synchronized(lock) {
         if (displayId == null) return CaptureResult.Failed
         val source = frame
         if (!hasFrame || source == null) return CaptureResult.Failed
@@ -90,7 +109,15 @@ class BackgroundDisplayController(
             } else {
                 Bitmap.createBitmap(source, 0, 0, width, height)
             }
-            CaptureResult.Success(cropped)
+            val degrees = DisplayOrientationPolicy.frameRotationDegrees(surfaceRotation)
+            if (degrees == 0) {
+                CaptureResult.Success(cropped)
+            } else {
+                val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+                val rotated = Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, matrix, true)
+                if (rotated !== cropped) cropped.recycle()
+                CaptureResult.Success(rotated)
+            }
         } catch (_: Throwable) {
             CaptureResult.Failed
         }
@@ -122,6 +149,7 @@ class BackgroundDisplayController(
         frame = null
         processScheduled = false
         lastProcessedAt = 0L
+        lastPreviewAt = 0L
         width = 0
         height = 0
     }
@@ -141,6 +169,8 @@ class BackgroundDisplayController(
         } catch (_: Throwable) {
             null
         } ?: return
+        var previewCopy: Bitmap? = null
+        val sink = previewSink
         try {
             val plane = image.planes.single()
             if (plane.pixelStride != 4 || plane.rowStride % plane.pixelStride != 0) return
@@ -157,15 +187,39 @@ class BackgroundDisplayController(
                 plane.buffer.rewind()
                 target.copyPixelsFromBuffer(plane.buffer)
                 hasFrame = true
+
+                val now = SystemClock.uptimeMillis()
+                if (sink != null && sink.isPreviewActive() && now - lastPreviewAt >= PREVIEW_INTERVAL_MS) {
+                    lastPreviewAt = now
+                    previewCopy = createPreviewThumbnailLocked(target)
+                }
             }
         } catch (_: Throwable) {
             // 单帧损坏不扩散；观察会明确报告 capture_failed。
         } finally {
             image.close()
         }
+        previewCopy?.let { bmp ->
+            runCatching { sink?.onPreviewFrame(bmp) }.onFailure { bmp.recycle() }
+        }
+    }
+
+    private fun createPreviewThumbnailLocked(source: Bitmap): Bitmap? {
+        if (width <= 0 || height <= 0) return null
+        return runCatching {
+            val cropped = if (source.width == width) source else Bitmap.createBitmap(source, 0, 0, width, height)
+            val maxEdge = 360f
+            val scale = minOf(maxEdge / cropped.width, maxEdge / cropped.height, 1f)
+            val tw = (cropped.width * scale).toInt().coerceAtLeast(1)
+            val th = (cropped.height * scale).toInt().coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(cropped, tw, th, true)
+            if (cropped !== source) cropped.recycle()
+            scaled
+        }.getOrNull()
     }
 
     companion object {
         private const val FRAME_INTERVAL_MS = 100L
+        private const val PREVIEW_INTERVAL_MS = 280L
     }
 }

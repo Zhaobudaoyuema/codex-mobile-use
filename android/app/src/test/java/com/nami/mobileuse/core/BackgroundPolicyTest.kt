@@ -1,7 +1,6 @@
 package com.nami.mobileuse.core
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,11 +13,11 @@ class BackgroundPolicyTest {
         displayId: Int? = 7,
         sdk: Int = 34,
         locked: Boolean = false,
-        accessibility: Boolean = true,
+        paused: Boolean = false,
         pkg: String? = "com.example",
         main: Int = BackgroundPolicy.MAIN_CLEAR,
         requireDisplay: Boolean = true,
-    ) = BackgroundPolicy.check(type, enabled, helper, displayId, sdk, locked, accessibility, pkg, main, requireDisplay)
+    ) = BackgroundPolicy.check(type, enabled, helper, displayId, sdk, locked, paused, pkg, main, requireDisplay)
 
     @Test
     fun missingDisplayNeverFallsBackToMain() {
@@ -27,9 +26,9 @@ class BackgroundPolicyTest {
     }
 
     @Test
-    fun helperLossAndAccessibilityLossStopActions() {
+    fun helperLossPausedAndLockedStopActions() {
         assertEquals(ErrorCode.HELPER_UNAVAILABLE, check(helper = false)?.code)
-        assertEquals(ErrorCode.ACCESSIBILITY_DISABLED, check(accessibility = false)?.code)
+        assertEquals(ErrorCode.PAUSED, check(paused = true)?.code)
         assertEquals(ErrorCode.DEVICE_LOCKED, check(locked = true)?.code)
     }
 
@@ -49,6 +48,8 @@ class BackgroundPolicyTest {
             assertEquals(ErrorCode.UNSUPPORTED_BACKGROUND_ACTION, check(type = type)?.code)
         }
         assertNull(check(type = ActionType.UI_BACK))
+        assertNull(check(type = ActionType.APP_TAKE_FROM_MAIN, displayId = null, pkg = null, requireDisplay = false))
+        assertNull(check(type = ActionType.APP_HANDOFF_TO_MAIN, pkg = null, requireDisplay = true))
     }
 
     @Test

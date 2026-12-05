@@ -12,13 +12,10 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.exceptions import RequestValidationError
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .relay import MobileRelay, RelayError
-from .sms import SmsInbox, router as sms_router, sms_lifespan
 
 router = APIRouter(prefix="/api/mobile", tags=["mobile"])
 ws_router = APIRouter(tags=["mobile"])
@@ -36,16 +33,8 @@ class DispatchActionIn(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="nami-mobile-use relay", version="0.6.0", lifespan=sms_lifespan)
-    @app.exception_handler(RequestValidationError)
-    async def validation_error(request, exc):
-        if "/sms" in request.url.path:
-            return JSONResponse(status_code=422, content={"detail": "invalid_sms_payload"})
-        return await request_validation_exception_handler(request, exc)
-
+    app = FastAPI(title="nami-mobile-use relay", version="0.9.0")
     app.state.mobile_relay = MobileRelay()
-    app.state.sms_inbox = SmsInbox()
-    app.include_router(sms_router)
     app.include_router(router)
     app.include_router(ws_router)
 

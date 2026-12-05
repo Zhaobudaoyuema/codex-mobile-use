@@ -1,7 +1,7 @@
-"""nami-mobile-use 操作者 CLI。
+"""nami-mobile-use 操作者 CLI（v0.9.0 纯后台虚拟屏默认模式）。
 
-通过 Relay 向 Android 执行器下发 status/observe/tap/swipe/input/back 单步动作。
-参考 remote-command-operator 的 remote_operator.py 形态,但负载是动作协议而非 shell 命令。
+通过 Relay 向 Android 执行器下发 status/observe/launch/tap/swipe/input/back 及主屏交接单步动作。
+默认所有界面动作均发往后台虚拟屏，不抢占用户主屏。
 """
 import argparse
 import json
@@ -10,7 +10,7 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -96,32 +96,6 @@ def device_status(args):
     return 0 if status == 200 else 1
 
 
-def sms_command(args):
-    path = f"/api/mobile/targets/{quote(args.target_id, safe='')}/sms"
-    token = operator_token()
-    if not token:
-        print_json({"error": "operator_token_required"})
-        return 1
-    if args.command_name == "sms-status":
-        status, body = request_json("GET", path + "/status", token=token)
-    else:
-        after = args.after
-        if args.command_name == "sms-wait" and after is None:
-            status, body = request_json("GET", path + "/status", token=token)
-            if status != 200:
-                print_json({"status": status, "body": body})
-                return 1
-            after = body["cursor"]
-        params = {"wait": args.timeout if args.command_name == "sms-wait" else 0,
-                  "sender": args.sender or "", "include_test": str(args.include_test).lower()}
-        if after is not None:
-            params["after"] = after
-        status, body = request_json("GET", path + "?" + urlencode(params),
-                                    timeout=getattr(args, "timeout", 0) + 10, token=token)
-    print_json({"status": status, "body": body})
-    return 0 if status == 200 else 1
-
-
 def dispatch(args):
     action_type, action_fields = _build_action(args)
     session_id = args.session_id or new_session_id()
@@ -134,16 +108,9 @@ def dispatch(args):
         timeout=args.timeout + 10,
         token=operator_token(),
     )
-    if args.command_name == "sms-diagnostics" and status == 200:
-        diagnostics = body.get("result", {}).get("smsDiagnostics")
-        if not isinstance(diagnostics, dict):
-            print_json({"status": status, "error": "live_sms_diagnostics_unavailable", "required_app_version": "0.6.1"})
-            return 1
-        body = {"status": body.get("status"), "result": diagnostics}
     if args.command_name == "observe" and (args.compact or args.match):
         body = _compact_observation(body, args.match)
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
-        # Never display a server/device response that could echo clipboard contents.
         body = _safe_clipboard_response(body)
     print_json({"status": status, "body": body})
     if args.command_name == "clipboard-clear":
@@ -216,16 +183,26 @@ def _walk_nodes(value):
             yield from _walk_nodes(item)
 
 
+_DISPLAY_SCOPED_COMMANDS = {
+    "observe", "launch", "tap", "swipe", "long-press", "input", "back",
+    "home", "recents", "notifications", "quick-settings",
+    "clipboard-set", "clipboard-clear",
+}
+
+
 def _build_action(args):
     action_type, fields = _build_action_fields(args)
-    if getattr(args, "background", False):
-        fields["display"] = "background"
+    if args.command_name in _DISPLAY_SCOPED_COMMANDS:
+        if getattr(args, "foreground", False):
+            fields["display"] = "foreground"
+        else:
+            fields["display"] = "background"
     return action_type, fields
 
 
 def _build_action_fields(args):
     """根据子命令返回 (action_type, fields)。input 的 text 不入日志。"""
-    if args.command_name in {"sms-diagnostics", "device-status"}:
+    if args.command_name == "device-status":
         return "device.status", {"timeout": args.timeout}
     if args.command_name == "observe":
         return "ui.observe", {"timeout": args.timeout, "includeScreenshot": not args.no_screenshot}
@@ -233,6 +210,15 @@ def _build_action_fields(args):
         return "device.apps", {"timeout": args.timeout}
     if args.command_name == "launch":
         return "app.launch", {"timeout": args.timeout, "packageName": args.package_name}
+    if args.command_name == "take-from-main":
+        return "app.take_from_main", {"timeout": args.timeout}
+    if args.command_name == "handoff-to-main":
+        fields = {"timeout": args.timeout}
+        if args.package_name:
+            fields["packageName"] = args.package_name
+        return "app.handoff_to_main", fields
+    if args.command_name == "release-display":
+        return "display.release", {"timeout": args.timeout}
     if args.command_name == "back":
         return "ui.back", {"timeout": args.timeout, "snapshotId": args.snapshot_id}
     if args.command_name == "home":
@@ -282,7 +268,7 @@ def _build_action_fields(args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="nami-mobile-use operator")
+    parser = argparse.ArgumentParser(description="nami-mobile-use operator (background virtual display default)")
     parser.add_argument("--base-url", default=None, help=f"default: {DEFAULT_BASE_URL}")
     parser.add_argument("--session-id", default=None, help="reuse a session id (default: new per call)")
     sub = parser.add_subparsers(dest="command_name", required=True)
@@ -292,53 +278,53 @@ def build_parser():
     status = sub.add_parser("status", help="show one device status")
     status.add_argument("target_id")
 
-    diagnostic = sub.add_parser("sms-diagnostics", help="live on-device SMS diagnostics (0.6.1+, no UI navigation)")
-    diagnostic.add_argument("target_id")
-    diagnostic.add_argument("--timeout", type=float, default=10)
-
     executor_status = sub.add_parser("device-status", help="query live executor and background-display status")
     executor_status.add_argument("target_id")
     executor_status.add_argument("--timeout", type=float, default=10)
 
-    for name in ("sms-status", "sms-list", "sms-wait"):
-        command = sub.add_parser(name, help="authorized global SMS channel")
-        command.add_argument("target_id")
-        if name != "sms-status":
-            command.add_argument("--after", help="cursor from sms-status BEFORE requesting a code")
-            command.add_argument("--sender", help="exact sender address filter")
-            command.add_argument("--include-test", action="store_true")
-        if name == "sms-wait":
-            command.add_argument("--timeout", type=int, choices=range(1, 51), default=45)
-
     def add_snapshot_flag(p):
         p.add_argument("--snapshot-id", default=None, help="snapshotId from last observe (required for act actions)")
 
-    def add_display_flag(p):
-        p.add_argument("--background", action="store_true", help="target the user-enabled background virtual display (Android 14+)")
+    def add_display_flags(p):
+        p.add_argument("--background", action="store_true", help="target background virtual display (default in v0.9.0)")
+        p.add_argument("--foreground", action="store_true", help="explicitly target foreground display (rejected on headless v0.9.0)")
 
-    observe = sub.add_parser("observe", help="dump sanitized node tree + screenshot")
+    observe = sub.add_parser("observe", help="dump sanitized node tree + screenshot from background virtual display")
     observe.add_argument("target_id")
     observe.add_argument("--timeout", type=float, default=15)
     observe.add_argument("--no-screenshot", action="store_true", help="return node tree only")
     observe.add_argument("--compact", action="store_true", help="flatten useful nodes and omit screenshot data")
     observe.add_argument("--match", default=None, help="compact nodes matching this case-insensitive regex")
-    add_display_flag(observe)
+    add_display_flags(observe)
 
     apps = sub.add_parser("apps", help="list installed and launchable apps")
     apps.add_argument("target_id")
     apps.add_argument("--timeout", type=float, default=15)
 
-    launch = sub.add_parser("launch", help="launch an app by package name")
+    launch = sub.add_parser("launch", help="launch an app on the background virtual display")
     launch.add_argument("target_id")
     launch.add_argument("package_name")
     launch.add_argument("--timeout", type=float, default=10)
-    add_display_flag(launch)
+    add_display_flags(launch)
 
-    back = sub.add_parser("back", help="press back")
+    take = sub.add_parser("take-from-main", help="move user's topmost main-screen app into the background virtual display")
+    take.add_argument("target_id")
+    take.add_argument("--timeout", type=float, default=10)
+
+    handoff = sub.add_parser("handoff-to-main", help="move background virtual display app back to the main screen for user takeover")
+    handoff.add_argument("target_id")
+    handoff.add_argument("package_name", nargs="?", default=None)
+    handoff.add_argument("--timeout", type=float, default=10)
+
+    release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
+    release.add_argument("target_id")
+    release.add_argument("--timeout", type=float, default=10)
+
+    back = sub.add_parser("back", help="press back on background virtual display")
     back.add_argument("target_id")
     back.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(back)
-    add_display_flag(back)
+    add_display_flags(back)
 
     for name, help_text in (
         ("home", "go to Home"),
@@ -349,15 +335,15 @@ def build_parser():
         command = sub.add_parser(name, help=help_text)
         command.add_argument("target_id")
         command.add_argument("--timeout", type=float, default=10)
-        add_display_flag(command)
+        add_display_flags(command)
 
-    tap = sub.add_parser("tap", help="tap at screen coordinates")
+    tap = sub.add_parser("tap", help="tap coordinates on background virtual display")
     tap.add_argument("target_id")
     tap.add_argument("x", type=float)
     tap.add_argument("y", type=float)
     tap.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(tap)
-    add_display_flag(tap)
+    add_display_flags(tap)
 
     swipe = sub.add_parser("swipe", help="swipe from (startX,startY) to (endX,endY)")
     swipe.add_argument("target_id")
@@ -368,34 +354,34 @@ def build_parser():
     swipe.add_argument("--duration-ms", type=int, default=300)
     swipe.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(swipe)
-    add_display_flag(swipe)
+    add_display_flags(swipe)
 
-    long_press = sub.add_parser("long-press", help="long press current screen coordinates")
+    long_press = sub.add_parser("long-press", help="long press coordinates on background virtual display")
     long_press.add_argument("target_id")
     long_press.add_argument("x", type=float)
     long_press.add_argument("y", type=float)
     long_press.add_argument("--duration-ms", type=int, default=800)
     long_press.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(long_press)
-    add_display_flag(long_press)
+    add_display_flags(long_press)
 
-    clipboard_set = sub.add_parser("clipboard-set", help="copy temporary text to the phone clipboard (never echoed)")
+    clipboard_set = sub.add_parser("clipboard-set", help="copy temporary text to the phone clipboard (unsupported on background display)")
     clipboard_set.add_argument("target_id")
     clipboard_set.add_argument("text")
     clipboard_set.add_argument("--timeout", type=float, default=10)
-    add_display_flag(clipboard_set)
+    add_display_flags(clipboard_set)
 
-    clipboard_clear = sub.add_parser("clipboard-clear", help="clear this session's temporary phone clipboard")
+    clipboard_clear = sub.add_parser("clipboard-clear", help="clear temporary phone clipboard (unsupported on background display)")
     clipboard_clear.add_argument("target_id")
     clipboard_clear.add_argument("--timeout", type=float, default=10)
-    add_display_flag(clipboard_clear)
+    add_display_flags(clipboard_clear)
 
-    inp = sub.add_parser("input", help="input text (text is never logged)")
+    inp = sub.add_parser("input", help="input text into focused background node (text is never logged)")
     inp.add_argument("target_id")
     inp.add_argument("text")
     inp.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(inp)
-    add_display_flag(inp)
+    add_display_flags(inp)
     return parser
 
 
@@ -404,16 +390,13 @@ def main():
     args = parser.parse_args()
     if args.base_url:
         os.environ["NAMI_MOBILE_BASE_URL"] = args.base_url
-    if args.command_name in {"sms-diagnostics", "device-status"}:
-        return dispatch(args)
-    if args.command_name.startswith("sms-"):
-        return sms_command(args)
     if args.command_name == "list":
         return list_devices(args)
     if args.command_name == "status":
         return device_status(args)
     if args.command_name in {
-        "apps", "launch", "observe", "tap", "swipe", "long-press", "input",
+        "device-status", "apps", "launch", "take-from-main", "handoff-to-main", "release-display",
+        "observe", "tap", "swipe", "long-press", "input",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",
     }:

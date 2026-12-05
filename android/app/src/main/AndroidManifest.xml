@@ -1,18 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- 短信仅在用户显式开启且授予 RECEIVE_SMS 后接收，不扫描历史、不发送。 -->
-    <uses-permission android:name="android.permission.RECEIVE_SMS" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 纯后台虚拟屏执行器（v0.9.0）：不声明无障碍服务，不声明短信读取权限。 -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- 仅在用户开始无线调试配对时请求；RemoteInput 让系统配对窗口保持可见。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- 个人侧载执行器:用于 device.apps 枚举并启动任意已安装 App。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 可选：仅在用户显式开启「悬浮预览小窗」时引导授权。 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 个人侧载执行器：用于 device.apps 枚举与启动目标 App。 -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
-    <!-- 下载同签名新版 APK 后调起系统安装器;仍需用户确认。 -->
+    <!-- 自托管 OTA：下载同签名新版 APK 后调起系统安装器（仍需用户确认）。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
@@ -21,14 +23,6 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/AppTheme">
-
-        <activity android:name=".SmsSettingsActivity" android:exported="false" />
-        <activity android:name=".wireless.WirelessDebugActivity" android:exported="false" />
-        <receiver android:name=".wireless.WirelessPairingReceiver" android:exported="false" />
-        <receiver android:name=".SmsReceiver" android:exported="true" android:permission="android.permission.BROADCAST_SMS">
-            <intent-filter><action android:name="android.provider.Telephony.SMS_RECEIVED" /></intent-filter>
-        </receiver>
-        <service android:name=".SmsRetryJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <activity
             android:name=".MainActivity"
@@ -40,25 +34,38 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".wireless.WirelessDebugActivity" android:exported="false" />
+        <receiver android:name=".wireless.WirelessPairingReceiver" android:exported="false" />
+
+        <service
+            android:name=".MobileUseForegroundService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Background virtual display automation and relay connection" />
+        </service>
+
+        <service
+            android:name=".KeepAliveJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <receiver
+            android:name=".KeepAliveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name=".background.BackgroundHandoffProvider"
             android:authorities="com.nami.mobileuse.helper"
             android:exported="true"
             android:grantUriPermissions="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-
-        <service
-            android:name=".MobileAccessibilityService"
-            android:exported="false"
-            android:label="@string/app_name"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
 
     </application>
 </manifest>

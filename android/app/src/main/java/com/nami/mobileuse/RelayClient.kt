@@ -17,10 +17,10 @@ import java.util.concurrent.TimeUnit
 
 /**
  * 主动连 Relay 的 WS/WSS 客户端。
- * 设备主动建立长连,适配 NAT/移动网络;断线延迟重连;重连后不自动重放动作(由设备端幂等缓存兜底)。
+ * 设备主动建立长连，适配 NAT/移动网络；断线延迟重连；重连后不自动重放动作（由设备端幂等缓存兜底）。
  */
 class RelayClient(
-    private val service: MobileAccessibilityService,
+    private val service: MobileUseForegroundService,
 ) {
     enum class ConnectionState {
         CONNECTING,
@@ -49,7 +49,7 @@ class RelayClient(
         get() = connectionState == ConnectionState.CONNECTED
 
     fun connect() {
-        if (!service.relayEnabled() || ws != null) return
+        if (!service.relayEnabled() || service.isPaused() || ws != null) return
         val url = service.relayUrl()
         if (url.isBlank()) return
         val deviceId = service.deviceId()
@@ -150,7 +150,7 @@ class RelayClient(
                     }
                 }
             } catch (_: Exception) {
-                // 非法消息静默忽略,不入日志。
+                // 非法消息静默忽略，不入日志。
             }
         }
 
@@ -159,9 +159,11 @@ class RelayClient(
             ws = null
             if (requiresAuthorization(response?.code, null, service.deviceKey().isNotBlank())) {
                 connectionState = ConnectionState.AUTHORIZATION_REQUIRED
+                service.onConnectionStateChanged()
                 return
             }
             connectionState = ConnectionState.CONNECTING
+            service.onConnectionStateChanged()
             scheduleReconnect()
         }
 
@@ -170,15 +172,17 @@ class RelayClient(
             ws = null
             if (requiresAuthorization(null, reason, service.deviceKey().isNotBlank())) {
                 connectionState = ConnectionState.AUTHORIZATION_REQUIRED
+                service.onConnectionStateChanged()
                 return
             }
             connectionState = ConnectionState.CONNECTING
+            service.onConnectionStateChanged()
             scheduleReconnect()
         }
     }
 
     private fun scheduleReconnect() {
-        if (!service.relayEnabled() || reconnectScheduled) return
+        if (!service.relayEnabled() || service.isPaused() || reconnectScheduled) return
         reconnectScheduled = true
         handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
     }

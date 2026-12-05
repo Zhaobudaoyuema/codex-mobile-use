@@ -18,6 +18,9 @@ class ActionType:
     DEVICE_STATUS = "device.status"
     DEVICE_APPS = "device.apps"
     APP_LAUNCH = "app.launch"
+    APP_TAKE_FROM_MAIN = "app.take_from_main"
+    APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
+    DISPLAY_RELEASE = "display.release"
     UI_OBSERVE = "ui.observe"
     UI_TAP = "ui.tap"
     UI_SWIPE = "ui.swipe"
@@ -36,6 +39,9 @@ class ActionType:
             DEVICE_STATUS,
             DEVICE_APPS,
             APP_LAUNCH,
+            APP_TAKE_FROM_MAIN,
+            APP_HANDOFF_TO_MAIN,
+            DISPLAY_RELEASE,
             UI_OBSERVE,
             UI_TAP,
             UI_SWIPE,
@@ -56,7 +62,11 @@ class ActionType:
     REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK})
 
     MUTATING: frozenset[str] = frozenset(
-        {UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS, UI_BACK, APP_LAUNCH, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS}
+        {
+            UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
+            UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
+            DISPLAY_RELEASE, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
+        }
     )
 
     @staticmethod
@@ -85,11 +95,13 @@ class ErrorCode:
     INTERNAL = "internal"
     BACKGROUND_DISABLED = "background_disabled"
     BACKGROUND_UNAVAILABLE = "background_unavailable"
+    BACKGROUND_ONLY = "background_only"
     HELPER_UNAVAILABLE = "helper_unavailable"
     DISPLAY_UNAVAILABLE = "display_unavailable"
     APP_IN_USE_ON_MAIN = "app_in_use_on_main"
     UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     DEVICE_LOCKED = "device_locked"
+    PAUSED = "paused"
 
 
 _ACTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -137,7 +149,7 @@ def validate_action(action: dict[str, Any]) -> dict[str, Any]:
             "message": f"timeout must be between {_MIN_TIMEOUT} and {_MAX_TIMEOUT}",
         }
 
-    display = action.get("display", "foreground")
+    display = action.get("display", "background")
     if display not in {"foreground", "background"}:
         return {"code": ErrorCode.INVALID_ACTION, "message": "display must be foreground or background"}
 
@@ -157,6 +169,11 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         package_name = action.get("packageName")
         if not isinstance(package_name, str) or not package_name.strip() or len(package_name) > 255:
             return {"code": ErrorCode.INVALID_ACTION, "message": "app.launch requires packageName"}
+        return {}
+    if action_type == ActionType.APP_HANDOFF_TO_MAIN:
+        package_name = action.get("packageName")
+        if package_name is not None and (not isinstance(package_name, str) or len(package_name) > 255):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "app.handoff_to_main packageName must be a string"}
         return {}
     if action_type == ActionType.UI_OBSERVE:
         include_screenshot = action.get("includeScreenshot", True)

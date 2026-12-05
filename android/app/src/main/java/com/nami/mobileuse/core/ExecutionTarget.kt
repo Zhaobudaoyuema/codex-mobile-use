@@ -2,7 +2,7 @@ package com.nami.mobileuse.core
 
 import org.json.JSONObject
 
-/** 请求要操作的显示。缺省保持旧协议的主屏语义。 */
+/** 请求要操作的显示。v0.9.0 起缺省为后台虚拟屏，不抢占用户主屏。 */
 enum class DisplayMode(val wireValue: String) {
     FOREGROUND("foreground"),
     BACKGROUND("background"),
@@ -13,10 +13,10 @@ data class ExecutionTarget(val mode: DisplayMode) {
 
     companion object {
         fun from(action: JSONObject): ExecutionTarget = ExecutionTarget(
-            if (action.optString("display", DisplayMode.FOREGROUND.wireValue) == DisplayMode.BACKGROUND.wireValue) {
-                DisplayMode.BACKGROUND
-            } else {
+            if (action.optString("display", DisplayMode.BACKGROUND.wireValue) == DisplayMode.FOREGROUND.wireValue) {
                 DisplayMode.FOREGROUND
+            } else {
+                DisplayMode.BACKGROUND
             },
         )
     }

@@ -1,13 +1,16 @@
 package com.nami.mobileuse.core
 
 /**
- * 动作协议类型与错误码(与仓库根 protocol/protocol.py 语义一致,作为设备端真源)。
- * 纯 Kotlin,无 Android 依赖,可 JVM 单测。
+ * 动作协议类型与错误码（与仓库根 protocol/protocol.py 语义一致，作为设备端真源）。
+ * 纯 Kotlin，无 Android 依赖，可 JVM 单测。
  */
 object ActionType {
     const val DEVICE_STATUS = "device.status"
     const val DEVICE_APPS = "device.apps"
     const val APP_LAUNCH = "app.launch"
+    const val APP_TAKE_FROM_MAIN = "app.take_from_main"
+    const val APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
+    const val DISPLAY_RELEASE = "display.release"
     const val UI_OBSERVE = "ui.observe"
     const val UI_TAP = "ui.tap"
     const val UI_SWIPE = "ui.swipe"
@@ -22,8 +25,9 @@ object ActionType {
     const val UI_QUICK_SETTINGS = "ui.quick_settings"
 
     val ALL = setOf(
-        DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, UI_OBSERVE, UI_TAP, UI_SWIPE,
-        UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
+        DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
+        DISPLAY_RELEASE, UI_OBSERVE, UI_TAP, UI_SWIPE, UI_INPUT,
+        UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
         UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
     )
     val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK)
@@ -46,9 +50,11 @@ object ErrorCode {
     const val INTERNAL = "internal"
     const val BACKGROUND_DISABLED = "background_disabled"
     const val BACKGROUND_UNAVAILABLE = "background_unavailable"
+    const val BACKGROUND_ONLY = "background_only"
     const val HELPER_UNAVAILABLE = "helper_unavailable"
     const val DISPLAY_UNAVAILABLE = "display_unavailable"
     const val APP_IN_USE_ON_MAIN = "app_in_use_on_main"
     const val UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     const val DEVICE_LOCKED = "device_locked"
+    const val PAUSED = "paused"
 }

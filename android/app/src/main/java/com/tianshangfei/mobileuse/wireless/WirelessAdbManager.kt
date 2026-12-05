@@ -120,7 +120,7 @@ class WirelessAdbManager private constructor(context: Context) {
             }
             if (!autoConnectEnabled()) {
                 detail = if (hub.ready) {
-                    "自动连接已关闭；当前助手保持运行，待启动交接已撤销"
+                    "自动连接已关闭；当前后台虚拟屏保持运行，待启动交接已撤销"
                 } else {
                     "自动连接已关闭；待启动任务和交接已撤销"
                 }
@@ -148,7 +148,7 @@ class WirelessAdbManager private constructor(context: Context) {
             return
         }
         if (!gates().copy(autoConnectEnabled = true).allowed) {
-            detail = "请先恢复运行并确保后台虚拟屏和 Relay 已开启"
+            detail = "请先恢复运行并确保后台虚拟屏和云端连接已开启"
             return
         }
         scheduleConnect(reset = true, manualPort = manualPort, ignoreAutoSwitch = true)
@@ -291,7 +291,7 @@ class WirelessAdbManager private constructor(context: Context) {
                 if (committed) {
                     onSettingsChanged()
                 } else if (currentPair(token)) {
-                    pairFailed("配对前提已关闭，未保存配对结果；请检查无障碍和后台许可")
+                    pairFailed("配对前提已关闭，未保存配对结果；请先恢复运行并开启后台虚拟屏")
                 }
             } catch (error: AdbPairingException) {
                 pairGate.commitIfCurrent(token) {

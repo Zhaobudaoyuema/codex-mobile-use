@@ -11,7 +11,7 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 未获上述明确授权时，不执行本目录 CLI 的任何命令，包括设备列表与状态查询；不要因为网页需要登录、浏览器失败或其他任务受阻就自动启用手机。已授权任务范围内的后续步骤无需反复确认。
 
-运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.tianshangfei.mobileuse`，云朵图标）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
+运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.tianshangfei.mobileuse`）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
 
 **v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；空闲 3 分钟自动销毁虚拟屏并还原静音。
 

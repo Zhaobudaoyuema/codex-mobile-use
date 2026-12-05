@@ -29,7 +29,7 @@
                 android:clipToOutline="true"
                 android:contentDescription="@string/app_name"
                 android:scaleType="centerCrop"
-                android:src="@drawable/cloud_avatar" />
+                android:src="@drawable/app_avatar" />
 
             <TextView
                 android:layout_width="0dp"

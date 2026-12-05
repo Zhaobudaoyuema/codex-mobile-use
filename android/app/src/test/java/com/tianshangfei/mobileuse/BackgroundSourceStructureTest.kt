@@ -72,7 +72,9 @@ class BackgroundSourceStructureTest {
         assertTrue(startFgIdx > onCreateBody.indexOf("backgroundDisplay ="))
         assertTrue(startFgIdx > onCreateBody.indexOf("relay ="))
         assertTrue(source.contains("::backgroundDisplay.isInitialized"))
-        assertTrue(source.contains("R.drawable.ic_stat_cloud"))
+        assertTrue(source.contains("R.drawable.ic_stat_fly"))
+        assertFalse(File("src/main/res/drawable/cloud_avatar.xml").exists())
+        assertFalse(File("src/main/res/drawable/ic_stat_cloud.xml").exists())
     }
 
     @Test

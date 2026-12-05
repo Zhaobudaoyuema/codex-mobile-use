@@ -90,7 +90,7 @@ object WirelessPairingNotifier {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return Notification.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat_cloud)
+            .setSmallIcon(R.drawable.ic_stat_fly)
             .setCategory(Notification.CATEGORY_STATUS)
             .setContentTitle(title)
             .setContentText(text)

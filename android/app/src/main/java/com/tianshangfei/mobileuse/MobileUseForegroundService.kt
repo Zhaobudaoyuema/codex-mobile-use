@@ -753,12 +753,12 @@ class MobileUseForegroundService : Service() {
         val content = overrideText ?: when {
             activeDisplayId != null -> "后台虚拟屏运行中（displayId=$activeDisplayId），主屏不受干扰"
             helperReady && relayConnected -> "已连接 · 后台虚拟屏就绪（空闲零虚拟屏）"
-            relayConnected -> "已连接 Relay · 等待无线调试助手"
-            else -> "正在连接 Relay…"
+            relayConnected -> "已连接云端 · 等待无线调试就绪"
+            else -> "正在连接云端…"
         }
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_cloud)
+            .setSmallIcon(R.drawable.ic_stat_fly)
             .setContentTitle("天上飞 · 后台模式")
             .setContentText(content)
             .setContentIntent(openIntent)
@@ -785,7 +785,7 @@ class MobileUseForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_cloud)
+            .setSmallIcon(R.drawable.ic_stat_fly)
             .setContentTitle("天上飞已暂停让开")
             .setContentText("已关闭后台虚拟屏，可安心使用支付/银行 App；点此恢复")
             .setContentIntent(openIntent)

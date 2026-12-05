@@ -81,7 +81,7 @@ def _list_skill_files(base: Path) -> dict[str, Path]:
     refs = base / "references"
     if refs.is_dir():
         for p in sorted(refs.glob("*.md")):
-            if p.is_file():
+            if p.is_file() and not p.name.startswith("."):
                 allowed[f"references/{p.name}"] = p
     return allowed
 

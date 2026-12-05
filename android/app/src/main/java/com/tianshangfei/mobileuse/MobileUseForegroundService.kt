@@ -130,8 +130,12 @@ class MobileUseForegroundService : Service() {
         backgroundDisplay = BackgroundDisplayController(this, helperHub)
         previewController = FloatingPreviewController(
             context = this,
-            onHandoffToMain = { handoffCurrentToMainFromUi() },
-            onStopBackground = { releaseVirtualDisplay("已手动停止后台屏") },
+            onHandoffToMain = {
+                Thread { runCatching { handoffCurrentToMainFromUi() } }.start()
+            },
+            onStopBackground = {
+                Thread { runCatching { releaseVirtualDisplay("已手动停止后台屏") } }.start()
+            },
         )
         backgroundDisplay.previewSink = previewController
         helperHub.lossListener = {

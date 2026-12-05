@@ -1,7 +1,11 @@
 /*
- * 悬浮虚拟屏窗口视觉与交互设计移植自开源项目 Agent-VScreen (https://github.com/kilolonion/agent-vscreen, MIT License)。
- * 包括：全出血圆角画面 + 旋转彩虹呼吸边框、顶部渐变遮罩、半透明状态胶囊、右上角圆形图标按钮、底部红色停止胶囊，
- * 以及贴边半胶囊迷你手机 DockTab 折叠态。
+ * 极简悬浮画中画（PiP）视觉与交互设计改编自开源项目 Mika (https://github.com/wangzan101/Mika, Apache License 2.0)。
+ * 特点：
+ * - 收起态（96dp）：纯画面 + 细翡翠绿状态边框，画面上零文字零按钮遮挡，默认安静停靠右下角。
+ * - 展开态（206dp）：轻点小窗平滑放大，仅此时显示左上角「× 关闭后台屏」与右上角「⤢ 主屏接管」，
+ *   保证切到主屏幕或任意 App 时随时可一键退出。
+ * - 四角磁吸：拖动 1:1 跟手，松手按速度预测落点平滑吸附到屏幕四个安全角。
+ * - 始终带 FLAG_NOT_FOCUSABLE，绝不抢占用户主屏焦点与输入法。
  */
 package com.tianshangfei.mobileuse
 
@@ -11,15 +15,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RectF
-import android.graphics.Shader
-import android.graphics.SweepGradient
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -28,17 +27,18 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class FloatingPreviewController(
     context: Context,
@@ -49,30 +49,33 @@ class FloatingPreviewController(
     private val wm = app.getSystemService(WindowManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var rootView: FrameLayout? = null
-    private var expandedFrame: GlowingCardFrame? = null
-    private var dockTabView: DockTabView? = null
+    private enum class Corner { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT }
+
+    private var rootFrame: FrameLayout? = null
+    private var innerCard: FrameLayout? = null
     private var previewImage: ImageView? = null
-    private var titleText: TextView? = null
+    private var expandedOverlay: FrameLayout? = null
+    private var labelView: TextView? = null
     private var currentBitmap: Bitmap? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var sweepAnimator: ValueAnimator? = null
+    private var sizeAnimator: ValueAnimator? = null
     private var moveAnimator: ValueAnimator? = null
 
     @Volatile
     private var shown: Boolean = false
 
     @Volatile
-    private var docked: Boolean = false
+    private var expanded: Boolean = false
 
-    private var dockedRight: Boolean = true
+    private var corner: Corner = Corner.BOTTOM_RIGHT
     private var currentLabel: String = "后台运行"
+    private var screenAspect: Float = 2.0f
 
-    override fun isPreviewActive(): Boolean = shown && !docked
+    override fun isPreviewActive(): Boolean = shown
 
     override fun onPreviewFrame(bitmap: Bitmap) {
         mainHandler.post {
-            if (!shown || docked || previewImage == null) {
+            if (!shown || previewImage == null) {
                 bitmap.recycle()
                 return@post
             }
@@ -87,34 +90,34 @@ class FloatingPreviewController(
         currentLabel = resolveDisplayLabel(label)
         mainHandler.post {
             if (!Settings.canDrawOverlays(app)) return@post
-            if (rootView == null) {
+            if (rootFrame == null) {
                 attachWindow()
             }
-            titleText?.text = currentLabel
+            labelView?.text = currentLabel
         }
     }
 
     fun updateStatus(label: String) {
         currentLabel = resolveDisplayLabel(label)
         mainHandler.post {
-            titleText?.text = currentLabel
+            labelView?.text = currentLabel
         }
     }
 
     fun hide() {
         mainHandler.post {
             shown = false
-            docked = false
-            sweepAnimator?.cancel()
-            sweepAnimator = null
+            expanded = false
+            sizeAnimator?.cancel()
+            sizeAnimator = null
             moveAnimator?.cancel()
             moveAnimator = null
-            rootView?.let { runCatching { wm.removeView(it) } }
-            rootView = null
-            expandedFrame = null
-            dockTabView = null
+            rootFrame?.let { runCatching { wm.removeView(it) } }
+            rootFrame = null
+            innerCard = null
             previewImage = null
-            titleText = null
+            expandedOverlay = null
+            labelView = null
             layoutParams = null
             currentBitmap?.recycle()
             currentBitmap = null
@@ -127,8 +130,8 @@ class FloatingPreviewController(
         if ('.' in cleaned) {
             runCatching {
                 val info = app.packageManager.getApplicationInfo(cleaned, 0)
-                val appName = app.packageManager.getApplicationLabel(info)?.toString()?.trim()
-                if (!appName.isNullOrBlank()) return appName
+                val appName = app.packageManager.getApplicationLabel(info).toString().trim()
+                if (appName.isNotBlank()) return appName
             }
         }
         return cleaned
@@ -146,22 +149,54 @@ class FloatingPreviewController(
         app.resources.displayMetrics,
     )
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachWindow() {
+    private fun targetSize(isExpanded: Boolean): Pair<Int, Int> {
+        val w = dp(if (isExpanded) EXPANDED_WIDTH_DP else COLLAPSED_WIDTH_DP)
+        val h = (w * screenAspect).roundToInt().coerceIn(dp(160f), dp(460f))
+        return w to h
+    }
+
+    private fun cornerPosition(targetCorner: Corner, w: Int, h: Int): Pair<Int, Int> {
         val screenW = app.resources.displayMetrics.widthPixels
         val screenH = app.resources.displayMetrics.heightPixels
-        val aspect = (screenW.toFloat() / screenH.toFloat()).coerceIn(0.42f, 0.65f)
-        val cardW = dp(156f)
-        val cardH = (cardW / aspect).toInt().coerceIn(dp(250f), dp(330f))
-        val pad = dp(7f)
-        val cornerPx = dpf(19f)
+        val marginX = dp(12f)
+        val safeTop = dp(52f)
+        val safeBottom = dp(88f)
+        val leftX = marginX
+        val rightX = (screenW - w - marginX).coerceAtLeast(marginX)
+        val topY = safeTop
+        val bottomY = (screenH - h - safeBottom).coerceAtLeast(safeTop)
+        return when (targetCorner) {
+            Corner.TOP_LEFT -> leftX to topY
+            Corner.TOP_RIGHT -> rightX to topY
+            Corner.BOTTOM_LEFT -> leftX to bottomY
+            Corner.BOTTOM_RIGHT -> rightX to bottomY
+        }
+    }
 
-        val root = FrameLayout(app)
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachWindow() {
+        val metrics = app.resources.displayMetrics
+        screenAspect = if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+            (metrics.heightPixels.toFloat() / metrics.widthPixels.toFloat()).coerceIn(1.6f, 2.35f)
+        } else {
+            2.05f
+        }
 
-        // 1. 展开态：Agent-VScreen 风格全出血圆角卡片 + 旋转彩虹呼吸边框
-        val glowCard = GlowingCardFrame(app, cornerPx, pad.toFloat()).apply {
-            layoutParams = FrameLayout.LayoutParams(cardW + pad * 2, cardH + pad * 2)
-            setPadding(pad, pad, pad, pad)
+        val (initW, initH) = targetSize(isExpanded = false)
+        val borderInset = dp(3f)
+        val outerRadius = dpf(16f)
+        val innerRadius = dpf(13f)
+
+        // 外框：Mika 极简细翡翠绿状态边框 + 柔和阴影
+        val root = FrameLayout(app).apply {
+            layoutParams = FrameLayout.LayoutParams(initW, initH)
+            setPadding(borderInset, borderInset, borderInset, borderInset)
+            elevation = dpf(10f)
+            background = GradientDrawable().apply {
+                setColor(COLOR_FRAME_BG)
+                cornerRadius = outerRadius
+                setStroke(dp(1.8f).coerceAtLeast(2), COLOR_ACTIVE_BORDER)
+            }
         }
 
         val inner = FrameLayout(app).apply {
@@ -169,136 +204,120 @@ class FloatingPreviewController(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(COLOR_INK)
+            setBackgroundColor(COLOR_SCREEN_BG)
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                    outline.setRoundRect(0, 0, view.width, view.height, innerRadius)
                 }
             }
         }
 
-        // 全出血虚拟屏实时画面
+        // 整屏完整画面（FIT_CENTER 不裁切底部）
         val image = ImageView(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         previewImage = image
         inner.addView(image)
 
-        // 顶部柔和渐变遮罩（保证白底页面上顶部胶囊和按钮清晰可读）
+        // 仅在展开态显示的极简叠层控件（收起态 0 遮挡）
+        val overlay = FrameLayout(app).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+
+        // 顶部柔和渐变遮罩
         val topScrim = View(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(44f),
+                dp(46f),
                 Gravity.TOP,
             )
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x88000000.toInt(), Color.TRANSPARENT),
+                intArrayOf(0x7A000000, Color.TRANSPARENT),
             )
         }
-        inner.addView(topScrim)
+        overlay.addView(topScrim)
 
-        // 左上角半透明状态胶囊（彩虹呼吸点 + 应用中文名）
-        val titlePill = LinearLayout(app).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = pillDrawable(COLOR_CHIP_BG, dpf(12f))
-            setPadding(dp(7f), 0, dp(8f), 0)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                dp(24f),
-                Gravity.TOP or Gravity.START,
-            ).apply {
-                setMargins(dp(7f), dp(7f), dp(66f), 0)
+        // 左上角：× 直接关闭后台虚拟屏并退出小窗
+        val closeBtn = RoundActionButton(app, RoundActionButton.Glyph.CLOSE, COLOR_CLOSE_BG).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.START).apply {
+                setMargins(dp(8f), dp(8f), 0, 0)
+            }
+            contentDescription = "关闭后台虚拟屏"
+            setOnClickListener {
+                hide()
+                onStopBackground()
             }
         }
-        val statusDot = View(app).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(7f), dp(7f))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_ACTIVE_DOT)
-            }
-        }
-        val title = TextView(app).apply {
-            text = currentLabel
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(76f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                marginStart = dp(5f)
-            }
-        }
-        titleText = title
-        titlePill.addView(statusDot)
-        titlePill.addView(title)
-        inner.addView(titlePill)
+        overlay.addView(closeBtn)
 
-        // 右上角两个 24dp 圆形半透明图标按钮（⤢ 主屏接管 + × 收起到侧边）
-        val topRightActions = LinearLayout(app).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                dp(24f),
-                Gravity.TOP or Gravity.END,
-            ).apply {
-                setMargins(0, dp(7f), dp(7f), 0)
+        // 右上角：⤢ 移交主屏接管
+        val handoffBtn = RoundActionButton(app, RoundActionButton.Glyph.HANDOFF, COLOR_CHIP_BG).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.END).apply {
+                setMargins(0, dp(8f), dp(8f), 0)
             }
-        }
-        val expandBtn = RoundGlyphButton(app, RoundGlyphButton.Glyph.EXPAND).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(24f), dp(24f))
             contentDescription = "主屏接管"
-            setOnClickListener { onHandoffToMain() }
-        }
-        val closeBtn = RoundGlyphButton(app, RoundGlyphButton.Glyph.CLOSE).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(24f), dp(24f)).apply {
-                marginStart = dp(5f)
+            setOnClickListener {
+                hide()
+                onHandoffToMain()
             }
-            contentDescription = "收起到侧边"
-            setOnClickListener { setDocked(true, dockedRight) }
         }
-        topRightActions.addView(expandBtn)
-        topRightActions.addView(closeBtn)
-        inner.addView(topRightActions)
+        overlay.addView(handoffBtn)
 
-        // 底部居中红色停止胶囊（与 Agent-VScreen 同一位置、同一圆角胶囊比例）
-        val stopPill = LinearLayout(app).apply {
+        // 底部柔和渐变 + 极简应用名胶囊（点击收起回 96dp 迷你画中画）
+        val bottomScrim = View(app).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(42f),
+                Gravity.BOTTOM,
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0x7A000000, Color.TRANSPARENT),
+            )
+        }
+        overlay.addView(bottomScrim)
+
+        val bottomPill = LinearLayout(app).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = pillDrawable(COLOR_STOP_PILL, dpf(14f))
-            setPadding(dp(11f), dp(4f), dp(11f), dp(4f))
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                cornerRadius = dpf(13f)
+            }
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
             ).apply {
-                bottomMargin = dp(9f)
+                bottomMargin = dp(8f)
             }
-            setOnClickListener { onStopBackground() }
+            setOnClickListener { setExpanded(false) }
         }
-        val stopSquare = View(app).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(7f), dp(7f))
+        val dot = View(app).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(6f), dp(6f))
             background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dpf(1.5f)
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_ACTIVE_BORDER)
             }
         }
-        val stopLabel = TextView(app).apply {
-            text = "停止"
+        val label = TextView(app).apply {
+            text = currentLabel
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(110f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -306,111 +325,110 @@ class FloatingPreviewController(
                 marginStart = dp(5f)
             }
         }
-        stopPill.addView(stopSquare)
-        stopPill.addView(stopLabel)
-        inner.addView(stopPill)
-
-        glowCard.addView(inner)
-
-        // 2. 折叠态：Agent-VScreen 风格半胶囊侧边 DockTab（内置呼吸发光小手机轮廓）
-        val dockTab = DockTabView(app).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(24f), dp(64f))
-            visibility = View.GONE
+        val collapseHint = TextView(app).apply {
+            text = " · 收起"
+            setTextColor(0xB3FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 1
         }
+        labelView = label
+        bottomPill.addView(dot)
+        bottomPill.addView(label)
+        bottomPill.addView(collapseHint)
+        overlay.addView(bottomPill)
 
-        root.addView(glowCard)
-        root.addView(dockTab)
+        inner.addView(overlay)
+        root.addView(inner)
 
-        // 默认停靠在屏幕右侧，不遮挡主界面左侧文字
-        val initialX = (screenW - (cardW + pad * 2) - dp(8f)).coerceAtLeast(0)
-        val initialY = dp(130f)
-
+        val (startX, startY) = cornerPosition(corner, initW, initH)
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            initW,
+            initH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = initialX
-            y = initialY
+            x = startX
+            y = startY
         }
 
         val dragListener = createDragTouchListener(params, root)
+        root.setOnTouchListener(dragListener)
         image.setOnTouchListener(dragListener)
-        titlePill.setOnTouchListener(dragListener)
-        dockTab.setOnTouchListener(dragListener)
 
         runCatching {
             wm.addView(root, params)
-            rootView = root
-            expandedFrame = glowCard
-            dockTabView = dockTab
+            rootFrame = root
+            innerCard = inner
+            expandedOverlay = overlay
             layoutParams = params
             shown = true
-            docked = false
-            dockedRight = true
-            startGlowAnimation()
+            expanded = false
         }
     }
 
-    private fun startGlowAnimation() {
-        sweepAnimator?.cancel()
-        sweepAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
-            duration = 3200L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
+    private fun setExpanded(targetExpanded: Boolean) {
+        if (expanded == targetExpanded) return
+        val params = layoutParams ?: return
+        val root = rootFrame ?: return
+        expanded = targetExpanded
+        expandedOverlay?.visibility = if (targetExpanded) View.VISIBLE else View.GONE
+
+        sizeAnimator?.cancel()
+        moveAnimator?.cancel()
+
+        val startW = params.width
+        val startH = params.height
+        val startX = params.x
+        val startY = params.y
+        val (endW, endH) = targetSize(targetExpanded)
+        val (endX, endY) = cornerPosition(corner, endW, endH)
+
+        sizeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260L
+            interpolator = MIKA_EASE
             addUpdateListener { anim ->
-                val deg = anim.animatedValue as Float
-                expandedFrame?.setSweepAngle(deg)
-                dockTabView?.setSweepAngle(deg)
+                val t = anim.animatedValue as Float
+                params.width = (startW + (endW - startW) * t).roundToInt()
+                params.height = (startH + (endH - startH) * t).roundToInt()
+                params.x = (startX + (endX - startX) * t).roundToInt()
+                params.y = (startY + (endY - startY) * t).roundToInt()
+                runCatching { wm.updateViewLayout(root, params) }
             }
             start()
         }
     }
 
-    private fun setDocked(value: Boolean, right: Boolean) {
+    private fun snapToNearestCorner(vx: Float, vy: Float) {
         val params = layoutParams ?: return
-        val root = rootView ?: return
-        docked = value
-        dockedRight = right
-        expandedFrame?.visibility = if (value) View.GONE else View.VISIBLE
-        dockTabView?.apply {
-            sideRight = right
-            visibility = if (value) View.VISIBLE else View.GONE
-            invalidate()
-        }
+        val root = rootFrame ?: return
         val screenW = app.resources.displayMetrics.widthPixels
         val screenH = app.resources.displayMetrics.heightPixels
-        if (value) {
-            previewImage?.setImageDrawable(null)
-            currentBitmap?.recycle()
-            currentBitmap = null
-            params.x = if (right) (screenW - dp(24f)).coerceAtLeast(0) else 0
-            params.y = params.y.coerceIn(dp(64f), (screenH - dp(120f)).coerceAtLeast(dp(64f)))
-        } else {
-            val w = expandedFrame?.layoutParams?.width ?: dp(170f)
-            val margin = dp(8f)
-            params.x = if (right) (screenW - w - margin).coerceAtLeast(0) else margin
-            params.y = params.y.coerceIn(dp(48f), (screenH - dp(320f)).coerceAtLeast(dp(48f)))
-        }
-        runCatching { wm.updateViewLayout(root, params) }
-    }
 
-    private fun animateWindowTo(targetX: Int, targetY: Int) {
-        val params = layoutParams ?: return
-        val root = rootView ?: return
-        moveAnimator?.cancel()
+        // 结合松手速度预测 0.14 秒后的中心落点（参考 Mika PipPhysics）
+        val projectedCx = params.x + params.width / 2f + vx * 0.14f
+        val projectedCy = params.y + params.height / 2f + vy * 0.14f
+        val right = projectedCx >= screenW / 2f
+        val bottom = projectedCy >= screenH / 2f
+        corner = when {
+            !right && !bottom -> Corner.TOP_LEFT
+            right && !bottom -> Corner.TOP_RIGHT
+            !right && bottom -> Corner.BOTTOM_LEFT
+            else -> Corner.BOTTOM_RIGHT
+        }
+
+        val (endX, endY) = cornerPosition(corner, params.width, params.height)
         val startX = params.x
         val startY = params.y
+        moveAnimator?.cancel()
         moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 200L
-            interpolator = DecelerateInterpolator(1.5f)
+            duration = 240L
+            interpolator = MIKA_EASE
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
-                params.x = (startX + (targetX - startX) * t).toInt()
-                params.y = (startY + (targetY - startY) * t).toInt()
+                params.x = (startX + (endX - startX) * t).roundToInt()
+                params.y = (startY + (endY - startY) * t).roundToInt()
                 runCatching { wm.updateViewLayout(root, params) }
             }
             start()
@@ -427,54 +445,52 @@ class FloatingPreviewController(
         var touchX = 0f
         var touchY = 0f
         var moved = false
+        var velocity: VelocityTracker? = null
         val slop = dp(6f)
         return View.OnTouchListener { _, event ->
-            val screenW = app.resources.displayMetrics.widthPixels
-            val screenH = app.resources.displayMetrics.heightPixels
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     moveAnimator?.cancel()
+                    sizeAnimator?.cancel()
                     initialX = params.x
                     initialY = params.y
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
+                    velocity?.recycle()
+                    velocity = VelocityTracker.obtain().apply { addMovement(event) }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchX).toInt()
-                    val dy = (event.rawY - touchY).toInt()
+                    velocity?.addMovement(event)
+                    val dx = (event.rawX - touchX).roundToInt()
+                    val dy = (event.rawY - touchY).roundToInt()
                     if (abs(dx) > slop || abs(dy) > slop) moved = true
                     if (moved) {
-                        if (docked) {
-                            params.y = (initialY + dy).coerceIn(dp(48f), (screenH - dp(96f)).coerceAtLeast(dp(48f)))
-                        } else {
-                            params.x = initialX + dx
-                            params.y = (initialY + dy).coerceIn(dp(24f), (screenH - dp(120f)).coerceAtLeast(dp(24f)))
-                        }
+                        params.x = initialX + dx
+                        params.y = initialY + dy
                         runCatching { wm.updateViewLayout(container, params) }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    velocity?.addMovement(event)
+                    velocity?.computeCurrentVelocity(1000)
+                    val vx = velocity?.xVelocity ?: 0f
+                    val vy = velocity?.yVelocity ?: 0f
+                    velocity?.recycle()
+                    velocity = null
                     if (!moved) {
-                        if (docked) setDocked(false, dockedRight)
-                    } else if (!docked) {
-                        val viewW = container.width.coerceAtLeast(dp(160f))
-                        // 拖出左右边缘超过 35% 自动收成贴边半胶囊 DockTab（同 Agent-VScreen 手势）
-                        when {
-                            params.x < -viewW * 0.35f -> setDocked(true, right = false)
-                            params.x + viewW > screenW + viewW * 0.35f -> setDocked(true, right = true)
-                            else -> {
-                                val margin = dp(8f)
-                                val snapRight = params.x + viewW / 2 >= screenW / 2
-                                dockedRight = snapRight
-                                val targetX = if (snapRight) (screenW - viewW - margin).coerceAtLeast(0) else margin
-                                val targetY = params.y.coerceIn(dp(36f), (screenH - container.height - dp(24f)).coerceAtLeast(dp(36f)))
-                                animateWindowTo(targetX, targetY)
-                            }
-                        }
+                        setExpanded(!expanded)
+                    } else {
+                        snapToNearestCorner(vx, vy)
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    velocity?.recycle()
+                    velocity = null
+                    if (moved) snapToNearestCorner(0f, 0f)
                     true
                 }
                 else -> false
@@ -482,73 +498,16 @@ class FloatingPreviewController(
         }
     }
 
-    private fun pillDrawable(color: Int, radiusPx: Float): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = radiusPx
-    }
-
-    /** 外发光旋转彩虹边框容器（移植自 Agent-VScreen `glowBorder` + `TurningSweep`）。 */
-    private class GlowingCardFrame(
-        context: Context,
-        private val cornerRadius: Float,
-        private val padPx: Float,
-    ) : FrameLayout(context) {
-        private var sweepDeg = 0f
-        private val matrix = Matrix()
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val rect = RectF()
-
-        init {
-            setWillNotDraw(false)
-        }
-
-        fun setSweepAngle(deg: Float) {
-            sweepDeg = deg
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-            val cx = w / 2f
-            val cy = h / 2f
-            val shader = SweepGradient(cx, cy, RAINBOW_COLORS, null)
-            matrix.setRotate(sweepDeg, cx, cy)
-            shader.setLocalMatrix(matrix)
-
-            val density = resources.displayMetrics.density
-            // 柔和外层光晕
-            glowPaint.shader = shader
-            glowPaint.strokeWidth = 6f * density
-            glowPaint.alpha = 72
-            rect.set(padPx - 1f * density, padPx - 1f * density, w - padPx + 1f * density, h - padPx + 1f * density)
-            canvas.drawRoundRect(rect, cornerRadius + 1f * density, cornerRadius + 1f * density, glowPaint)
-
-            // 锐利旋转彩虹边框
-            borderPaint.shader = shader
-            borderPaint.strokeWidth = 2.2f * density
-            borderPaint.alpha = 245
-            rect.set(padPx, padPx, w - padPx, h - padPx)
-            canvas.drawRoundRect(rect, cornerRadius, cornerRadius, borderPaint)
-        }
-    }
-
-    /** 24dp 圆形半透明图标按钮（⤢ 全屏接管 / × 收起）。 */
-    private class RoundGlyphButton(
+    /** 极简半透明圆形图标按钮（× 关闭后台屏 / ⤢ 主屏接管）。 */
+    private class RoundActionButton(
         context: Context,
         private val glyph: Glyph,
+        private val bgColor: Int,
     ) : View(context) {
-        enum class Glyph { EXPAND, CLOSE }
+        enum class Glyph { CLOSE, HANDOFF }
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = COLOR_CHIP_BG
+            color = bgColor
             style = Paint.Style.FILL
         }
         private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -565,22 +524,21 @@ class FloatingPreviewController(
             val cx = w / 2f
             val cy = h / 2f
             canvas.drawCircle(cx, cy, minOf(w, h) / 2f, bgPaint)
-            iconPaint.strokeWidth = 1.6f * resources.displayMetrics.density
-            val r = minOf(w, h) * 0.22f
+            iconPaint.strokeWidth = 1.7f * resources.displayMetrics.density
+            val r = minOf(w, h) * 0.21f
             when (glyph) {
                 Glyph.CLOSE -> {
                     canvas.drawLine(cx - r, cy - r, cx + r, cy + r, iconPaint)
                     canvas.drawLine(cx + r, cy - r, cx - r, cy + r, iconPaint)
                 }
-                Glyph.EXPAND -> {
-                    // 左下角 + 右上角标准全屏展开角标
+                Glyph.HANDOFF -> {
                     val p = Path().apply {
-                        moveTo(cx + r * 0.15f, cy - r)
+                        moveTo(cx + r * 0.1f, cy - r)
                         lineTo(cx + r, cy - r)
-                        lineTo(cx + r, cy - r * 0.15f)
-                        moveTo(cx - r * 0.15f, cy + r)
+                        lineTo(cx + r, cy - r * 0.1f)
+                        moveTo(cx - r * 0.1f, cy + r)
                         lineTo(cx - r, cy + r)
-                        lineTo(cx - r, cy + r * 0.15f)
+                        lineTo(cx - r, cy + r * 0.1f)
                     }
                     canvas.drawPath(p, iconPaint)
                 }
@@ -588,97 +546,15 @@ class FloatingPreviewController(
         }
     }
 
-    /** 贴边半胶囊折叠态（移植自 Agent-VScreen `DockTab`：深色玻璃半胶囊 + 彩虹发光迷你手机轮廓）。 */
-    private class DockTabView(context: Context) : View(context) {
-        var sideRight: Boolean = true
-        private var sweepDeg = 0f
-        private val matrix = Matrix()
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x33FFFFFF
-        }
-        private val phoneBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF0B0D14.toInt()
-        }
-        private val phoneBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val homeBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xCCFFFFFF.toInt()
-        }
-        private val path = Path()
-        private val rect = RectF()
-        private val phoneRect = RectF()
-
-        fun setSweepAngle(deg: Float) {
-            sweepDeg = deg
-            if (visibility == VISIBLE) invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-            val d = resources.displayMetrics.density
-            val rad = 18f * d
-            val radii = if (sideRight) {
-                floatArrayOf(rad, rad, 0f, 0f, 0f, 0f, rad, rad)
-            } else {
-                floatArrayOf(0f, 0f, rad, rad, rad, rad, 0f, 0f)
-            }
-            path.reset()
-            rect.set(0f, 0f, w, h)
-            path.addRoundRect(rect, radii, Path.Direction.CW)
-
-            val colors = if (sideRight) intArrayOf(0xF0262A38.toInt(), 0xF014161F.toInt())
-            else intArrayOf(0xF014161F.toInt(), 0xF0262A38.toInt())
-            bgPaint.shader = LinearGradient(0f, 0f, w, 0f, colors, null, Shader.TileMode.CLAMP)
-            canvas.drawPath(path, bgPaint)
-
-            strokePaint.strokeWidth = 1f * d
-            canvas.drawPath(path, strokePaint)
-
-            // 中间发光迷你手机轮廓
-            val pw = 11f * d
-            val ph = 21f * d
-            val offsetX = if (sideRight) 2f * d else -2f * d
-            val px = (w - pw) / 2f + offsetX
-            val py = (h - ph) / 2f
-            phoneRect.set(px, py, px + pw, py + ph)
-            canvas.drawRoundRect(phoneRect, 3.2f * d, 3.2f * d, phoneBgPaint)
-
-            val shader = SweepGradient(phoneRect.centerX(), phoneRect.centerY(), RAINBOW_COLORS, null)
-            matrix.setRotate(sweepDeg, phoneRect.centerX(), phoneRect.centerY())
-            shader.setLocalMatrix(matrix)
-            phoneBorderPaint.shader = shader
-            phoneBorderPaint.strokeWidth = 1.5f * d
-            canvas.drawRoundRect(phoneRect, 3.2f * d, 3.2f * d, phoneBorderPaint)
-
-            // 迷你手机底部导航条
-            val barW = 5f * d
-            val barH = 1.2f * d
-            val bx = phoneRect.centerX() - barW / 2f
-            val by = phoneRect.bottom - 3f * d
-            canvas.drawRoundRect(bx, by, bx + barW, by + barH, barH, barH, homeBarPaint)
-        }
-    }
-
     private companion object {
-        const val COLOR_INK = 0xFF0E1220.toInt()
-        const val COLOR_CHIP_BG = 0xA612141C.toInt()
-        const val COLOR_ACTIVE_DOT = 0xFF22D3EE.toInt()
-        const val COLOR_STOP_PILL = 0xE6FF5A5F.toInt()
+        const val COLLAPSED_WIDTH_DP = 96f
+        const val EXPANDED_WIDTH_DP = 206f
+        const val COLOR_FRAME_BG = 0xFF0E121A.toInt()
+        const val COLOR_SCREEN_BG = 0xFF0B0E14.toInt()
+        const val COLOR_ACTIVE_BORDER = 0xFF34D399.toInt()
+        const val COLOR_CHIP_BG = 0xB312141C.toInt()
+        const val COLOR_CLOSE_BG = 0xCCEF4444.toInt()
 
-        val RAINBOW_COLORS = intArrayOf(
-            0xFFFF5F6D.toInt(),
-            0xFFFFB347.toInt(),
-            0xFFFFE66D.toInt(),
-            0xFF4ADE80.toInt(),
-            0xFF22D3EE.toInt(),
-            0xFF6C7BFF.toInt(),
-            0xFFC06CFF.toInt(),
-            0xFFFF5F6D.toInt(),
-        )
+        val MIKA_EASE = PathInterpolator(0.2f, 0.8f, 0.2f, 1f)
     }
 }

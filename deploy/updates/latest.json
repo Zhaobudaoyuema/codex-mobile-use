@@ -1,6 +1,6 @@
 {
-  "versionCode": 30,
-  "versionName": "0.9.9",
-  "apkUrl": "https://relay.example.com/your-private-route/updates/tianshangfei-0.9.9.apk",
-  "sha256": "c7287b9ea9572772cd0750932dfdcb6dbb3d955bba626a2650a1b332595111b4"
+  "versionCode": 31,
+  "versionName": "0.10.0",
+  "apkUrl": "https://relay.example.com/your-private-route/updates/tianshangfei-0.10.0.apk",
+  "sha256": "eb9d6bbd42067773381cafd0fdde00bd8f19be9dca104c0281089f0beecb30fc"
 }

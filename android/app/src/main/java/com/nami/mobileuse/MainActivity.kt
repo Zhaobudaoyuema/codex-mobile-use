@@ -247,7 +247,10 @@ class MainActivity : Activity() {
         backgroundStatus.text = when (bgState) {
             "helper_unavailable" -> getString(R.string.background_helper_needed)
             "ready" -> getString(R.string.background_helper_ready)
-            "background" -> getString(R.string.background_active, bg.optInt("displayId"), bg.optString("package", "—"))
+            "background" -> {
+                val pkg = if (bg.isNull("package")) "—" else bg.optString("package", "—")
+                getString(R.string.background_active, bg.optInt("displayId"), pkg)
+            }
             "locked" -> getString(R.string.background_locked)
             else -> getString(R.string.background_disabled)
         }

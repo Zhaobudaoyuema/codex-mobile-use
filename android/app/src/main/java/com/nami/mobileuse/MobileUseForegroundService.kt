@@ -125,7 +125,6 @@ class MobileUseForegroundService : Service() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         ensureNotificationChannel()
-        startAsForeground()
 
         helperHub = BackgroundHelperHub.get(this)
         backgroundDisplay = BackgroundDisplayController(this, helperHub)
@@ -157,6 +156,7 @@ class MobileUseForegroundService : Service() {
         allowlist = PackageAllowlist.parse(prefs.getString(KEY_ALLOWLIST, ""))
         relay = RelayClient(this)
         instance = this
+        startAsForeground()
 
         if (!isPaused() && relayEnabled()) {
             relay.connect()
@@ -708,22 +708,26 @@ class MobileUseForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val activeDisplayId = if (::backgroundDisplay.isInitialized) backgroundDisplay.displayId else null
+        val helperReady = ::helperHub.isInitialized && helperHub.ready
+        val relayConnected = ::relay.isInitialized && relay.connected
+
         val content = overrideText ?: when {
-            backgroundDisplay.displayId != null -> "后台虚拟屏运行中（displayId=${backgroundDisplay.displayId}），主屏不受干扰"
-            helperHub.ready && relay.connected -> "已连接 · 后台助手就绪（空闲零虚拟屏）"
-            relay.connected -> "已连接 Relay · 等待无线调试助手"
+            activeDisplayId != null -> "后台虚拟屏运行中（displayId=$activeDisplayId），主屏不受干扰"
+            helperReady && relayConnected -> "已连接 · 后台助手就绪（空闲零虚拟屏）"
+            relayConnected -> "已连接 Relay · 等待无线调试助手"
             else -> "正在连接 Relay…"
         }
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_cloud)
             .setContentTitle("天上飞 · 后台模式")
             .setContentText(content)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "暂停让开", pauseIntent).build())
 
-        if (::backgroundDisplay.isInitialized && backgroundDisplay.displayId != null) {
+        if (activeDisplayId != null) {
             builder.addAction(Notification.Action.Builder(null, "销毁后台屏", releaseIntent).build())
         }
         return builder.build()
@@ -743,7 +747,7 @@ class MobileUseForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_cloud)
             .setContentTitle("天上飞已暂停让开")
             .setContentText("已销毁虚拟屏并停止后台助手，可安心使用支付/银行 App；点此恢复")
             .setContentIntent(openIntent)

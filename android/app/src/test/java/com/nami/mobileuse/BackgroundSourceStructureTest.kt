@@ -62,6 +62,20 @@ class BackgroundSourceStructureTest {
     }
 
     @Test
+    fun foregroundServiceInitializesLateinitFieldsBeforeStartAsForeground() {
+        val source = File("src/main/java/com/nami/mobileuse/MobileUseForegroundService.kt").readText()
+        val onCreateStart = source.indexOf("override fun onCreate()")
+        val onCreateEnd = source.indexOf("override fun onStartCommand")
+        val onCreateBody = source.substring(onCreateStart, onCreateEnd)
+        val startFgIdx = onCreateBody.indexOf("startAsForeground()")
+        assertTrue(startFgIdx > onCreateBody.indexOf("helperHub ="))
+        assertTrue(startFgIdx > onCreateBody.indexOf("backgroundDisplay ="))
+        assertTrue(startFgIdx > onCreateBody.indexOf("relay ="))
+        assertTrue(source.contains("::backgroundDisplay.isInitialized"))
+        assertTrue(source.contains("R.drawable.ic_stat_cloud"))
+    }
+
+    @Test
     fun helperReplacementInvalidatesLocalDisplayBeforeAcceptingNewBinder() {
         val source = File("src/main/java/com/nami/mobileuse/background/BackgroundHelperHub.kt").readText()
         assertTrue(source.contains("replaceLocked(candidate)"))

@@ -368,12 +368,27 @@ class MobileUseForegroundService : Service() {
         val displaysJson = JSONArray()
         for (slot in activeSlots) {
             val id = slot.display.displayId ?: continue
+            val slotTasks = JSONArray()
+            runCatching { helperHub.shellOrNull()?.packagesOnDisplay(id).orEmpty() }
+                .getOrDefault("")
+                .split(",")
+                .filter { it.isNotBlank() }
+                .forEach { slotTasks.put(it) }
             displaysJson.put(
                 JSONObject()
                     .put("slot", slot.key)
                     .put("displayId", id)
-                    .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL),
+                    .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL)
+                    .put("tasks", slotTasks),
             )
+        }
+        val selectedTasks = JSONArray()
+        if (selectedDisplayId != null) {
+            runCatching { helperHub.shellOrNull()?.packagesOnDisplay(selectedDisplayId).orEmpty() }
+                .getOrDefault("")
+                .split(",")
+                .filter { it.isNotBlank() }
+                .forEach { selectedTasks.put(it) }
         }
         val background = JSONObject()
             .put("enabled", backgroundEnabled())
@@ -386,6 +401,7 @@ class MobileUseForegroundService : Service() {
             .put("displays", displaysJson)
             .put("state", backgroundState)
             .put("package", bgPkg ?: JSONObject.NULL)
+            .put("tasks", selectedTasks)
             .put("width", selectedSlot?.display?.width ?: 0)
             .put("height", selectedSlot?.display?.height ?: 0)
             .put("audioMuteEnabled", audioMuteEnabled())

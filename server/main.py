@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -49,23 +50,68 @@ def create_app() -> FastAPI:
     async def healthz():
         return {"status": "ok"}
 
+    @app.get("/updates/{filename}")
+    async def mobile_update_file(filename: str):
+        if not filename or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in filename):
+            raise HTTPException(status_code=404, detail="update_not_found")
+        default_dir = Path(__file__).resolve().parent.parent / "updates"
+        update_dir = Path(os.getenv("MOBILE_USE_UPDATE_DIR", str(default_dir)))
+        path = update_dir / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="update_not_found")
+        media_type = "application/vnd.android.package-archive" if filename.endswith(".apk") else "application/json"
+        return FileResponse(path, media_type=media_type, filename=None)
+
     return app
 
 
-app = create_app()
+def _skill_dir() -> Path:
+    default_dir = Path(__file__).resolve().parent.parent / "cli"
+    return Path(os.getenv("MOBILE_USE_SKILL_DIR", str(default_dir))).resolve()
 
 
-@app.get("/updates/{filename}")
-async def mobile_update_file(filename: str):
-    if not filename or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in filename):
-        raise HTTPException(status_code=404, detail="update_not_found")
-    default_dir = Path(__file__).resolve().parent.parent / "updates"
-    update_dir = Path(os.getenv("MOBILE_USE_UPDATE_DIR", str(default_dir)))
-    path = update_dir / filename
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="update_not_found")
-    media_type = "application/vnd.android.package-archive" if filename.endswith(".apk") else "application/json"
-    return FileResponse(path, media_type=media_type, filename=None)
+def _list_skill_files(base: Path) -> dict[str, Path]:
+    allowed: dict[str, Path] = {}
+    if not base.is_dir():
+        return allowed
+    for name in ("SKILL.md", "mobile_operator.py", "e2e_signer.py", "start_background_helper.py", "INSTALL.md"):
+        p = base / name
+        if p.is_file():
+            allowed[name] = p
+    refs = base / "references"
+    if refs.is_dir():
+        for p in sorted(refs.glob("*.md")):
+            if p.is_file():
+                allowed[f"references/{p.name}"] = p
+    return allowed
+
+
+@router.get("/skill/manifest")
+async def skill_manifest(authorization: str | None = Header(default=None)):
+    _require_operator_token(authorization)
+    base = _skill_dir()
+    files = _list_skill_files(base)
+    entries = {}
+    overall = hashlib.sha256()
+    for rel in sorted(files):
+        raw = files[rel].read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        entries[rel] = {"sha256": digest, "size": len(raw)}
+        overall.update(f"{rel}:{digest}\n".encode("utf-8"))
+    return {"version": overall.hexdigest()[:12], "files": entries}
+
+
+@router.get("/skill/file")
+async def skill_file(
+    path: str = Query(..., min_length=1, max_length=128),
+    authorization: str | None = Header(default=None),
+):
+    _require_operator_token(authorization)
+    files = _list_skill_files(_skill_dir())
+    target = files.get(path)
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404, detail="skill_file_not_found")
+    return FileResponse(target, media_type="application/octet-stream", filename=None)
 
 
 def _relay_from_request(request: Request) -> MobileRelay:
@@ -206,3 +252,6 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
     finally:
         ping_task.cancel()
         await relay.detach(ws)
+
+
+app = create_app()

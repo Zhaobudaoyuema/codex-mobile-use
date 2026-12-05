@@ -45,6 +45,14 @@ LOOP_STATE_PATH = Path(
     )
 ).expanduser()
 
+SKILL_SYNC_STATE_PATH = Path(
+    os.environ.get(
+        "MOBILE_USE_SYNC_STATE",
+        "~/.config/mobile-use/skill_sync.json",
+    )
+).expanduser()
+
+_AUTO_SYNC_INTERVAL_SEC = 600
 _STAGNANT_THRESHOLD = 2
 _VAR_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_.-]+)\}\}")
 
@@ -186,19 +194,100 @@ def new_session_id():
     return f"sess-{uuid.uuid4().hex[:12]}"
 
 
+def request_bytes(path, timeout=15, token=None):
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{base_url_from_env().rstrip('/')}{path}"
+    req = Request(url, headers=headers, method="GET")
+    opener = _PROXY_OPENER if os.environ.get("MOBILE_USE_USE_PROXY") == "1" else _DIRECT_OPENER
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except HTTPError as exc:
+        return exc.code, b""
+    except URLError:
+        return 0, b""
+
+
+def sync_skill_files(force=False, timeout=8):
+    """Online sync skill code/docs from Relay /api/mobile/skill/* without ever touching operator.env."""
+    if not force and os.environ.get("MOBILE_USE_NO_AUTO_UPDATE") == "1":
+        return {"status": "skipped", "reason": "disabled"}
+    tok = operator_token()
+    if not tok:
+        return {"status": "skipped", "reason": "no_token"}
+    now = int(time.time())
+    if not force:
+        st = _load_json_file(SKILL_SYNC_STATE_PATH, {})
+        if now - int(st.get("lastCheckedAt", 0)) < _AUTO_SYNC_INTERVAL_SEC:
+            return {"status": "skipped", "reason": "recent"}
+
+    code, manifest = request_json("GET", "/api/mobile/skill/manifest", timeout=timeout, token=tok)
+    if code != 200 or not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        return {"status": "error", "httpStatus": code}
+
+    skill_dir = Path(__file__).resolve().parent
+    updated = []
+    for rel, meta in manifest["files"].items():
+        if not isinstance(meta, dict) or ".." in rel or rel.startswith("/") or rel == "operator.env":
+            continue
+        expected_sha = meta.get("sha256", "")
+        dest = skill_dir / rel
+        local_sha = hashlib.sha256(dest.read_bytes()).hexdigest() if dest.is_file() else ""
+        if local_sha == expected_sha:
+            continue
+        fc, raw = request_bytes(f"/api/mobile/skill/file?path={quote(rel)}", timeout=timeout, token=tok)
+        if fc != 200 or hashlib.sha256(raw).hexdigest() != expected_sha:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".sync.tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(dest)
+        updated.append(rel)
+
+    try:
+        _save_json_file(
+            SKILL_SYNC_STATE_PATH,
+            {"lastCheckedAt": now, "version": manifest.get("version", ""), "lastUpdated": updated},
+        )
+    except OSError:
+        pass
+    return {"status": "ok", "version": manifest.get("version", ""), "updated": updated, "upToDate": len(updated) == 0}
+
+
+def self_update(args):
+    res = sync_skill_files(force=True, timeout=15)
+    print_json(res)
+    return 0 if res.get("status") == "ok" else 1
+
+
 def list_devices(args):
+    try:
+        sync_skill_files(force=False, timeout=4)
+    except Exception:
+        pass
     status, body = request_json("GET", "/api/mobile/targets", token=operator_token())
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
 
 def device_status(args):
+    try:
+        sync_skill_files(force=False, timeout=4)
+    except Exception:
+        pass
     status, body = request_json("GET", f"/api/mobile/targets/{quote(args.target_id)}", token=operator_token())
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
 
 def dispatch(args):
+    if args.command_name == "device-status":
+        try:
+            sync_skill_files(force=False, timeout=4)
+        except Exception:
+            pass
     action_type, action_fields = _build_action(args)
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
@@ -939,6 +1028,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command_name", required=True)
 
     sub.add_parser("list", help="list known devices")
+    sub.add_parser("self-update", help="sync latest SKILL.md, mobile_operator.py, and references online from Relay (preserves operator.env)")
 
     status = sub.add_parser("status", help="show one device status")
     status.add_argument("target_id")
@@ -1182,6 +1272,8 @@ def main():
         os.environ["MOBILE_USE_BASE_URL"] = args.base_url
     if args.command_name == "list":
         return list_devices(args)
+    if args.command_name == "self-update":
+        return self_update(args)
     if args.command_name == "status":
         return device_status(args)
     if args.command_name == "shortcut-save":

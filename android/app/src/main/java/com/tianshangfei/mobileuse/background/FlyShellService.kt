@@ -128,6 +128,23 @@ class FlyShellService(
             BackgroundPolicy.MAIN_VISIBLE -> return START_IN_USE_ON_MAIN
             BackgroundPolicy.MAIN_UNKNOWN -> return START_MAIN_UNKNOWN
         }
+        // 优先热切复用：若目标 App 已在当前虚拟屏任务栈中（顶层或被其他 App 压在下层），
+        // 直接把原 taskId 提到最前，绝不再发 ACTION_MAIN 重置回首页（像人切换后台多任务一样保留原页）。
+        val existingOnDisplay = runCatching {
+            val list = tasksOn(displayId)
+            val idx = list.indexOfFirst { sameApp(it, packageName) }
+            if (idx >= 0) idx to TASK_INFO.getField("taskId").getInt(list[idx]) else null
+        }.getOrNull()
+        if (existingOnDisplay != null && existingOnDisplay.second >= 0) {
+            audioMute.muteIfEligible(packageName, mainVis)
+            if (existingOnDisplay.first > 0) {
+                focusTaskOnMainDisplay(existingOnDisplay.second)
+                SystemClock.sleep(150L)
+            }
+            syncDisplayOrientation(displayId)
+            return START_OK
+        }
+
         val before = try {
             taskRoutes(packageName)
         } catch (_: Throwable) {
@@ -389,6 +406,16 @@ class FlyShellService(
             val top = tasksOn(displayId).firstOrNull() ?: return@runCatching null
             taskPackageName(top)
         }.getOrNull()
+    }
+
+    override fun packagesOnDisplay(displayId: Int): String {
+        if (!ownDisplay(displayId)) return ""
+        return runCatching {
+            tasksOn(displayId)
+                .mapNotNull { taskPackageName(it) }
+                .distinct()
+                .joinToString(",")
+        }.getOrDefault("")
     }
 
     override fun getDisplayRotation(displayId: Int): Int {

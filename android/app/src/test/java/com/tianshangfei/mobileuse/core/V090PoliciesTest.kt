@@ -64,7 +64,7 @@ class V090PoliciesTest {
     fun idleTeardownAndReviveRespectExplicitShutdownAndTimeout() {
         assertFalse(IdleDisplayPolicy.shouldTeardown(false, 0L, 500_000L))
         assertFalse(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 200_000L))
-        assertTrue(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 280_000L))
+        assertTrue(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 700_000L))
 
         assertTrue(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = false, keepAliveEnabled = true, attemptsUsed = 0))
         assertFalse(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = true, keepAliveEnabled = true, attemptsUsed = 0))

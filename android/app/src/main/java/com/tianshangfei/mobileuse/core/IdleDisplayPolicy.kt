@@ -5,7 +5,7 @@ package com.tianshangfei.mobileuse.core
  * 空闲超时后自动销毁虚拟屏，避免日常使用支付/银行 App 时被检测到挂着活跃虚拟屏。
  */
 object IdleDisplayPolicy {
-    const val DEFAULT_IDLE_TIMEOUT_MS = 180_000L // 3 分钟无动作自动销毁虚拟屏
+    const val DEFAULT_IDLE_TIMEOUT_MS = 600_000L // 10 分钟无动作自动销毁虚拟屏（支持多轮对话与中间切回）
 
     fun shouldTeardown(
         hasActiveDisplay: Boolean,

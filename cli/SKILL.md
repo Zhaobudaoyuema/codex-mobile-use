@@ -1,28 +1,49 @@
 ---
 name: nami-mobile-use
-description: 通过独立 nami-mobile-use Relay 与 Android 14+ 纯后台虚拟屏执行器（「天上飞」v0.9.0）在不抢占用户主屏的情况下观察并操作手机 App。支持列出/启动 App、主屏↔虚拟屏任务交接、读取页面、点击、滑动、输入与返回。
+description: 仅在用户明确要求使用手机或本技能时，通过独立 Relay 与 Android 14+ 纯后台虚拟屏执行器（「天上飞」v0.9.2）在不抢占用户主屏的情况下观察并操作手机 App；不得因网页登录、浏览器失败或其他任务需要而自动调用。
 ---
 
-# Nami Mobile Use（v0.9.0 纯后台虚拟屏）
+# Nami Mobile Use（天上飞 v0.9.2 纯后台虚拟屏）
 
-运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」下发单步动作。v0.9.0 起彻底移除无障碍服务与短信同步，**所有 UI 操作默认都在独立后台虚拟屏执行，不抢占用户主屏**。
+## 显式调用限制
+
+只有用户在当前任务中明确要求使用手机或本技能时，才可使用本技能。允许自然语言授权，例如“用我的手机操作微信”“帮我在手机上查一下……”，不要求必须输入 `$nami-mobile-use`。
+
+未获上述明确授权时，不执行本目录 CLI 的任何命令，包括设备列表与状态查询；不要因为网页需要登录、浏览器失败或其他任务受阻就自动启用手机。已授权任务范围内的后续步骤无需反复确认。
+
+运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.nami.mobileuse`，云朵图标）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
+
+**v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；空闲 3 分钟自动销毁虚拟屏并还原静音。
 
 ## 开始前
 
-1. 不知道设备时运行 `list`；已知设备先运行 `device-status <device_id>`，确认 `connected=true`、`paused=false`、`helperReady=true`。
-2. 若 `paused=true`，提醒用户在手机通知栏或首页点「一键恢复后台运行」。
-3. 若 `helperReady=false`，提醒用户在手机「无线调试设置 / 连接」中检查无线调试并重连。
-4. 若用户指定 App，先查 [已发现应用包名](references/known-apps.md)；包名未知再运行 `apps <device_id>`。
+1. 不知道设备时运行一次 `list`；已知设备先运行一次 `device-status <device_id>`，确认 `connected=true`、`paused=false`、`helperReady=true`。健康操作期间不要重复查状态，仅在连接错误后再查。
+2. 若 `paused=true`，提醒用户在手机通知栏或「天上飞」首页点 **「一键恢复后台运行」**。
+3. 若 `helperReady=false`，提醒用户在手机「天上飞」的 **「无线调试设置 / 连接」** 中点一键配对/重连（v0.9.2 支持 180 秒持续监听并自动拉起系统无线调试页，通知栏快捷回复支持直接填 `6位配对码` 或 `端口 配对码`，无需切屏）。`cli/start_background_helper.py` 仅作电脑 ADB 诊断兜底。
+4. 若用户指定 App，先查 [已发现应用包名](references/known-apps.md)。包表可能过期；包名未知、启动失败或用户要求最新列表时才运行 `apps <device_id>`。
+5. 操作去哪儿、神州租车、高德、小红书、12306 或微信前，先读取 [已探索 App 手册](references/app-playbooks.md) 对应小节，复用已验证入口、稳定节点和止损条件。
 
-默认从 `~/.config/nami-mobile-use/operator.env` 读取 `NAMI_MOBILE_BASE_URL` 和 `NAMI_MOBILE_OPERATOR_TOKEN`，不得输出 token。
+默认从 `~/.config/nami-mobile-use/operator.env` 读取 `NAMI_MOBILE_BASE_URL` 和 `NAMI_MOBILE_OPERATOR_TOKEN`，也可用同名环境变量覆盖。**严禁输出 token**。
+
+### 当前用户的默认设备
+
+- 默认设备：`dev-56988da9dcfc45ed`（红米，认证型号 `YOUR_DEVICE_MODEL`）。用户另行指定设备时以本次指定为准。
 
 ## 操作循环
 
-1. 用 `launch <device_id> <package_name>` 在后台虚拟屏启动目标 App，或用 `take-from-main <device_id>` 把用户当前主屏正在看的 App 移进后台虚拟屏。
-2. `observe <device_id> --no-screenshot --compact` 获取脱敏节点和 `snapshotId`（已知目标加 `--match '<关键词|viewId>'`）；节点不足时再带截图观察。
-3. 单步执行 `tap` / `swipe` / `long-press` / `input` / `back`（均须携带最新 `snapshotId`）。
-4. 立即重新 `observe` 确认效果。
-5. 遇登录、密码、图形验证或支付时，执行 `handoff-to-main <device_id>` 移回主屏请用户接管；任务完成后调用 `release-display <device_id>` 及时销毁后台屏（即使未调用，空闲 3 分钟也会自动销毁并还原静音）。
+对页面相关任务持续使用这一循环：
+
+1. 用 `launch <device_id> <package_name>` 在后台虚拟屏启动目标 App，或用 `take-from-main <device_id>` 把用户主屏正在看的 App 无缝移入后台虚拟屏继续操作。
+2. `observe <device_id> --no-screenshot --compact` 获取脱敏节点和 `snapshotId`；已知目标时加 `--match '<关键词|viewId片段>'`，避免把无关页面内容带入上下文。
+3. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
+4. 只执行一个动作，并携带本次观察得到的 `snapshotId`。
+5. 立即重新 `observe` 确认效果；普通导航可把“单步动作 && 精简 observe”放在一次 shell 调用中，不可逆动作仍须单独执行并核验。
+6. 遇到登录密码、短信验证码、图形验证、人脸/指纹、扫码或支付时，执行 `handoff-to-main <device_id>` 把 App 移回主屏请用户接管。
+7. 任务完成后调用 `release-display <device_id>` 及时销毁后台虚拟屏并还原静音（即使未显式调用，空闲 3 分钟也会自动销毁）。
+
+页面变化后不得复用旧坐标或旧 `snapshotId`。收到 `stale_ref` 时重新观察，不要原样重试。同一页面连续两次观察无实质变化时不要空观察，应基于已有依据走下一步，或说明缺失节点请用户接管。默认使用 `--no-screenshot`，仅在节点不足时带截图观察一次。
+
+批量查询时先确认页面状态与字段映射再进入采集循环；每组结果立即记录“查询条件、页面确认值、结果摘要和来源时间”，返回条件页后每次只改一个维度，不要最后凭记忆重建数据。
 
 ## 命令
 
@@ -34,7 +55,7 @@ python3 <skill目录>/mobile_operator.py apps <device_id> --timeout 30
 python3 <skill目录>/mobile_operator.py launch <device_id> <package_name>
 python3 <skill目录>/mobile_operator.py take-from-main <device_id>
 python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --compact
-python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --match '搜索|日期'
+python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --match '搜索|日期|city|date'
 python3 <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py swipe <device_id> <sx> <sy> <ex> <ey> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py long-press <device_id> <x> <y> --duration-ms 800 --snapshot-id <snap>
@@ -44,8 +65,30 @@ python3 <skill目录>/mobile_operator.py handoff-to-main <device_id>
 python3 <skill目录>/mobile_operator.py release-display <device_id>
 ```
 
+完整能力、返回字段与限制见 [能力说明](references/capabilities.md)；后台架构和验收说明见仓库 `docs/BACKGROUND.md`。
+
 ## 安全与边界
 
-- 后台模式 fail-closed：主屏同包可见（`app_in_use_on_main`）、锁屏（`device_locked`）、用户已暂停（`paused`）或虚拟屏不可用时立即停止，绝不切到主屏绕过。
-- 后台明确不支持 `home` / `recents` / `notifications` / `quick-settings` / `clipboard-set` / `clipboard-clear`。
-- 发送消息、发布、下单、支付、删除等外部副作用必须经用户当前明确授权；提交按钮只点击一次。
+- **后台模式 fail-closed**：主屏同包可见（`app_in_use_on_main`）、锁屏（`device_locked`）、用户已暂停（`paused`）、helper 失联或虚拟屏不可用时立即停止，绝不切到主屏绕过。
+- **不支持的后台操作**：明确不支持 `home` / `recents` / `notifications` / `quick-settings` / `clipboard-set` / `clipboard-clear` 以及短信通道（v0.9.0 已移除）。
+- **输入与不可逆动作**：`input` 仅用于已聚焦可编辑节点，先点输入框确认再输入，输入后重新 `observe` 核对。发送消息、发布内容、提交/取消订单、支付、删除、修改账号或权限等外部副作用必须经用户当前明确授权；提交按钮只点一次，结果不明确时先观察页面与业务记录，禁止盲目重试。
+- **敏感信息**：密码、验证码、银行卡、身份证等节点在设备端脱敏为 `[REDACTED]`；不将敏感信息写入日志或参数。
+
+## 错误处理
+
+| 错误 | 处理 |
+|---|---|
+| `stale_ref` / `missing_snapshot` | 重新 `observe`，使用新 `snapshotId` |
+| `paused` | 提醒用户在手机通知栏或首页点「一键恢复后台运行」 |
+| `helper_unavailable` / `background_unavailable` | 提醒用户在「天上飞 → 无线调试设置 / 连接」重新连接无线调试 |
+| `app_in_use_on_main` | 用户正在主屏使用该 App；等待或询问是否用 `take-from-main` 接管 |
+| `device_locked` | 停止并请用户解锁手机 |
+| `target_offline` | 停止动作，让用户确认「天上飞」后台保活/电量策略（无限制）并恢复连接 |
+| `target_expired` | 让用户在 App 内重新授权连接 |
+| `not_allowed` | 检查执行器 allowlist；不要假定目标已执行 |
+| `flag_secure` | 明确说明安全窗口不支持自动化，必要时 `handoff-to-main` 交由用户处理 |
+| `timeout` / `exec_failed` | 先观察实际页面；对不可逆动作禁止直接重试 |
+
+## 完成判定
+
+用新的页面节点或可见业务记录证明任务结果（例如消息已进入聊天记录且输入框清空）。仅收到 HTTP 200、`status=ok` 或 `changed=true` 不足以证明业务动作成功。

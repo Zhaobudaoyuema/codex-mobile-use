@@ -27,7 +27,7 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 ### 当前用户的默认设备
 
-- 默认设备：`dev-56988da9dcfc45ed`（红米，认证型号 `YOUR_DEVICE_MODEL`）。用户另行指定设备时以本次指定为准。
+- 默认设备：`dev-yourdevice0001`（红米，认证型号 `YOUR_DEVICE_MODEL`）。用户另行指定设备时以本次指定为准。
 
 ## 操作循环
 

@@ -148,11 +148,27 @@ class MobileUseForegroundService : Service() {
     @Volatile
     private var lastDisplayActivityMs: Long = 0L
 
+    data class TakeoverInfo(
+        val slotKey: String,
+        val displayId: Int,
+        val packageName: String,
+        val appLabel: String,
+        val reason: String,
+        val width: Int,
+        val height: Int,
+    )
+
     @Volatile
     private var lastTakeoverSlotKey: String = ExecutionTarget.DEFAULT_SLOT
 
     @Volatile
     private var activeTakeoverId: String? = null
+
+    @Volatile
+    private var activeTakeoverPackage: String = ""
+
+    @Volatile
+    private var activeTakeoverReason: String = ""
 
     @Volatile
     private var lastReturnedTakeoverId: String? = null
@@ -672,6 +688,12 @@ class MobileUseForegroundService : Service() {
         }
     }
 
+    /**
+     * 征求同意型「原地虚拟屏接管」（v0.12.1）：
+     * - 绝不未经用户同意强行把后台 App 弹到主屏打断用户；
+     * - App 留在原后台虚拟屏（displayId 不变），0 次跨屏搬移，100% 不重载、不丢验证/账单页栈；
+     * - 发高优通知 + 非侵入式悬浮提醒胶囊，用户方便时点一下即可打开全屏原地交互接管页，完成后一键交还 AI 续跑。
+     */
     private fun handleHandoffToMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
         val slot = backgroundDisplay.getSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
@@ -680,33 +702,35 @@ class MobileUseForegroundService : Service() {
             val displayId = slot.display.displayId ?: -1
             backgroundRejection(action, ActionType.APP_HANDOFF_TO_MAIN, requireDisplay = true, displayIdOverride = displayId)
                 ?.let { return it }
-            val shell = helperHub.shellOrNull()
-                ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
-            val packageName = action.optString("packageName", "").ifBlank { currentPackageOn(displayId) ?: "" }
-            val code = runCatching { shell.handoffToMainScreen(displayId, packageName) }.getOrDefault(FlyShellService.START_ERROR)
-            return if (code == FlyShellService.START_OK) {
-                val takeoverId = "tk-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
-                val reason = action.optString("reason", "").trim()
-                lastTakeoverSlotKey = slot.key
-                activeTakeoverId = takeoverId
-                snapshots.clear(slotTarget(slot.key))
-                touchSlotActivity(slot)
-                if (::previewController.isInitialized && floatingPreviewEnabled()) {
-                    previewController.showTakeoverPill(packageName.ifBlank { "后台应用" })
-                }
-                postTakeoverNotification(packageName, reason)
-                updateNotification()
-                okResult().put(
-                    "result",
-                    JSONObject()
-                        .put("changed", true)
-                        .put("packageName", packageName)
-                        .put("displaySlot", slot.key)
-                        .put("takeoverId", takeoverId),
-                )
-            } else {
-                errorResult(action, ErrorCode.EXEC_FAILED, "failed to move background app to main display")
+            if (helperHub.shellOrNull() == null) {
+                return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
             }
+            val packageName = action.optString("packageName", "").ifBlank { currentPackageOn(displayId) ?: slot.lastPackage ?: "" }
+            val takeoverId = "tk-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
+            val reason = action.optString("reason", "").trim()
+            lastTakeoverSlotKey = slot.key
+            activeTakeoverId = takeoverId
+            activeTakeoverPackage = packageName
+            activeTakeoverReason = reason
+            snapshots.clear(slotTarget(slot.key))
+            touchSlotActivity(slot)
+            backgroundDisplay.focusSlot(slot.key)
+            if (::previewController.isInitialized) {
+                previewController.showTakeoverRequestPill(packageName.ifBlank { "后台应用" }) {
+                    openTakeoverActivity(slot.key)
+                }
+            }
+            postTakeoverNotification(slot.key, packageName, reason)
+            updateNotification("等待你接管：${resolveAppLabel(packageName)}")
+            return okResult().put(
+                "result",
+                JSONObject()
+                    .put("changed", true)
+                    .put("mode", "in_place_pending")
+                    .put("packageName", packageName)
+                    .put("displaySlot", slot.key)
+                    .put("takeoverId", takeoverId),
+            )
         } finally {
             slot.lock.unlock()
         }
@@ -1426,17 +1450,138 @@ class MobileUseForegroundService : Service() {
 
     private fun handoffCurrentToMainFromUi() {
         val slotKey = backgroundDisplay.focusedSlotKey ?: ExecutionTarget.DEFAULT_SLOT
+        lastTakeoverSlotKey = slotKey
+        openTakeoverActivity(slotKey)
+    }
+
+    fun activeTakeoverSlotKey(): String = lastTakeoverSlotKey.ifBlank { ExecutionTarget.DEFAULT_SLOT }
+
+    fun openTakeoverActivity(slotKey: String) {
+        val intent = Intent(this, TakeoverActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(TakeoverActivity.EXTRA_SLOT_KEY, slotKey)
+        }
+        runCatching { startActivity(intent) }
+    }
+
+    fun getTakeoverInfo(slotKey: String): TakeoverInfo? {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return null
+        val displayId = slot.display.displayId ?: return null
+        val pkg = currentPackageOn(displayId) ?: slot.lastPackage ?: activeTakeoverPackage
+        return TakeoverInfo(
+            slotKey = slot.key,
+            displayId = displayId,
+            packageName = pkg,
+            appLabel = resolveAppLabel(pkg),
+            reason = activeTakeoverReason,
+            width = slot.display.width,
+            height = slot.display.height,
+        )
+    }
+
+    fun attachTakeoverSink(slotKey: String, sink: BackgroundDisplayController.PreviewSink?) {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return
+        slot.display.takeoverSink = sink
+        if (sink != null && sink.isPreviewActive()) {
+            slot.display.latestFrameCopy()?.let { bmp ->
+                runCatching { sink.onPreviewFrame(bmp) }.onFailure { bmp.recycle() }
+            }
+        }
+    }
+
+    fun forwardTakeoverTouch(slotKey: String, action: Int, x: Float, y: Float, downTime: Long) {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return
+        val displayId = slot.display.displayId ?: return
+        touchSlotActivity(slot)
+        runCatching { helperHub.shellOrNull()?.injectTouchEvent(displayId, action, x, y, downTime) }
+    }
+
+    fun forwardTakeoverBack(slotKey: String) {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return
+        val displayId = slot.display.displayId ?: return
+        touchSlotActivity(slot)
+        runCatching { helperHub.shellOrNull()?.injectBack(displayId) }
+    }
+
+    fun forwardTakeoverInput(slotKey: String, text: String, submit: Boolean): Boolean {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return false
+        val displayId = slot.display.displayId ?: return false
+        val shell = helperHub.shellOrNull() ?: return false
+        touchSlotActivity(slot)
+        var ok = true
+        if (text.isNotEmpty()) {
+            val code = runCatching { shell.inputText(displayId, text) }.getOrDefault(com.tianshangfei.mobileuse.background.ShellUiAutomation.INPUT_UNKNOWN)
+            ok = code != com.tianshangfei.mobileuse.background.ShellUiAutomation.INPUT_REJECTED &&
+                code != com.tianshangfei.mobileuse.background.ShellUiAutomation.INPUT_UNKNOWN
+        }
+        if (ok && submit) {
+            runCatching { shell.injectKey(displayId, MutatingActionHandler.KEYCODE_ENTER) }
+        }
+        return ok
+    }
+
+    fun completeInPlaceTakeover(slotKey: String) {
         val slot = backgroundDisplay.getSlot(slotKey)
-        val id = slot?.display?.displayId ?: backgroundDisplay.displayId ?: return
-        val pkg = currentPackageOn(id)
+        if (slot != null) {
+            slot.display.takeoverSink = null
+            snapshots.clear(slotTarget(slot.key))
+            touchSlotActivity(slot)
+            backgroundDisplay.focusSlot(slot.key)
+        }
+        val returnedId = activeTakeoverId
+        if (returnedId != null) {
+            lastReturnedTakeoverId = returnedId
+            lastReturnedTakeoverSlot = slotKey
+            activeTakeoverId = null
+        }
+        activeTakeoverReason = ""
+        cancelTakeoverNotification()
+        val pkg = slot?.display?.displayId?.let { currentPackageOn(it) } ?: slot?.lastPackage ?: ""
+        if (floatingPreviewEnabled() && slot?.display?.displayId != null) {
+            showPreviewIfEnabled(pkg.ifBlank { "后台虚拟屏" })
+        } else if (::previewController.isInitialized) {
+            previewController.hide()
+        }
+        updateNotification()
+    }
+
+    fun onTakeoverActivityDismissed(slotKey: String) {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return
+        slot.display.takeoverSink = null
+        if (activeTakeoverId != null && ::previewController.isInitialized) {
+            val pkg = slot.display.displayId?.let { currentPackageOn(it) } ?: slot.lastPackage ?: activeTakeoverPackage
+            previewController.showTakeoverRequestPill(pkg.ifBlank { "后台应用" }) {
+                openTakeoverActivity(slotKey)
+            }
+        }
+    }
+
+    /** 仅当用户在原地接管页里主动点击「移至主屏」（如需要人脸/指纹）时才把 Task 搬到主屏。 */
+    fun escalateTakeoverToMainScreen(slotKey: String) {
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return
+        val id = slot.display.displayId ?: return
+        slot.display.takeoverSink = null
+        val pkg = currentPackageOn(id) ?: slot.lastPackage
         lastTakeoverSlotKey = slotKey
         runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, pkg) }
         if (::backgroundDisplay.isInitialized) backgroundDisplay.releaseSlot(slotKey)
         snapshots.clear(slotTarget(slotKey))
-        updateNotification("已移交主屏接管")
+        updateNotification("已移至主屏接管")
         if (::previewController.isInitialized) {
             previewController.showTakeoverPill(pkg ?: "后台应用")
         }
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        if (pkg.isBlank()) return "后台应用"
+        if ('.' in pkg) {
+            runCatching {
+                val info = packageManager.getApplicationInfo(pkg, 0)
+                val label = packageManager.getApplicationLabel(info).toString().trim()
+                if (label.isNotBlank()) return label
+            }
+        }
+        return pkg
     }
 
     private fun returnFromTakeoverToBackgroundFromUi() {
@@ -1607,21 +1752,33 @@ class MobileUseForegroundService : Service() {
         nm.createNotificationChannel(takeoverChannel)
     }
 
-    private fun postTakeoverNotification(packageName: String, reason: String) {
+    private fun postTakeoverNotification(slotKey: String, packageName: String, reason: String) {
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
-            val title = if (packageName.isNotBlank()) "需要你接管：$packageName" else "需要你人工接管"
+            val appName = resolveAppLabel(packageName)
+            val title = "需要你接管：$appName"
             val text = if (reason.isNotBlank()) {
-                "$reason（完成后点悬浮条「交还后台」，AI 自动继续）"
+                "$reason（点击原地接管，不打断主屏、不重载页面）"
             } else {
-                "请完成验证或确认操作，完成后点悬浮条「交还后台」，AI 将自动继续"
+                "点击进入原地虚拟屏完成验证，完成后点「完成交还」AI 自动续跑"
             }
+            val openTakeoverIntent = PendingIntent.getActivity(
+                this,
+                9202,
+                Intent(this, TakeoverActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(TakeoverActivity.EXTRA_SLOT_KEY, slotKey)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             val n = Notification.Builder(this, TAKEOVER_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_fly)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
-                .setAutoCancel(true)
+                .setContentIntent(openTakeoverIntent)
+                .addAction(Notification.Action.Builder(null, "进入接管", openTakeoverIntent).build())
+                .setAutoCancel(false)
                 .setCategory(Notification.CATEGORY_REMINDER)
                 .build()
             nm.notify(TAKEOVER_NOTIFICATION_ID, n)

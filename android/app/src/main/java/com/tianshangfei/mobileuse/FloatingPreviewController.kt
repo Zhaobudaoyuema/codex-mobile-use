@@ -58,6 +58,8 @@ class FloatingPreviewController(
     private var expandedOverlay: FrameLayout? = null
     private var labelView: TextView? = null
     private var takeoverPill: LinearLayout? = null
+    private var takeoverActionView: TextView? = null
+    private var takeoverRequestAction: (() -> Unit)? = null
     private var currentBitmap: Bitmap? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var sizeAnimator: ValueAnimator? = null
@@ -104,15 +106,29 @@ class FloatingPreviewController(
         }
     }
 
-    /** 主屏接管态：隐藏大/小画中画，只留一条紧凑浮标「交还后台 | ×」，方便随时把 App 交回后台或彻底退出接管。 */
-    fun showTakeoverPill(label: String) {
+    /** 待用户同意接管态：不打断主屏，仅在右上角浮出紧凑提醒胶囊「⚡ 接管 · App名」，用户点了才打开原地接管窗。 */
+    fun showTakeoverRequestPill(label: String, onOpenTakeover: () -> Unit) {
         currentLabel = resolveDisplayLabel(label)
+        takeoverRequestAction = onOpenTakeover
         mainHandler.post {
             if (!Settings.canDrawOverlays(app)) return@post
             if (rootFrame == null) {
                 attachWindow()
             }
-            enterTakeoverUi()
+            enterTakeoverUi(isRequestPrompt = true)
+        }
+    }
+
+    /** 主屏接管态：仅在用户主动选择「移至主屏」兜底后显示「● 交还后台 | ×」。 */
+    fun showTakeoverPill(label: String) {
+        currentLabel = resolveDisplayLabel(label)
+        takeoverRequestAction = null
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(app)) return@post
+            if (rootFrame == null) {
+                attachWindow()
+            }
+            enterTakeoverUi(isRequestPrompt = false)
         }
     }
 
@@ -139,6 +155,8 @@ class FloatingPreviewController(
             expandedOverlay = null
             labelView = null
             takeoverPill = null
+            takeoverActionView = null
+            takeoverRequestAction = null
             layoutParams = null
             currentBitmap?.recycle()
             currentBitmap = null
@@ -281,14 +299,14 @@ class FloatingPreviewController(
         }
         overlay.addView(closeBtn)
 
-        // 右上角：⤢ 移交主屏接管（切到主屏并保留「交还后台 | ×」浮标，随时可退出接管）
+        // 右上角：⤢ 打开原地虚拟屏交互接管（不搬移 App、不重载页面）
         val handoffBtn = RoundActionButton(app, RoundActionButton.Glyph.HANDOFF, COLOR_CHIP_BG).apply {
             layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.END).apply {
                 setMargins(0, dp(8f), dp(8f), 0)
             }
-            contentDescription = "主屏接管"
+            contentDescription = "原地接管"
             setOnClickListener {
-                enterTakeoverUi()
+                setExpanded(false)
                 onHandoffToMain()
             }
         }
@@ -383,9 +401,11 @@ class FloatingPreviewController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setOnClickListener {
-                onReturnToBackground()
+                val req = takeoverRequestAction
+                if (req != null) req() else onReturnToBackground()
             }
         }
+        takeoverActionView = returnText
         val exitTakeoverBtn = RoundActionButton(app, RoundActionButton.Glyph.CLOSE, 0x44FFFFFF).apply {
             layoutParams = LinearLayout.LayoutParams(dp(22f), dp(22f)).apply {
                 marginStart = dp(8f)
@@ -426,7 +446,7 @@ class FloatingPreviewController(
         }
     }
 
-    private fun enterTakeoverUi() {
+    private fun enterTakeoverUi(isRequestPrompt: Boolean) {
         val params = layoutParams ?: return
         val root = rootFrame ?: return
         takeoverMode = true
@@ -440,11 +460,21 @@ class FloatingPreviewController(
         currentBitmap = null
         root.setPadding(0, 0, 0, 0)
         root.background = null
+        takeoverPill?.background = GradientDrawable().apply {
+            setColor(0xEB151822.toInt())
+            cornerRadius = dpf(20f)
+            setStroke(dp(1.4f).coerceAtLeast(2), if (isRequestPrompt) 0xFFF59E0B.toInt() else COLOR_ACTIVE_BORDER)
+        }
+        takeoverActionView?.text = if (isRequestPrompt) {
+            "⚡ 点此接管 · ${currentLabel.take(8)}"
+        } else {
+            "● 交还后台"
+        }
         takeoverPill?.visibility = View.VISIBLE
         params.width = WindowManager.LayoutParams.WRAP_CONTENT
         params.height = WindowManager.LayoutParams.WRAP_CONTENT
         val screenW = app.resources.displayMetrics.widthPixels
-        params.x = (screenW - dp(136f)).coerceAtLeast(dp(12f))
+        params.x = (screenW - dp(if (isRequestPrompt) 184f else 136f)).coerceAtLeast(dp(12f))
         params.y = dp(56f)
         runCatching { wm.updateViewLayout(root, params) }
     }

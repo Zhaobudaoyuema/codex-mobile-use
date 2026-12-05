@@ -276,6 +276,19 @@ class FlyShellService(
         return injectTap(displayId, x, y)
     }
 
+    override fun injectTouchEvent(displayId: Int, action: Int, x: Float, y: Float, downTime: Long): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val now = SystemClock.uptimeMillis()
+        val safeDown = if (action == MotionEvent.ACTION_DOWN || downTime <= 0L) now else downTime
+        val ev = obtainTouchEvent(safeDown, now, action, x, y)
+        return try {
+            val mode = if (action == MotionEvent.ACTION_MOVE) INJECT_MODE_ASYNC else INJECT_MODE_WAIT_FOR_RESULT
+            injectEvent(ev, displayId, mode)
+        } finally {
+            ev.recycle()
+        }
+    }
+
     override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean {
         if (!ownDisplay(displayId)) return false
         val clamped = durationMs.coerceIn(500L, 2000L)
@@ -613,13 +626,17 @@ class FlyShellService(
         )
     }
 
-    private fun injectEvent(event: InputEvent, displayId: Int): Boolean {
+    private fun injectEvent(
+        event: InputEvent,
+        displayId: Int,
+        mode: Int = INJECT_MODE_WAIT_FOR_RESULT,
+    ): Boolean {
         return try {
             InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
             val service = inputService
             if (service != null) {
                 service.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-                    .invoke(service, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
+                    .invoke(service, event, mode) as Boolean
             } else {
                 val managerClass = runCatching {
                     Class.forName("android.hardware.input.InputManagerGlobal")
@@ -628,7 +645,7 @@ class FlyShellService(
                 }
                 val manager = managerClass.getMethod("getInstance").invoke(null) ?: return false
                 managerClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-                    .invoke(manager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
+                    .invoke(manager, event, mode) as Boolean
             }
         } catch (_: Throwable) {
             false
@@ -720,6 +737,7 @@ class FlyShellService(
         private const val ROUTE_VERIFY_INTERVAL_MS = 100L
         private const val TAP_DURATION_MS = 45L
         private const val SWIPE_STEP_MS = 14L
+        private const val INJECT_MODE_ASYNC = 0
         private const val INJECT_MODE_WAIT_FOR_RESULT = 2
         private const val IME_POLICY_LOCAL = 0
         private const val WINDOWING_MODE_FULLSCREEN = 1

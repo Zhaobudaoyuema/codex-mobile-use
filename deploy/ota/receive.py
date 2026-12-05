@@ -97,11 +97,11 @@ def main():
     if u.scheme != "https" or not u.hostname or u.username or u.query or u.fragment:
         raise ValueError("public update base must use HTTPS")
     call = os.environ.get("SSH_ORIGINAL_COMMAND", "").split()
-    if len(call) != 2 or call[0] != "mobile-ota-publish" or not SHA.fullmatch(call[1]):
+    if len(call) != 2 or call[0] not in {"mobile-ota-publish", "mobile-ota-verify"} or not SHA.fullmatch(call[1]):
         raise ValueError("invalid publish command")
-    commit = call[1]
+    mode, commit = call
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix=".ota-", dir=a.updates) as work:
+    with tempfile.TemporaryDirectory(prefix=".ota-", dir=a.updates if mode == "mobile-ota-publish" else None) as work:
         tmp = Path(work)
         encrypted = tmp / "candidate.age"
         payload = sys.stdin.buffer.read(MAX_UPLOAD + 1)
@@ -115,7 +115,12 @@ def main():
         meta = read_candidate(tar, tmp)
         if meta != inspect(tmp / "app.apk", a.tools, commit):
             raise ValueError("candidate metadata does not match verified APK")
-        print(json.dumps(publish(tmp, a.updates, meta, base), sort_keys=True))
+        if mode == "mobile-ota-verify":
+            live = json.loads((a.updates / "latest.json").read_text())
+            print(json.dumps({**meta, "verifiedOnly": True,
+                              "publishable": meta["versionCode"] > live["versionCode"]}, sort_keys=True))
+        else:
+            print(json.dumps(publish(tmp, a.updates, meta, base), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -11,8 +11,8 @@
 ## Agent 发版流程
 1. 根据用户说的功能找到已验证提交，确认已在 master，且包含的变更都可发布；不把“最新版”当成默认选择。
 2. `gh workflow run mobile-ota-build.yml --ref master -f source_sha=<完整提交 SHA>`。记录本次 run ID、版本号和 SHA-256，等待测试、签名检查和加密产物上传全部通过。
-3. 用户明确允许上线后，`gh workflow run mobile-ota-publish.yml --ref master -f source_sha=<同一提交 SHA> -f candidate_run_id=<上一步成功的 run ID>`。不要用别的 run 或重新编译。加密产物 14 日后过期，过期后需重新准备、验收。
-4. Receiver 独立解密、检查包名和签名证书、比对提交与哈希，拒绝降级或同版不同包；先验证公开下载的 APK 哈希，再原子替换清单。确认公网清单成功后更新 release 分支，Agent 报告具体版本。
+3. 用户明确允许上线后，`gh workflow run mobile-ota-publish.yml --ref master -f source_sha=<同一提交 SHA> -f candidate_run_id=<上一步成功的 run ID> -f mode=publish`。不要用别的 run 或重新编译。加密产物 14 日后过期，过期后需重新准备、验收。
+4. 演练使用 `mode=verify`，接收端解密并验证签名，不修改清单、文件或分支，默认即为演练。正式发布时，Receiver 独立解密、检查包名和签名证书、比对提交与哈希，拒绝降级或同版不同包；先验证公开下载的 APK 哈希，再原子替换清单。确认公网清单成功后更新 release 分支，Agent 报告具体版本。
 5. 手机仍在 App 内检查并由 Android 确认安装。此次没有改成后台静默安装。
 
 公开校验或 Git 引用更新失败时，先重新核对线上清单是否已切换，不能盲发其他包。同一候选包可安全重试。发布回退优先修复并重新发一个更高 versionCode，绝不把降级包直接推给手机。

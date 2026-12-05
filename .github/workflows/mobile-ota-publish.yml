@@ -11,6 +11,12 @@ on:
         description: Successful Prepare mobile OTA candidate workflow run ID
         required: true
         type: string
+      mode:
+        description: Verify without writing, or publish an approved candidate
+        required: true
+        type: choice
+        default: verify
+        options: [verify, publish]
 
 defaults:
   run:
@@ -54,6 +60,7 @@ jobs:
       - name: Publish and verify live version; then advance release
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
+          OTA_MODE: ${{ inputs.mode }}
           OTA_SSH_HOST: ${{ secrets.MOBILE_OTA_SSH_HOST }}
           OTA_SSH_USER: ${{ secrets.MOBILE_OTA_SSH_USER }}
           OTA_SSH_KEY: ${{ secrets.MOBILE_OTA_SSH_KEY }}
@@ -67,11 +74,21 @@ jobs:
           trap 'rm -rf "$ssh_dir"' EXIT
           printf '%s\n' "$OTA_SSH_KEY" > "$ssh_dir/key"
           printf '%s\n' "$OTA_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          case "$OTA_MODE" in
+            verify) command=mobile-ota-verify ;;
+            publish) command=mobile-ota-publish ;;
+            *) exit 1 ;;
+          esac
           ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
-            -o ConnectTimeout=10 "$OTA_SSH_USER@$OTA_SSH_HOST" mobile-ota-publish "$SOURCE_SHA" \
+            -o ConnectTimeout=10 "$OTA_SSH_USER@$OTA_SSH_HOST" "$command" "$SOURCE_SHA" \
             < ota-input/candidate.age > "$ssh_dir/receipt.json"
           jq -e --arg sha "$SOURCE_SHA" '.sourceSha == $sha and (.versionCode | type == "number")' \
             "$ssh_dir/receipt.json" >/dev/null
-          git push origin "$SOURCE_SHA:refs/heads/release"
-          { echo '### Live OTA verified'; cat "$ssh_dir/receipt.json"; } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$OTA_MODE" == publish ]]; then
+            jq -e '.verifiedOnly != true' "$ssh_dir/receipt.json" >/dev/null
+            git push origin "$SOURCE_SHA:refs/heads/release"
+          else
+            jq -e '.verifiedOnly == true' "$ssh_dir/receipt.json" >/dev/null
+          fi
+          { echo "### OTA $OTA_MODE receipt"; cat "$ssh_dir/receipt.json"; } >> "$GITHUB_STEP_SUMMARY"

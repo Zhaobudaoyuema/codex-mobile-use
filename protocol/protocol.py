@@ -33,6 +33,7 @@ class ActionType:
     UI_RECENTS = "ui.recents"
     UI_NOTIFICATIONS = "ui.notifications"
     UI_QUICK_SETTINGS = "ui.quick_settings"
+    UI_BATCH = "ui.batch"
 
     ALL: frozenset[str] = frozenset(
         {
@@ -54,6 +55,7 @@ class ActionType:
             UI_RECENTS,
             UI_NOTIFICATIONS,
             UI_QUICK_SETTINGS,
+            UI_BATCH,
         }
     )
 
@@ -66,6 +68,7 @@ class ActionType:
             UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
             UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
+            UI_BATCH,
         }
     )
 
@@ -208,6 +211,16 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         text = action.get("text")
         if not isinstance(text, str):
             return {"code": ErrorCode.INVALID_ACTION, "message": "text must be a string"}
+    if action_type == ActionType.UI_BATCH:
+        steps = action.get("steps")
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 8):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.batch requires 1-8 steps"}
+        for step in steps:
+            if not isinstance(step, dict) or step.get("type") not in {
+                ActionType.APP_LAUNCH, ActionType.UI_TAP, ActionType.UI_INPUT, ActionType.UI_SWIPE, ActionType.UI_BACK
+            }:
+                return {"code": ErrorCode.INVALID_ACTION, "message": "invalid step in ui.batch"}
+        return {}
         if len(text) > 10000:
             return {"code": ErrorCode.INVALID_ACTION, "message": "text too long (max 10000)"}
         return {}

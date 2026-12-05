@@ -28,7 +28,9 @@ import com.tianshangfei.mobileuse.core.BackgroundPolicy
 import com.tianshangfei.mobileuse.core.DisplayMode
 import com.tianshangfei.mobileuse.core.DisplayOrientationPolicy
 import com.tianshangfei.mobileuse.core.ErrorCode
+import com.tianshangfei.mobileuse.core.ExecuteResult
 import com.tianshangfei.mobileuse.core.ExecutionTarget
+import com.tianshangfei.mobileuse.core.InputResult
 import com.tianshangfei.mobileuse.core.IdempotencyStore
 import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
 import com.tianshangfei.mobileuse.core.MutatingActionHandler
@@ -290,6 +292,7 @@ class MobileUseForegroundService : Service() {
                     when (type) {
                         ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""))
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action)
+                        ActionType.UI_BATCH -> handleBackgroundBatch(action)
                         else -> handleBackgroundMutating(action, type)
                     }
                 }
@@ -540,6 +543,194 @@ class MobileUseForegroundService : Service() {
         snapshots.put(BACKGROUND, snapshotId, displayId)
         if (observedPkg.isNotBlank()) showPreviewIfEnabled("后台运行：$observedPkg")
         return okResult().put("result", result)
+    }
+
+    /**
+     * 本地连续执行 1..8 步后台动作链，每步智能轮询等待界面就绪（替代盲目 sleep），
+     * 并在结束后直接附带一次无截图 observe，把多轮大模型往返压成单次请求。
+     */
+    private fun handleBackgroundBatch(action: JSONObject): JSONObject {
+        val steps = action.optJSONArray("steps")
+            ?: return errorResult(action, ErrorCode.INVALID_ACTION, "ui.batch requires steps array")
+        val startedAt = System.currentTimeMillis()
+        var completed = 0
+        var failedStepIndex = -1
+        var failedReason: String? = null
+
+        for (i in 0 until steps.length()) {
+            val step = steps.optJSONObject(i) ?: continue
+            val stepType = step.optString("type", "")
+            val optional = step.optBoolean("optional", false)
+            val waitChangeMs = step.optLong("waitForChangeMs", if (stepType == ActionType.APP_LAUNCH) 2200L else 1000L)
+                .coerceIn(0L, 5000L)
+
+            val beforeSig = if (waitChangeMs > 0L) backgroundTreeSignature() else null
+            val stepOk = when (stepType) {
+                ActionType.APP_LAUNCH -> {
+                    val pkg = step.optString("packageName", "")
+                    val launchRes = handleBackgroundLaunch(action, pkg)
+                    launchRes.optString("status") == "ok"
+                }
+                ActionType.UI_TAP -> {
+                    if (step.has("x") && step.has("y")) {
+                        val x = step.optDouble("x", -1.0).toFloat()
+                        val y = step.optDouble("y", -1.0).toFloat()
+                        backgroundExecutor.tap(x, y) is ExecuteResult.Completed
+                    } else {
+                        val waitNodeMs = step.optLong("waitForNodeMs", 1800L).coerceIn(0L, 5000L)
+                        val pt = findNodeCenterWithWait(
+                            matchText = step.optString("matchText", ""),
+                            matchDesc = step.optString("matchDesc", ""),
+                            matchViewId = step.optString("matchViewId", ""),
+                            timeoutMs = waitNodeMs,
+                        )
+                        if (pt != null) {
+                            backgroundExecutor.tap(pt.first, pt.second) is ExecuteResult.Completed
+                        } else {
+                            false
+                        }
+                    }
+                }
+                ActionType.UI_INPUT -> {
+                    val text = step.optString("text", "")
+                    backgroundExecutor.inputText(text) != InputResult.Rejected
+                }
+                ActionType.UI_SWIPE -> {
+                    backgroundExecutor.swipe(
+                        step.optDouble("startX", 0.0).toFloat(),
+                        step.optDouble("startY", 0.0).toFloat(),
+                        step.optDouble("endX", 0.0).toFloat(),
+                        step.optDouble("endY", 0.0).toFloat(),
+                        step.optLong("durationMs", 300L),
+                    ) is ExecuteResult.Completed
+                }
+                ActionType.UI_BACK -> backgroundExecutor.back() is ExecuteResult.Completed
+                else -> false
+            }
+
+            if (!stepOk) {
+                if (optional) continue
+                failedStepIndex = i
+                failedReason = "batch step $i ($stepType) failed"
+                break
+            }
+            completed++
+            touchDisplayActivity()
+            if (waitChangeMs > 0L) {
+                waitForBackgroundUiChange(beforeSig, waitChangeMs)
+            }
+        }
+
+        val observeAfter = action.optBoolean("observeAfter", true)
+        val observeObj = if (observeAfter && backgroundDisplay.displayId != null) {
+            val obsAction = JSONObject()
+                .put("type", ActionType.UI_OBSERVE)
+                .put("actionId", "${action.optString("actionId")}-obs")
+                .put("sessionId", action.optString("sessionId"))
+                .put("timeout", 10)
+                .put("includeScreenshot", false)
+            handleBackgroundObserve(obsAction)
+        } else {
+            null
+        }
+
+        val baseResult = observeObj?.optJSONObject("result") ?: JSONObject()
+        baseResult.put("completedSteps", completed)
+        baseResult.put("totalSteps", steps.length())
+        baseResult.put("elapsedMs", System.currentTimeMillis() - startedAt)
+        if (failedStepIndex >= 0) {
+            baseResult.put("failedStepIndex", failedStepIndex)
+            baseResult.put("failedReason", failedReason)
+        }
+        return okResult().put("result", baseResult)
+    }
+
+    private fun backgroundTreeSignature(): String? {
+        val displayId = backgroundDisplay.displayId ?: return null
+        val shell = helperHub.shellOrNull() ?: return null
+        val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val pkg = obj.optString("package", "")
+        val count = obj.optInt("nodeCount", 0)
+        return "$pkg#$count#${raw.length}"
+    }
+
+    private fun waitForBackgroundUiChange(beforeSig: String?, maxWaitMs: Long) {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        // 最少给系统 140ms 处理输入事件
+        runCatching { Thread.sleep(140L) }
+        while (System.currentTimeMillis() < deadline) {
+            val cur = backgroundTreeSignature()
+            if (cur != null && cur != beforeSig && !cur.endsWith("#0#0")) {
+                // 检测到界面变化后再短暂等 120ms 让渲染稳定
+                runCatching { Thread.sleep(120L) }
+                return
+            }
+            runCatching { Thread.sleep(120L) }
+        }
+    }
+
+    private fun findNodeCenterWithWait(
+        matchText: String,
+        matchDesc: String,
+        matchViewId: String,
+        timeoutMs: Long,
+    ): Pair<Float, Float>? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val pt = findNodeCenterOnce(matchText, matchDesc, matchViewId)
+            if (pt != null) return pt
+            if (System.currentTimeMillis() >= deadline) return null
+            runCatching { Thread.sleep(120L) }
+        }
+    }
+
+    private fun findNodeCenterOnce(
+        matchText: String,
+        matchDesc: String,
+        matchViewId: String,
+    ): Pair<Float, Float>? {
+        val displayId = backgroundDisplay.displayId ?: return null
+        val shell = helperHub.shellOrNull() ?: return null
+        val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val nodes = root.optJSONArray("nodes") ?: return null
+        return findNodeInArray(nodes, matchText, matchDesc, matchViewId)
+    }
+
+    private fun findNodeInArray(
+        nodes: JSONArray,
+        matchText: String,
+        matchDesc: String,
+        matchViewId: String,
+    ): Pair<Float, Float>? {
+        for (i in 0 until nodes.length()) {
+            val node = nodes.optJSONObject(i) ?: continue
+            val text = node.optString("text", "")
+            val desc = node.optString("contentDescription", "")
+            val viewId = node.optString("viewId", "")
+            val textOk = matchText.isEmpty() || text.contains(matchText, ignoreCase = true)
+            val descOk = matchDesc.isEmpty() || desc.contains(matchDesc, ignoreCase = true)
+            val idOk = matchViewId.isEmpty() || viewId.contains(matchViewId, ignoreCase = true)
+            val hasFilter = matchText.isNotEmpty() || matchDesc.isNotEmpty() || matchViewId.isNotEmpty()
+            if (hasFilter && textOk && descOk && idOk) {
+                val b = node.optJSONObject("bounds")
+                if (b != null) {
+                    val x1 = b.optInt("x1", 0)
+                    val y1 = b.optInt("y1", 0)
+                    val x2 = b.optInt("x2", 0)
+                    val y2 = b.optInt("y2", 0)
+                    if (x2 > x1 && y2 > y1) {
+                        return ((x1 + x2) / 2f) to ((y1 + y2) / 2f)
+                    }
+                }
+            }
+            val children = node.optJSONArray("children")
+            if (children != null) {
+                findNodeInArray(children, matchText, matchDesc, matchViewId)?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun handleBackgroundMutating(action: JSONObject, type: String): JSONObject {

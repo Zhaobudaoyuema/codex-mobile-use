@@ -11,8 +11,11 @@ import sys
 import uuid
 from pathlib import Path
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
+
+_DIRECT_OPENER = build_opener(ProxyHandler({}))
+_PROXY_OPENER = build_opener()
 
 try:
     from .e2e_signer import sign_action as _sign_action
@@ -62,8 +65,9 @@ def request_json(method, path, body=None, timeout=30, token=None):
         headers["Authorization"] = f"Bearer {token}"
     url = f"{base_url_from_env().rstrip('/')}{path}"
     req = Request(url, data=data, headers=headers, method=method)
+    opener = _PROXY_OPENER if os.environ.get("MOBILE_USE_USE_PROXY") == "1" else _DIRECT_OPENER
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8")
             return resp.status, json.loads(text) if text else {}
     except HTTPError as exc:
@@ -124,7 +128,7 @@ def dispatch(args):
         timeout=args.timeout + 10,
         token=operator_token(),
     )
-    if args.command_name == "observe" and (args.compact or args.match):
+    if args.command_name in {"observe", "batch"} and (args.compact or args.match):
         body = _compact_observation(body, args.match)
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
@@ -200,7 +204,7 @@ def _walk_nodes(value):
 
 
 _DISPLAY_SCOPED_COMMANDS = {
-    "observe", "launch", "tap", "swipe", "long-press", "input", "back",
+    "observe", "launch", "tap", "swipe", "long-press", "input", "back", "batch",
     "home", "recents", "notifications", "quick-settings",
     "clipboard-set", "clipboard-clear",
 }
@@ -280,6 +284,16 @@ def _build_action_fields(args):
             "snapshotId": args.snapshot_id,
             "text": args.text,
         }
+    if args.command_name == "batch":
+        steps = json.loads(args.steps)
+        fields = {
+            "timeout": args.timeout,
+            "steps": steps,
+            "observeAfter": not args.no_observe,
+        }
+        if args.snapshot_id:
+            fields["snapshotId"] = args.snapshot_id
+        return "ui.batch", fields
     raise SystemExit(f"unsupported command: {args.command_name}")
 
 
@@ -398,6 +412,16 @@ def build_parser():
     inp.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(inp)
     add_display_flags(inp)
+
+    batch = sub.add_parser("batch", help="execute a local sequence of background UI steps in one round-trip")
+    batch.add_argument("target_id")
+    batch.add_argument("--steps", required=True, help="JSON array of 1-8 steps")
+    batch.add_argument("--timeout", type=float, default=30)
+    batch.add_argument("--no-observe", action="store_true", help="skip final observe snapshot")
+    batch.add_argument("--compact", action="store_true", help="flatten useful nodes from final observe")
+    batch.add_argument("--match", default=None, help="filter compact nodes by regex")
+    add_snapshot_flag(batch)
+    add_display_flags(batch)
     return parser
 
 
@@ -412,7 +436,7 @@ def main():
         return device_status(args)
     if args.command_name in {
         "device-status", "apps", "launch", "take-from-main", "handoff-to-main", "release-display",
-        "observe", "tap", "swipe", "long-press", "input",
+        "observe", "tap", "swipe", "long-press", "input", "batch",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",
     }:

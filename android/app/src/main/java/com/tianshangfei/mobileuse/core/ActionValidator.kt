@@ -64,6 +64,10 @@ object ActionValidator {
                 if (action.opt("text") !is String) return ErrorCode.INVALID_ACTION
                 if (action.optString("text", "").length > 10000) ErrorCode.INVALID_ACTION else null
             }
+            ActionType.UI_BATCH -> {
+                val steps = action.optJSONArray("steps")
+                if (steps == null || steps.length() !in 1..8) ErrorCode.INVALID_ACTION else null
+            }
             else -> null
         }
     }

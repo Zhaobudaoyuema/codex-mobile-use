@@ -299,14 +299,13 @@ class FloatingPreviewController(
         }
         overlay.addView(closeBtn)
 
-        // 右上角：⤢ 打开原地虚拟屏交互接管（不搬移 App、不重载页面）
+        // 右上角：⤢ 切到主屏亲自操作（仅在用户主动点击时才移至主屏，并切为极简「✓ 交还 AI」胶囊）
         val handoffBtn = RoundActionButton(app, RoundActionButton.Glyph.HANDOFF, COLOR_CHIP_BG).apply {
             layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.END).apply {
                 setMargins(0, dp(8f), dp(8f), 0)
             }
-            contentDescription = "原地接管"
+            contentDescription = "主屏接管"
             setOnClickListener {
-                setExpanded(false)
                 onHandoffToMain()
             }
         }
@@ -466,16 +465,17 @@ class FloatingPreviewController(
             setStroke(dp(1.4f).coerceAtLeast(2), if (isRequestPrompt) 0xFFF59E0B.toInt() else COLOR_ACTIVE_BORDER)
         }
         takeoverActionView?.text = if (isRequestPrompt) {
-            "⚡ 点此接管 · ${currentLabel.take(8)}"
+            "⚡ 去验证 · ${currentLabel.take(6)}"
         } else {
-            "● 交还后台"
+            "✓ 交还 AI"
         }
         takeoverPill?.visibility = View.VISIBLE
         params.width = WindowManager.LayoutParams.WRAP_CONTENT
         params.height = WindowManager.LayoutParams.WRAP_CONTENT
         val screenW = app.resources.displayMetrics.widthPixels
-        params.x = (screenW - dp(if (isRequestPrompt) 184f else 136f)).coerceAtLeast(dp(12f))
-        params.y = dp(56f)
+        val screenH = app.resources.displayMetrics.heightPixels
+        params.x = (screenW - dp(if (isRequestPrompt) 172f else 124f)).coerceAtLeast(dp(12f))
+        params.y = (screenH * 0.18f).roundToInt().coerceAtLeast(dp(96f))
         runCatching { wm.updateViewLayout(root, params) }
     }
 

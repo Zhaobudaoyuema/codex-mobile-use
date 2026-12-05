@@ -35,7 +35,6 @@ class BackgroundDisplayController(
     private var processScheduled = false
     private var lastProcessedAt = 0L
     private var lastPreviewAt = 0L
-    private var lastTakeoverAt = 0L
     private val processRunnable = Runnable {
         processScheduled = false
         lastProcessedAt = SystemClock.uptimeMillis()
@@ -58,19 +57,9 @@ class BackgroundDisplayController(
     @Volatile
     var previewSink: PreviewSink? = null
 
-    /** 原地交互接管全屏窗活跃时拉取 30fps 高清帧。 */
-    @Volatile
-    var takeoverSink: PreviewSink? = null
-
     interface PreviewSink {
         fun isPreviewActive(): Boolean
         fun onPreviewFrame(bitmap: Bitmap)
-    }
-
-    fun latestFrameCopy(): Bitmap? = synchronized(lock) {
-        val src = frame ?: return@synchronized null
-        if (!hasFrame) return@synchronized null
-        createPreviewThumbnailLocked(src)
     }
 
     fun ensureDisplay(): Int = synchronized(lock) {
@@ -107,7 +96,6 @@ class BackgroundDisplayController(
         displayId = id
         lastProcessedAt = 0L
         lastPreviewAt = 0L
-        lastTakeoverAt = 0L
         processScheduled = false
         newReader.setOnImageAvailableListener({ scheduleFrame() }, newHandler)
         id
@@ -184,9 +172,7 @@ class BackgroundDisplayController(
             null
         } ?: return
         var previewCopy: Bitmap? = null
-        var takeoverCopy: Bitmap? = null
         val sink = previewSink
-        val tSink = takeoverSink
         try {
             val plane = image.planes.single()
             if (plane.pixelStride != 4 || plane.rowStride % plane.pixelStride != 0) return
@@ -209,10 +195,6 @@ class BackgroundDisplayController(
                     lastPreviewAt = now
                     previewCopy = createPreviewThumbnailLocked(target)
                 }
-                if (tSink != null && tSink.isPreviewActive() && now - lastTakeoverAt >= TAKEOVER_INTERVAL_MS) {
-                    lastTakeoverAt = now
-                    takeoverCopy = createPreviewThumbnailLocked(target)
-                }
             }
         } catch (_: Throwable) {
             // 单帧损坏不扩散；观察会明确报告 capture_failed。
@@ -221,9 +203,6 @@ class BackgroundDisplayController(
         }
         previewCopy?.let { bmp ->
             runCatching { sink?.onPreviewFrame(bmp) }.onFailure { bmp.recycle() }
-        }
-        takeoverCopy?.let { bmp ->
-            runCatching { tSink?.onPreviewFrame(bmp) }.onFailure { bmp.recycle() }
         }
     }
 
@@ -242,8 +221,7 @@ class BackgroundDisplayController(
     }
 
     companion object {
-        private const val FRAME_INTERVAL_MS = 33L
+        private const val FRAME_INTERVAL_MS = 50L
         private const val PREVIEW_INTERVAL_MS = 66L
-        private const val TAKEOVER_INTERVAL_MS = 33L
     }
 }

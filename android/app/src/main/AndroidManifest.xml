@@ -36,11 +36,6 @@
         </activity>
 
         <activity android:name=".wireless.WirelessDebugActivity" android:exported="false" />
-        <activity
-            android:name=".TakeoverActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:windowSoftInputMode="adjustResize" />
         <receiver android:name=".wireless.WirelessPairingReceiver" android:exported="false" />
 
         <service

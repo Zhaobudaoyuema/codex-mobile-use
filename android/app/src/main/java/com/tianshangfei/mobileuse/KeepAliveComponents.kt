@@ -73,6 +73,13 @@ class KeepAliveReceiver : BroadcastReceiver() {
             MobileUseForegroundService.ACTION_RELEASE_DISPLAY -> {
                 MobileUseForegroundService.instance?.releaseVirtualDisplay("用户已销毁后台屏")
             }
+            MobileUseForegroundService.ACTION_ACCEPT_TAKEOVER -> {
+                val slot = intent.getStringExtra(MobileUseForegroundService.EXTRA_SLOT_KEY)
+                Thread { runCatching { MobileUseForegroundService.instance?.acceptTakeoverToMain(slot) } }.start()
+            }
+            MobileUseForegroundService.ACTION_RETURN_TAKEOVER -> {
+                Thread { runCatching { MobileUseForegroundService.instance?.returnTakeoverFromNotification() } }.start()
+            }
             MobileUseForegroundService.ACTION_HEARTBEAT -> {
                 val svc = MobileUseForegroundService.instance
                 if (svc != null) {

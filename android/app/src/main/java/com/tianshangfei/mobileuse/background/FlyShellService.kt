@@ -81,9 +81,29 @@ class FlyShellService(
     }
 
     override fun releaseDisplay(displayId: Int) {
+        // 先清理挂在虚拟屏上的残留任务，避免销毁虚拟屏后在系统多任务留下无法点开的空白僵尸卡片。
+        removeTasksOnDisplay(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
         if (synchronized(displays) { displays.isEmpty() }) {
             audioMute.restoreAll()
+        }
+    }
+
+    private fun removeTasksOnDisplay(displayId: Int) {
+        val tasks = runCatching { tasksOn(displayId) }.getOrNull().orEmpty()
+        val taskIdField = runCatching { TASK_INFO.getField("taskId") }.getOrNull() ?: return
+        val removeMethod = runCatching {
+            taskManager.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
+        }.getOrNull()
+        for (task in tasks) {
+            val taskId = runCatching { taskIdField.getInt(task) }.getOrDefault(-1)
+            if (taskId < 0) continue
+            val removed = runCatching {
+                (removeMethod?.invoke(taskManager, taskId) as? Boolean) == true
+            }.getOrDefault(false)
+            if (!removed) {
+                runCatching { runCommandSuccess("am", "task", "remove", taskId.toString()) }
+            }
         }
     }
 

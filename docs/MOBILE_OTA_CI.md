@@ -3,7 +3,7 @@
 
 ## 一次性配置（没有配置不会发布）
 - GitHub 环境 `mobile-ota-build`、`mobile-ota-production` 都限制为 master，仅给受信的仓库维护者使用。不能让外部 PR 运行这些流程。
-- 构建沿用现有签名密钥 `ANDROID_DEBUG_KEYSTORE_B64`，脚本核对生产证书。为 build 环境配置 `MOBILE_OTA_UPDATE_URL`（当前线上 HTTPS 清单）、`MOBILE_OTA_RELAY_URL`（在用的 WSS 地址）、`MOBILE_OTA_DEVICE_SECRET`（中转设备接入凭证）和需要兼容旧客户端时的 `MOBILE_OTA_LEGACY_OPERATOR_PUBKEY`。这些值不提交到仓库。设备凭证不可用于公开测试 APK；正式包沿用现有中转下载入口，GitHub 产物只有密文。
+- 构建使用单独的环境 Secret `MOBILE_OTA_SIGNING_KEYSTORE_B64`，提供与现有生产 APK 相同的签名密钥，脚本核对证书。不复用或覆盖日常 Build APK 的密钥配置。为 build 环境配置 `MOBILE_OTA_UPDATE_URL`（当前线上 HTTPS 清单）、`MOBILE_OTA_RELAY_URL`（在用的 WSS 地址）、`MOBILE_OTA_DEVICE_SECRET`（中转设备接入凭证）和需要兼容旧客户端时的 `MOBILE_OTA_LEGACY_OPERATOR_PUBKEY`。这些值不提交到仓库。设备凭证不可用于公开测试 APK；正式包沿用现有中转下载入口，GitHub 产物只有密文。
 - 在中转服务器安装 age 与 Android build-tools（aapt、apksigner 和所需 Java）。配置一对专用于此用途的 age 密钥，私钥只留在服务器，公钥存 build 环境变量 `MOBILE_OTA_AGE_RECIPIENT`。
 - 服务器用专用无 sudo 用户，SSH 公钥启用 `restrict,command="...receive.py ..."` 强制命令，不授予通用 shell、服务器管理密码或 root 凭证。脚本和解释器路径由 root 管理；账号只需对 OTA 文件目录有写权限。配置 production 环境的 `MOBILE_OTA_SSH_HOST`、`MOBILE_OTA_SSH_USER`、`MOBILE_OTA_SSH_KEY` 和从已信任服务器核对的 `MOBILE_OTA_SSH_KNOWN_HOSTS`，不要用未经验证的主机公钥。
 - Receiver 参数：`--updates` 指现有 updates 目录，`--public-base` 指现有 HTTPS updates 路径（不含 latest.json），`--identity` 指服务器专用 age 私钥，`--tools` 指 Android build-tools 目录。可先用独立 staging 目录/入口验证，不改生产清单。

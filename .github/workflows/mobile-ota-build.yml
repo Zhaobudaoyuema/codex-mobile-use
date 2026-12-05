@@ -45,7 +45,7 @@ jobs:
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
       - name: Build, verify and encrypt candidate
         env:
-          SIGNING_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+          SIGNING_KEYSTORE: ${{ secrets.MOBILE_OTA_SIGNING_KEYSTORE_B64 }}
           MOBILE_USE_UPDATE_URL: ${{ secrets.MOBILE_OTA_UPDATE_URL }}
           MOBILE_USE_RELAY_URL: ${{ secrets.MOBILE_OTA_RELAY_URL }}
           MOBILE_USE_DEVICE_SECRET: ${{ secrets.MOBILE_OTA_DEVICE_SECRET }}

@@ -67,7 +67,7 @@ class MainActivity : Activity() {
                 PrimaryActionMode.OPEN_PAIRING -> openWirelessDebug()
                 PrimaryActionMode.RECONNECT_HELPER -> {
                     WirelessAdbManager.get(this).requestConnect(null)
-                    Toast.makeText(this, "正在重连后台助手…", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "正在重连后台虚拟屏…", Toast.LENGTH_SHORT).show()
                     refresh()
                 }
                 PrimaryActionMode.REAUTHORIZE_RELAY -> {
@@ -92,7 +92,7 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(MobileUseForegroundService.KEY_PAUSED, true).commit()
                 KeepAliveJobService.cancel(this)
             }
-            Toast.makeText(this, "已暂停让开，虚拟屏与助手已关闭", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已暂停让开，后台虚拟屏已关闭", Toast.LENGTH_SHORT).show()
             refresh()
         }
 
@@ -364,9 +364,15 @@ class MainActivity : Activity() {
                 }
             }
             paired -> {
-                setPill(statusPill, R.string.status_reconnect, R.drawable.bg_pill_attention, R.color.status_attention)
-                setupTitle.setText(R.string.setup_title_reconnect)
-                heroDesc.setText(R.string.hero_desc_reconnect)
+                val connecting = wireless.state == WirelessAdbManager.STATE_CONNECTING
+                setPill(
+                    statusPill,
+                    if (connecting) R.string.checking else R.string.status_reconnect,
+                    R.drawable.bg_pill_attention,
+                    R.color.status_attention,
+                )
+                setupTitle.text = if (connecting) "正在连接后台虚拟屏…" else getString(R.string.setup_title_reconnect)
+                heroDesc.text = wireless.detail.ifBlank { getString(R.string.hero_desc_reconnect) }
                 primaryActionMode = PrimaryActionMode.RECONNECT_HELPER
                 primaryButton.setText(R.string.action_reconnect_now)
                 primaryButton.visibility = View.VISIBLE

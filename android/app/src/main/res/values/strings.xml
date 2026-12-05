@@ -4,7 +4,7 @@
     <string name="checking">检查中</string>
     <string name="checking_relay">正在检查连接…</string>
     <string name="setup_title_pending">还差 1 步就能用了</string>
-    <string name="setup_title_reconnect">后台助手未连接</string>
+    <string name="setup_title_reconnect">后台虚拟屏未连接</string>
     <string name="setup_title_ready">已就绪，随时待命</string>
     <string name="setup_title_running">后台运行中</string>
     <string name="setup_title_paused">已暂停让开</string>
@@ -13,11 +13,11 @@
     <string name="hero_desc_reconnect">手机重启或关闭无线调试后需要重连一次，无需重新配对。</string>
     <string name="hero_desc_ready">现在可以切回桌面正常用手机，电脑端下发任务时会自动在后台完成。</string>
     <string name="hero_desc_running">正在后台操作 %1$s，你的主屏不受干扰。</string>
-    <string name="hero_desc_paused">后台助手和虚拟屏已关闭，现在可以放心使用支付宝或银行 App。</string>
+    <string name="hero_desc_paused">后台虚拟屏已关闭，现在可以放心使用支付宝或银行 App。</string>
     <string name="hero_desc_auth_expired">设备授权已过期，点击下方按钮即可重新授权。</string>
     <string name="hero_desc_locked">手机已锁定，解锁后自动恢复。</string>
     <string name="action_go_pair">去配对无线调试</string>
-    <string name="action_reconnect_now">一键重连后台助手</string>
+    <string name="action_reconnect_now">一键重连后台虚拟屏</string>
     <string name="action_open_wireless_settings">无线调试设置</string>
     <string name="device_code_title">设备码</string>
     <string name="device_code_placeholder">dev-…</string>

@@ -106,7 +106,7 @@ class WirelessAdbManager private constructor(context: Context) {
             if (hub.ready) {
                 retryBudget.reset()
                 state = STATE_READY
-                detail = "后台助手已连接"
+                detail = "后台虚拟屏已连接"
             } else {
                 scheduleConnect(reset = false)
             }
@@ -334,7 +334,7 @@ class WirelessAdbManager private constructor(context: Context) {
         hub.shutdown()
         pairingPort = null
         state = STATE_UNPAIRED
-        detail = "已解除本 App 配对并关闭后台助手"
+        detail = "已解除本 App 配对并关闭后台虚拟屏"
     }
 
     fun cancelConnect() {
@@ -527,7 +527,7 @@ class WirelessAdbManager private constructor(context: Context) {
     private fun markReady(token: Long) {
         if (!connectGate.isCurrent(token)) return
         state = STATE_READY
-        detail = "后台助手已独立运行，可关闭本设置页"
+        detail = "后台虚拟屏已独立运行，可关闭本设置页"
         stableReset.token = token
         handler.removeCallbacks(stableReset)
         // 稳定存活后才开启新一轮预算；连续死亡不能每次重置三次机会。

@@ -59,7 +59,7 @@ class WirelessDebugActivity : Activity() {
                 PrimaryMode.REOPEN_WIRELESS_SETTINGS -> openWirelessDebugging()
                 PrimaryMode.CONNECT_NOW -> {
                     manager.requestConnect(null)
-                    toast("正在连接后台助手…")
+                    toast("正在连接后台虚拟屏…")
                 }
                 PrimaryMode.DONE_RETURN -> finish()
             }
@@ -96,7 +96,7 @@ class WirelessDebugActivity : Activity() {
         findViewById<Button>(R.id.forget_pairing).setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("解除无线调试配对？")
-                .setMessage("将删除本 App 的配对身份、关闭后台助手并取消重试。系统配对记录不会自动删除。")
+                .setMessage("将删除本 App 的配对身份、关闭后台虚拟屏并取消重试。系统配对记录不会自动删除。")
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton("解除配对") { _, _ -> manager.forget() }
                 .show()
@@ -154,7 +154,7 @@ class WirelessDebugActivity : Activity() {
         when {
             manager.helperReady() -> {
                 setPill(pill, "已连接", R.drawable.bg_pill_ok, R.color.status_ok)
-                statusText.text = "后台助手已连接 ✓"
+                statusText.text = "后台虚拟屏已连接 ✓"
                 detailText.text = "可以返回首页了，现在天上飞能在后台虚拟屏稳定运行。"
                 primaryMode = PrimaryMode.DONE_RETURN
                 primaryButton.text = "完成，返回首页"
@@ -176,7 +176,7 @@ class WirelessDebugActivity : Activity() {
             }
             manager.state == WirelessAdbManager.STATE_CONNECTING -> {
                 setPill(pill, "连接中", R.drawable.bg_pill_attention, R.color.status_attention)
-                statusText.text = "正在连接后台助手…"
+                statusText.text = "正在连接后台虚拟屏…"
                 detailText.text = manager.detail.ifBlank { "正在自动发现无线调试连接端口，请稍候。" }
                 primaryMode = PrimaryMode.CONNECT_NOW
                 primaryButton.text = "重试连接"
@@ -189,10 +189,10 @@ class WirelessDebugActivity : Activity() {
                 statusText.text = "已配对，点下方一键连接"
                 detailText.text = manager.detail.ifBlank {
                     if (wirelessOn == false) "请先在系统设置里打开「无线调试」开关，再点下方连接。"
-                    else "无需重新配对，直接点击下方按钮连接后台助手。"
+                    else "无需重新配对，直接点击下方按钮连接后台虚拟屏。"
                 }
                 primaryMode = PrimaryMode.CONNECT_NOW
-                primaryButton.text = "一键连接后台助手"
+                primaryButton.text = "一键连接后台虚拟屏"
                 rePairButton.visibility = View.VISIBLE
                 stopButton.visibility = View.GONE
                 guideCard.visibility = View.VISIBLE

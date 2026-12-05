@@ -167,7 +167,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:fontFamily="sans-serif-medium"
-                    android:text="2. 后台助手（无线调试）"
+                    android:text="2. 后台虚拟屏（无线调试）"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 

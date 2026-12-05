@@ -48,7 +48,13 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
                 ?: runCatching { at.getMethod("systemMain").invoke(null) }.getOrNull()
                 ?: newActivityThread(at)
             val system = at.getDeclaredMethod("getSystemContext").invoke(thread) as Context
-            val context = ShellContext(system)
+            val shellBase = runCatching {
+                system.createPackageContext(SHELL_PACKAGE, Context.CONTEXT_IGNORE_SECURITY)
+            }.getOrElse {
+                patchContextPackageName(system)
+                system
+            }
+            val context = ShellContext(shellBase)
             if (at.getDeclaredField("mInitialApplication").apply { isAccessible = true }.get(thread) == null) {
                 runCatching {
                     val app = Instrumentation.newApplication(Application::class.java, context)
@@ -56,6 +62,19 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
                 }
             }
             return context
+        }
+
+        private fun patchContextPackageName(target: Context) {
+            var cls: Class<*>? = target.javaClass
+            while (cls != null && cls != Any::class.java) {
+                val current = cls
+                for (fieldName in arrayOf("mBasePackageName", "mOpPackageName")) {
+                    runCatching {
+                        current.getDeclaredField(fieldName).apply { isAccessible = true }.set(target, SHELL_PACKAGE)
+                    }
+                }
+                cls = current.superclass
+            }
         }
 
         @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")

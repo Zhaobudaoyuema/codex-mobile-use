@@ -56,7 +56,7 @@ object FlyHelperMain {
                 exitProcess(3)
             }
 
-            val service = FlyShellService(allowedUid = appUid)
+            val service = FlyShellService(allowedUid = appUid, context = context)
             val extras = Bundle().apply {
                 putString(BackgroundHelperHub.KEY_NONCE, nonce)
                 putBinder(BackgroundHelperHub.KEY_BINDER, service)

@@ -36,8 +36,10 @@ import kotlin.system.exitProcess
 
 /** 常驻于 ADB shell (uid 2000) 进程的纯后台虚拟屏服务。 */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
-class FlyShellService(private val allowedUid: Int) : IFlyShell.Stub() {
-    private val context: Context = ShellContext.create()
+class FlyShellService(
+    private val allowedUid: Int,
+    private val context: Context = ShellContext.create(),
+) : IFlyShell.Stub() {
     private val displayManager: DisplayManager = context.getSystemService(DisplayManager::class.java)
         ?: DisplayManager::class.java
             .getDeclaredConstructor(Context::class.java).apply { isAccessible = true }.newInstance(context)

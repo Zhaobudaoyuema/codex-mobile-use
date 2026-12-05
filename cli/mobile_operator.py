@@ -108,10 +108,16 @@ def resolve_package_name(name):
 
 
 def _load_user_config():
-    """Read the local operator endpoint/token without changing process-wide environment."""
-    try:
-        lines = USER_CONFIG_PATH.read_text(encoding="utf-8").splitlines()
-    except (FileNotFoundError, OSError):
+    """Read the local operator endpoint/token/key without changing process-wide environment."""
+    candidates = [USER_CONFIG_PATH, Path(__file__).resolve().parent / "operator.env"]
+    lines = None
+    for path in candidates:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            break
+        except (FileNotFoundError, OSError):
+            continue
+    if not lines:
         return {}
     config = {}
     for line in lines:
@@ -120,6 +126,8 @@ def _load_user_config():
             "MOBILE_USE_BASE_URL",
             "MOBILE_USE_OPERATOR_TOKEN",
             "MOBILE_USE_OPERATOR_PRIVATE_KEY",
+            "MOBILE_USE_DEFAULT_DEVICE_ID",
+            "MOBILE_USE_SLOT",
         }:
             config[key] = value
     return config
@@ -467,7 +475,12 @@ _DISPLAY_SCOPED_COMMANDS = {
 
 
 def _resolve_slot(args):
-    return getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT") or "default"
+    return (
+        getattr(args, "slot", None)
+        or os.environ.get("MOBILE_USE_SLOT")
+        or USER_CONFIG.get("MOBILE_USE_SLOT")
+        or "default"
+    )
 
 
 def _playbooks_file():
@@ -731,7 +744,7 @@ def tip_delete(args):
 
 def _build_action(args):
     action_type, fields = _build_action_fields(args)
-    slot = getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT")
+    slot = getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT") or USER_CONFIG.get("MOBILE_USE_SLOT")
     if slot:
         fields["displaySlot"] = slot
     if getattr(args, "observe", False):

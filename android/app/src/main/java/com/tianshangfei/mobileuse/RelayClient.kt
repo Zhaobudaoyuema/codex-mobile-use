@@ -29,16 +29,41 @@ class RelayClient(
     }
 
     private val client = OkHttpClient.Builder()
-        .pingInterval(30, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile
     private var ws: WebSocket? = null
+    @Volatile
+    private var connectStartedAtMs = 0L
+    @Volatile
+    private var lastPongAtMs = 0L
+    private var reconnectAttempts = 0
     private var reconnectScheduled = false
     private var reauthorizationInFlight = false
     private val reconnectRunnable = Runnable {
         reconnectScheduled = false
         connect()
+    }
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            val socket = ws ?: return
+            if (connectionState != ConnectionState.CONNECTED) return
+            val now = System.currentTimeMillis()
+            if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
+                // 半开僵尸连接：立刻掐断并快速重连
+                ws = null
+                connectionState = ConnectionState.CONNECTING
+                service.onConnectionStateChanged()
+                socket.cancel()
+                scheduleReconnect(immediate = true)
+                return
+            }
+            socket.send(JSONObject().put("type", "ping").put("ts", now).toString())
+            handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+        }
     }
 
     @Volatile
@@ -56,6 +81,8 @@ class RelayClient(
         val key = service.deviceKey()
         val wsUrl = "$url/ws/mobile/target?id=$deviceId" + (if (key.isNotBlank()) "&key=$key" else "")
 
+        connectStartedAtMs = System.currentTimeMillis()
+        connectionState = ConnectionState.CONNECTING
         val requestBuilder = Request.Builder().url(wsUrl)
         if (MobileUseForegroundService.DEVICE_SECRET.isNotBlank()) {
             requestBuilder.header("X-Device-Secret", MobileUseForegroundService.DEVICE_SECRET)
@@ -63,9 +90,34 @@ class RelayClient(
         ws = client.newWebSocket(requestBuilder.build(), listener)
     }
 
-    fun disconnect() {
+    /** 回到前台或网络切换时调用：如果未连上或卡在旧的“连接中”，立刻打断重连。 */
+    fun ensureConnected() {
+        if (!service.relayEnabled() || service.isPaused()) return
+        if (connectionState == ConnectionState.CONNECTED && ws != null) {
+            // 主动发一次 ping 探活
+            ws?.send(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()).toString())
+            return
+        }
         handler.removeCallbacks(reconnectRunnable)
         reconnectScheduled = false
+        val currentWs = ws
+        val staleConnecting = currentWs != null &&
+            (System.currentTimeMillis() - connectStartedAtMs > STALE_CONNECT_MS)
+        if (staleConnecting) {
+            ws = null
+            currentWs?.cancel()
+        }
+        if (ws == null) {
+            reconnectAttempts = 0
+            connect()
+        }
+    }
+
+    fun disconnect() {
+        handler.removeCallbacks(reconnectRunnable)
+        handler.removeCallbacks(heartbeatRunnable)
+        reconnectScheduled = false
+        reconnectAttempts = 0
         connectionState = ConnectionState.CONNECTING
         val socket = ws
         ws = null
@@ -137,14 +189,20 @@ class RelayClient(
             if (webSocket !== ws) return
             connectionState = ConnectionState.CONNECTED
             reconnectScheduled = false
+            reconnectAttempts = 0
+            lastPongAtMs = System.currentTimeMillis()
+            handler.removeCallbacks(heartbeatRunnable)
+            handler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS)
             service.onConnected()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (webSocket !== ws) return
+            lastPongAtMs = System.currentTimeMillis()
             try {
                 val obj = JSONObject(text)
                 when (obj.optString("type")) {
+                    "pong" -> return
                     "registered" -> service.onRegistered(obj.optString("device_key", ""))
                     "action" -> {
                         val requestId = obj.optString("request_id", "")
@@ -163,6 +221,7 @@ class RelayClient(
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (webSocket !== ws) return
             ws = null
+            handler.removeCallbacks(heartbeatRunnable)
             if (requiresAuthorization(response?.code, null, service.deviceKey().isNotBlank())) {
                 connectionState = ConnectionState.AUTHORIZATION_REQUIRED
                 service.onConnectionStateChanged()
@@ -176,6 +235,7 @@ class RelayClient(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (webSocket !== ws) return
             ws = null
+            handler.removeCallbacks(heartbeatRunnable)
             if (requiresAuthorization(null, reason, service.deviceKey().isNotBlank())) {
                 connectionState = ConnectionState.AUTHORIZATION_REQUIRED
                 service.onConnectionStateChanged()
@@ -187,10 +247,21 @@ class RelayClient(
         }
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (!service.relayEnabled() || service.isPaused() || reconnectScheduled) return
         reconnectScheduled = true
-        handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
+        val delayMs = if (immediate) {
+            300L
+        } else {
+            val step = reconnectAttempts.coerceAtMost(2)
+            reconnectAttempts++
+            when (step) {
+                0 -> 1_000L
+                1 -> 2_500L
+                else -> RECONNECT_DELAY_MS
+            }
+        }
+        handler.postDelayed(reconnectRunnable, delayMs)
     }
 
     private fun sendExecutorFailure(requestId: String) {
@@ -210,7 +281,10 @@ class RelayClient(
     }
 
     companion object {
-        private const val RECONNECT_DELAY_MS = 5000L
+        private const val RECONNECT_DELAY_MS = 5_000L
+        private const val HEARTBEAT_INTERVAL_MS = 25_000L
+        private const val HEARTBEAT_TIMEOUT_MS = 60_000L
+        private const val STALE_CONNECT_MS = 3_500L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         internal fun registrationUrl(relayUrl: String): String {

@@ -895,4 +895,7 @@ class MobileUseForegroundService : Service() {
     fun relayAuthorizationRequired(): Boolean =
         relay.connectionState == RelayClient.ConnectionState.AUTHORIZATION_REQUIRED
     fun reauthorizeRelay() = relay.reauthorize()
+    fun ensureRelayConnected() {
+        if (::relay.isInitialized) relay.ensureConnected()
+    }
 }

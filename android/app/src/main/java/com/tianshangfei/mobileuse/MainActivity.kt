@@ -206,8 +206,10 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         val prefs = getSharedPreferences(MobileUseForegroundService.PREFS_NAME, MODE_PRIVATE)
-        if (!prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) && MobileUseForegroundService.instance == null) {
-            MobileUseForegroundService.startService(this)
+        if (!prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false)) {
+            val svc = MobileUseForegroundService.instance
+            if (svc == null) MobileUseForegroundService.startService(this)
+            else svc.ensureRelayConnected()
         }
         handler.removeCallbacks(refreshRunnable)
         handler.post(refreshRunnable)

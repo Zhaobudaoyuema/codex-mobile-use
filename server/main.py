@@ -184,6 +184,9 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
             except json.JSONDecodeError:
                 continue
             if isinstance(msg, dict):
+                if msg.get("type") == "ping":
+                    await ws.send_json({"type": "pong", "ts": msg.get("ts")})
+                    continue
                 msg["target_id"] = target_id
                 await relay.handle_message(msg)
     except WebSocketDisconnect:

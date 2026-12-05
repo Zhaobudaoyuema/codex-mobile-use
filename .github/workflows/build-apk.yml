@@ -31,6 +31,15 @@ jobs:
           yes | "${SDKMANAGER}" --licenses >/dev/null || true
           "${SDKMANAGER}" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
+      - name: Restore persistent signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+          fi
+
       - name: Build debug APK and run JVM tests
         env:
           GRADLE: ${{ github.workspace }}/android/gradlew

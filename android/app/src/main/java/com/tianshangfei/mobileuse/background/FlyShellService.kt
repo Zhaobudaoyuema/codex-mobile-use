@@ -463,7 +463,11 @@ class FlyShellService(
 
     private fun injectEvent(event: InputEvent, displayId: Int): Boolean = try {
         event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
-        val managerClass = Class.forName("android.hardware.input.InputManager")
+        val managerClass = runCatching {
+            Class.forName("android.hardware.input.InputManagerGlobal")
+        }.getOrElse {
+            Class.forName("android.hardware.input.InputManager")
+        }
         val manager = managerClass.getMethod("getInstance").invoke(null)!!
         managerClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
             .invoke(manager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean

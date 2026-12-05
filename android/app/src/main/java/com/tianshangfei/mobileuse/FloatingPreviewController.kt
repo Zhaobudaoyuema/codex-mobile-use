@@ -43,6 +43,7 @@ import kotlin.math.roundToInt
 class FloatingPreviewController(
     context: Context,
     private val onHandoffToMain: () -> Unit,
+    private val onReturnToBackground: () -> Unit,
     private val onStopBackground: () -> Unit,
 ) : BackgroundDisplayController.PreviewSink {
     private val app = context.applicationContext
@@ -56,6 +57,7 @@ class FloatingPreviewController(
     private var previewImage: ImageView? = null
     private var expandedOverlay: FrameLayout? = null
     private var labelView: TextView? = null
+    private var takeoverPill: LinearLayout? = null
     private var currentBitmap: Bitmap? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var sizeAnimator: ValueAnimator? = null
@@ -67,15 +69,18 @@ class FloatingPreviewController(
     @Volatile
     private var expanded: Boolean = false
 
+    @Volatile
+    private var takeoverMode: Boolean = false
+
     private var corner: Corner = Corner.BOTTOM_RIGHT
     private var currentLabel: String = "后台运行"
     private var screenAspect: Float = 2.0f
 
-    override fun isPreviewActive(): Boolean = shown
+    override fun isPreviewActive(): Boolean = shown && !takeoverMode
 
     override fun onPreviewFrame(bitmap: Bitmap) {
         mainHandler.post {
-            if (!shown || previewImage == null) {
+            if (!shown || takeoverMode || previewImage == null) {
                 bitmap.recycle()
                 return@post
             }
@@ -92,8 +97,22 @@ class FloatingPreviewController(
             if (!Settings.canDrawOverlays(app)) return@post
             if (rootFrame == null) {
                 attachWindow()
+            } else if (takeoverMode) {
+                exitTakeoverUiToPip()
             }
             labelView?.text = currentLabel
+        }
+    }
+
+    /** 主屏接管态：隐藏大/小画中画，只留一条紧凑浮标「交还后台 | ×」，方便随时把 App 交回后台或彻底退出接管。 */
+    fun showTakeoverPill(label: String) {
+        currentLabel = resolveDisplayLabel(label)
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(app)) return@post
+            if (rootFrame == null) {
+                attachWindow()
+            }
+            enterTakeoverUi()
         }
     }
 
@@ -108,6 +127,7 @@ class FloatingPreviewController(
         mainHandler.post {
             shown = false
             expanded = false
+            takeoverMode = false
             sizeAnimator?.cancel()
             sizeAnimator = null
             moveAnimator?.cancel()
@@ -118,6 +138,7 @@ class FloatingPreviewController(
             previewImage = null
             expandedOverlay = null
             labelView = null
+            takeoverPill = null
             layoutParams = null
             currentBitmap?.recycle()
             currentBitmap = null
@@ -260,14 +281,14 @@ class FloatingPreviewController(
         }
         overlay.addView(closeBtn)
 
-        // 右上角：⤢ 移交主屏接管
+        // 右上角：⤢ 移交主屏接管（切到主屏并保留「交还后台 | ×」浮标，随时可退出接管）
         val handoffBtn = RoundActionButton(app, RoundActionButton.Glyph.HANDOFF, COLOR_CHIP_BG).apply {
             layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.END).apply {
                 setMargins(0, dp(8f), dp(8f), 0)
             }
             contentDescription = "主屏接管"
             setOnClickListener {
-                hide()
+                enterTakeoverUi()
                 onHandoffToMain()
             }
         }
@@ -340,6 +361,43 @@ class FloatingPreviewController(
         inner.addView(overlay)
         root.addView(inner)
 
+        // 主屏接管态浮标：「🟢 交还后台 | ×」（平时 GONE，接管后可随时交回后台或直接关闭）
+        val pill = LinearLayout(app).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xEB151822.toInt())
+                cornerRadius = dpf(20f)
+                setStroke(dp(1.2f).coerceAtLeast(2), COLOR_ACTIVE_BORDER)
+            }
+            setPadding(dp(12f), dp(7f), dp(8f), dp(7f))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            visibility = View.GONE
+        }
+        val returnText = TextView(app).apply {
+            text = "● 交还后台"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                onReturnToBackground()
+            }
+        }
+        val exitTakeoverBtn = RoundActionButton(app, RoundActionButton.Glyph.CLOSE, 0x44FFFFFF).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22f), dp(22f)).apply {
+                marginStart = dp(8f)
+            }
+            contentDescription = "退出接管"
+            setOnClickListener { hide() }
+        }
+        pill.addView(returnText)
+        pill.addView(exitTakeoverBtn)
+        takeoverPill = pill
+        root.addView(pill)
+
         val (startX, startY) = cornerPosition(corner, initW, initH)
         val params = WindowManager.LayoutParams(
             initW,
@@ -368,8 +426,55 @@ class FloatingPreviewController(
         }
     }
 
+    private fun enterTakeoverUi() {
+        val params = layoutParams ?: return
+        val root = rootFrame ?: return
+        takeoverMode = true
+        expanded = false
+        sizeAnimator?.cancel()
+        moveAnimator?.cancel()
+        innerCard?.visibility = View.GONE
+        expandedOverlay?.visibility = View.GONE
+        previewImage?.setImageDrawable(null)
+        currentBitmap?.recycle()
+        currentBitmap = null
+        root.setPadding(0, 0, 0, 0)
+        root.background = null
+        takeoverPill?.visibility = View.VISIBLE
+        params.width = WindowManager.LayoutParams.WRAP_CONTENT
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        val screenW = app.resources.displayMetrics.widthPixels
+        params.x = (screenW - dp(136f)).coerceAtLeast(dp(12f))
+        params.y = dp(56f)
+        runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    private fun exitTakeoverUiToPip() {
+        val params = layoutParams ?: return
+        val root = rootFrame ?: return
+        takeoverMode = false
+        expanded = false
+        takeoverPill?.visibility = View.GONE
+        val borderInset = dp(3f)
+        root.setPadding(borderInset, borderInset, borderInset, borderInset)
+        root.background = GradientDrawable().apply {
+            setColor(COLOR_FRAME_BG)
+            cornerRadius = dpf(16f)
+            setStroke(dp(1.8f).coerceAtLeast(2), COLOR_ACTIVE_BORDER)
+        }
+        innerCard?.visibility = View.VISIBLE
+        expandedOverlay?.visibility = View.GONE
+        val (w, h) = targetSize(isExpanded = false)
+        val (tx, ty) = cornerPosition(corner, w, h)
+        params.width = w
+        params.height = h
+        params.x = tx
+        params.y = ty
+        runCatching { wm.updateViewLayout(root, params) }
+    }
+
     private fun setExpanded(targetExpanded: Boolean) {
-        if (expanded == targetExpanded) return
+        if (takeoverMode || expanded == targetExpanded) return
         val params = layoutParams ?: return
         val root = rootFrame ?: return
         expanded = targetExpanded
@@ -481,8 +586,8 @@ class FloatingPreviewController(
                     velocity?.recycle()
                     velocity = null
                     if (!moved) {
-                        setExpanded(!expanded)
-                    } else {
+                        if (!takeoverMode) setExpanded(!expanded)
+                    } else if (!takeoverMode) {
                         snapToNearestCorner(vx, vy)
                     }
                     true

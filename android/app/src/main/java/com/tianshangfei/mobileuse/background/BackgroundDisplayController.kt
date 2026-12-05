@@ -207,19 +207,19 @@ class BackgroundDisplayController(
     private fun createPreviewThumbnailLocked(source: Bitmap): Bitmap? {
         if (width <= 0 || height <= 0) return null
         return runCatching {
-            val cropped = if (source.width == width) source else Bitmap.createBitmap(source, 0, 0, width, height)
-            val maxEdge = 960f
-            val scale = minOf(maxEdge / cropped.width, maxEdge / cropped.height, 1f)
-            val tw = (cropped.width * scale).toInt().coerceAtLeast(1)
-            val th = (cropped.height * scale).toInt().coerceAtLeast(1)
-            val scaled = Bitmap.createScaledBitmap(cropped, tw, th, true)
-            if (cropped !== source) cropped.recycle()
-            scaled
+            // 方案 A：原生全分辨率帧 + 硬件 Mipmap，不做 CPU 缩小，避免中文小字发糊/锯齿。
+            val full = if (source.width == width) {
+                source.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                Bitmap.createBitmap(source, 0, 0, width, height)
+            }
+            full.setHasMipMap(true)
+            full
         }.getOrNull()
     }
 
     companion object {
-        private const val FRAME_INTERVAL_MS = 100L
-        private const val PREVIEW_INTERVAL_MS = 280L
+        private const val FRAME_INTERVAL_MS = 50L
+        private const val PREVIEW_INTERVAL_MS = 66L
     }
 }

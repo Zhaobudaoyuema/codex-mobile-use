@@ -133,6 +133,9 @@ class MobileUseForegroundService : Service() {
             onHandoffToMain = {
                 Thread { runCatching { handoffCurrentToMainFromUi() } }.start()
             },
+            onReturnToBackground = {
+                Thread { runCatching { returnFromTakeoverToBackgroundFromUi() } }.start()
+            },
             onStopBackground = {
                 Thread { runCatching { releaseVirtualDisplay("已手动停止后台屏") } }.start()
             },
@@ -596,7 +599,38 @@ class MobileUseForegroundService : Service() {
         val id = backgroundDisplay.displayId ?: return
         val pkg = currentBackgroundPackage()
         runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, pkg) }
-        releaseVirtualDisplay("已移交主屏接管")
+        // 销毁旧虚拟屏但保留「交还后台 | ×」浮标，让用户完成操作后随时把 App 交回后台或退出接管。
+        if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
+        snapshots.clear(BACKGROUND)
+        updateNotification("已移交主屏接管")
+        if (::previewController.isInitialized) {
+            previewController.showTakeoverPill(pkg ?: "后台应用")
+        }
+    }
+
+    private fun returnFromTakeoverToBackgroundFromUi() {
+        val shell = helperHub.shellOrNull()
+        if (shell == null) {
+            if (::previewController.isInitialized) previewController.hide()
+            return
+        }
+        val displayId = runCatching { backgroundDisplay.ensureDisplay() }.getOrNull()
+        if (displayId == null) {
+            if (::previewController.isInitialized) previewController.hide()
+            return
+        }
+        val pkgOut = arrayOfNulls<String>(1)
+        val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
+        if (code == FlyShellService.START_OK) {
+            val pkg = pkgOut.firstOrNull().orEmpty()
+            snapshots.clear(BACKGROUND)
+            touchDisplayActivity()
+            showPreviewIfEnabled(pkg.ifBlank { "后台虚拟屏" })
+            updateNotification()
+        } else {
+            // 主屏当前没有可移回的用户 App（例如已在桌面），直接释放虚拟屏并退出接管浮标。
+            releaseVirtualDisplay("已退出接管")
+        }
     }
 
     fun releaseVirtualDisplay(reason: String = "") {

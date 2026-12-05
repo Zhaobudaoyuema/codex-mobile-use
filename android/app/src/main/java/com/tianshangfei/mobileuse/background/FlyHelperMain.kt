@@ -7,9 +7,12 @@
  */
 package com.tianshangfei.mobileuse.background
 
+import android.annotation.SuppressLint
+import android.content.AttributionSource
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
@@ -65,14 +68,15 @@ object FlyHelperMain {
                 putString(BackgroundHelperHub.KEY_APK, System.getProperty("java.class.path"))
             }
             val response = try {
-                context.contentResolver.call(
-                    Uri.parse("content://${BackgroundHelperHub.AUTHORITY}"),
-                    BackgroundHelperHub.METHOD_ATTACH,
-                    null,
-                    extras,
+                callProviderAsShell(
+                    authority = BackgroundHelperHub.AUTHORITY,
+                    method = BackgroundHelperHub.METHOD_ATTACH,
+                    extras = extras,
+                    userId = appUid / 100_000,
                 )
             } catch (t: Throwable) {
-                System.err.println("HELPER_ERR:provider_call:${t.javaClass.simpleName}:${t.message}")
+                val root = t.cause ?: t
+                System.err.println("HELPER_ERR:provider_call:${root.javaClass.simpleName}:${root.message}")
                 service.releaseAll()
                 exitProcess(4)
             }
@@ -106,6 +110,48 @@ object FlyHelperMain {
         } catch (t: Throwable) {
             System.err.println("HELPER_ERR:startup:${t.javaClass.simpleName}:${t.message}")
             exitProcess(5)
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun callProviderAsShell(
+        authority: String,
+        method: String,
+        extras: Bundle,
+        userId: Int,
+    ): Bundle? {
+        val am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+        val token: IBinder = Binder()
+        val getExternal = am.javaClass.getMethod(
+            "getContentProviderExternal",
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            IBinder::class.java,
+            String::class.java,
+        )
+        val holder = getExternal.invoke(am, authority, userId, token, "*tianshangfei*")
+            ?: throw IllegalStateException("provider holder is null for $authority")
+        try {
+            val provider = holder.javaClass.getField("provider").get(holder)
+                ?: throw IllegalStateException("provider binder is null for $authority")
+            val attr = AttributionSource.Builder(Process.myUid())
+                .setPackageName(ShellContext.SHELL_PACKAGE)
+                .build()
+            val callMethod = provider.javaClass.methods.firstOrNull { m ->
+                m.name == "call" &&
+                    m.parameterTypes.size == 5 &&
+                    m.parameterTypes[0] == AttributionSource::class.java
+            } ?: throw NoSuchMethodException("IContentProvider.call(AttributionSource,...) not found")
+            return callMethod.invoke(provider, attr, authority, method, null, extras) as? Bundle
+        } finally {
+            runCatching {
+                am.javaClass.getMethod(
+                    "removeContentProviderExternalAsUser",
+                    String::class.java,
+                    IBinder::class.java,
+                    Int::class.javaPrimitiveType,
+                ).invoke(am, authority, token, userId)
+            }
         }
     }
 

@@ -18,6 +18,7 @@ class ActionType:
     DEVICE_STATUS = "device.status"
     DEVICE_APPS = "device.apps"
     APP_LAUNCH = "app.launch"
+    APP_OPEN_URL = "app.open_url"
     APP_TAKE_FROM_MAIN = "app.take_from_main"
     APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
     DISPLAY_RELEASE = "display.release"
@@ -40,6 +41,7 @@ class ActionType:
             DEVICE_STATUS,
             DEVICE_APPS,
             APP_LAUNCH,
+            APP_OPEN_URL,
             APP_TAKE_FROM_MAIN,
             APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE,
@@ -66,7 +68,7 @@ class ActionType:
     MUTATING: frozenset[str] = frozenset(
         {
             UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
-            UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
+            UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
             UI_BATCH,
         }
@@ -175,6 +177,11 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         if not isinstance(package_name, str) or not package_name.strip() or len(package_name) > 255:
             return {"code": ErrorCode.INVALID_ACTION, "message": "app.launch requires packageName"}
         return {}
+    if action_type == ActionType.APP_OPEN_URL:
+        url = action.get("url")
+        if not isinstance(url, str) or "://" not in url or len(url) > 2048:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "app.open_url requires a valid url with scheme://"}
+        return {}
     if action_type == ActionType.APP_HANDOFF_TO_MAIN:
         package_name = action.get("packageName")
         if package_name is not None and (not isinstance(package_name, str) or len(package_name) > 255):
@@ -219,7 +226,7 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
             return {"code": ErrorCode.INVALID_ACTION, "message": "ui.batch requires 1-8 steps"}
         for step in steps:
             if not isinstance(step, dict) or step.get("type") not in {
-                ActionType.APP_LAUNCH, ActionType.UI_TAP, ActionType.UI_INPUT, ActionType.UI_SWIPE, ActionType.UI_BACK
+                ActionType.APP_LAUNCH, ActionType.APP_OPEN_URL, ActionType.UI_TAP, ActionType.UI_INPUT, ActionType.UI_SWIPE, ActionType.UI_BACK
             }:
                 return {"code": ErrorCode.INVALID_ACTION, "message": "invalid step in ui.batch"}
         return {}

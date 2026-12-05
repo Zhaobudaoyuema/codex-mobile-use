@@ -24,4 +24,5 @@ interface IFlyShell {
     int handoffToMainScreen(int sourceDisplayId, String packageName) = 18;
     void setAudioMuteEnabled(boolean enabled) = 19;
     void restoreAllMutedAudio() = 20;
+    int openUrl(int displayId, String url, String packageName) = 21;
 }

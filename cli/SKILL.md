@@ -33,13 +33,13 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 对页面相关任务持续使用这一循环：
 
-1. 用 `launch <device_id> <package_name>` 在后台虚拟屏启动目标 App，或用 `take-from-main <device_id>` 把用户主屏正在看的 App 无缝移入后台虚拟屏继续操作。
-2. `observe <device_id> --no-screenshot --compact` 获取脱敏节点和 `snapshotId`；已知目标时加 `--match '<关键词|viewId片段>'`，避免把无关页面内容带入上下文。
-3. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
-4. 只执行一个动作，并携带本次观察得到的 `snapshotId`。
-5. 立即重新 `observe` 确认效果；普通导航可把“单步动作 && 精简 observe”放在一次 shell 调用中，不可逆动作仍须单独执行并核验。
+1. 多 AI 并行时传入 `--slot <name>`（或在 `operator.env` 设置 `MOBILE_USE_SLOT`，最多 3 块并发虚拟屏互不干扰）。
+2. 用 `launch <device_id> <package_name>` 或 `open-url <device_id> <url>`（DeepLink 直达）在后台虚拟屏启动目标页；对于固定多步流程优先用 `batch <device_id> --steps '[...]' --compact` 一次下发连续执行，减少往返。
+3. `observe <device_id> --no-screenshot --compact` 获取脱敏节点（含 `checked/selected/focused` 控件状态）和 `snapshotId`；已知目标时加 `--match '<关键词|viewId片段>'`。节点不足或需视觉定位时用 `observe <device_id> --som /tmp/som.jpg` 生成 Set-of-Marks 编号框截图。
+4. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
+5. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
 6. 遇到登录密码、短信验证码、图形验证、人脸/指纹、扫码或支付时，执行 `handoff-to-main <device_id>` 把 App 移回主屏请用户接管。
-7. 任务完成后调用 `release-display <device_id>` 及时销毁后台虚拟屏并还原静音（即使未显式调用，空闲 3 分钟也会自动销毁）。
+7. 任务完成后调用 `release-display <device_id>` 及时销毁当前槽位后台虚拟屏并还原静音（即使未显式调用，空闲 3 分钟也会自动销毁）。
 
 页面变化后不得复用旧坐标或旧 `snapshotId`。收到 `stale_ref` 时重新观察，不要原样重试。同一页面连续两次观察无实质变化时不要空观察，应基于已有依据走下一步，或说明缺失节点请用户接管。默认使用 `--no-screenshot`，仅在节点不足时带截图观察一次。
 

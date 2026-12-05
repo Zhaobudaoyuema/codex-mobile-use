@@ -8,6 +8,7 @@ object ActionType {
     const val DEVICE_STATUS = "device.status"
     const val DEVICE_APPS = "device.apps"
     const val APP_LAUNCH = "app.launch"
+    const val APP_OPEN_URL = "app.open_url"
     const val APP_TAKE_FROM_MAIN = "app.take_from_main"
     const val APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
     const val DISPLAY_RELEASE = "display.release"
@@ -26,7 +27,7 @@ object ActionType {
     const val UI_BATCH = "ui.batch"
 
     val ALL = setOf(
-        DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
+        DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
         DISPLAY_RELEASE, UI_OBSERVE, UI_TAP, UI_SWIPE, UI_INPUT,
         UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
         UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,

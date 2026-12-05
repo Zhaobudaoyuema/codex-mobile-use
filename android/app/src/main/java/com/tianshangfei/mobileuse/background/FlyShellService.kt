@@ -193,6 +193,37 @@ class FlyShellService(
         START_ROUTE_UNVERIFIED
     }
 
+    override fun openUrl(displayId: Int, url: String, packageName: String?): Int = synchronized(launchLock) {
+        if (!ownDisplay(displayId)) return START_DISPLAY_INVALID
+        if (url.isBlank() || url.length > 2048) return START_ERROR
+        val pkg = packageName?.trim().orEmpty()
+        if (pkg.isNotEmpty()) {
+            when (visibleOnMainScreen(pkg)) {
+                BackgroundPolicy.MAIN_VISIBLE -> return START_IN_USE_ON_MAIN
+                BackgroundPolicy.MAIN_UNKNOWN -> return START_MAIN_UNKNOWN
+            }
+            audioMute.muteIfEligible(pkg, BackgroundPolicy.MAIN_CLEAR)
+        }
+        val cmd = mutableListOf(
+            "am", "start",
+            "--display", displayId.toString(),
+            "-a", Intent.ACTION_VIEW,
+            "-d", url,
+        )
+        if (pkg.isNotEmpty()) {
+            cmd.add("-p")
+            cmd.add(pkg)
+        }
+        val ok = runCommandSuccess(*cmd.toTypedArray())
+        if (!ok) {
+            if (pkg.isNotEmpty()) audioMute.unmutePackage(pkg)
+            return START_ERROR
+        }
+        SystemClock.sleep(300L)
+        syncDisplayOrientation(displayId)
+        START_OK
+    }
+
     /** 0=主屏无可见同包任务，1=可见，-1=无法确认；调用方必须把 -1 当拒绝。 */
     override fun visibleOnMainScreen(packageName: String): Int = try {
         val visibleField = TASK_INFO.getField("isVisible")

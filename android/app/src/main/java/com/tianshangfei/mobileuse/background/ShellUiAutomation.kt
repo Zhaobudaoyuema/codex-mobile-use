@@ -61,6 +61,10 @@ internal object ShellUiAutomation {
                 node.put("clickable", info.isClickable)
                 node.put("scrollable", info.isScrollable)
                 node.put("editable", info.isEditable)
+                node.put("checkable", info.isCheckable)
+                node.put("checked", info.isChecked)
+                node.put("selected", info.isSelected)
+                node.put("focused", info.isFocused)
 
                 val rect = Rect()
                 info.getBoundsInScreen(rect)

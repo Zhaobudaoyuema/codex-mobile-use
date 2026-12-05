@@ -35,6 +35,10 @@ object ActionValidator {
                 val packageName = action.optString("packageName", "")
                 if (packageName.isBlank() || packageName.length > 255) ErrorCode.INVALID_ACTION else null
             }
+            ActionType.APP_OPEN_URL -> {
+                val url = action.optString("url", "")
+                if (url.isBlank() || url.length > 2048 || !url.contains("://")) ErrorCode.INVALID_ACTION else null
+            }
             ActionType.APP_HANDOFF_TO_MAIN -> {
                 if (action.has("packageName") && action.opt("packageName") !is String) {
                     ErrorCode.INVALID_ACTION

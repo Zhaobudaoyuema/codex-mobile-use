@@ -128,6 +128,8 @@ def dispatch(args):
         timeout=args.timeout + 10,
         token=operator_token(),
     )
+    if args.command_name == "observe" and getattr(args, "som", None):
+        body = _render_som_overlay(body, args.som)
     if args.command_name in {"observe", "batch"} and (args.compact or args.match):
         body = _compact_observation(body, args.match)
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
@@ -179,9 +181,12 @@ def _compact_observation(body, match=None):
                 key: node[key]
                 for key in (
                     "text", "contentDescription", "hint", "viewId", "className", "bounds",
-                    "clickable", "editable", "scrollable", "enabled", "checked", "selected",
+                    "clickable", "editable", "scrollable", "enabled", "checkable", "checked", "selected", "focused",
                 )
-                if key in node and node[key] not in (None, "", False)
+                if key in node and (
+                    key in ("checked", "selected", "focused") and node.get("checkable") is True
+                    or node[key] not in (None, "", False)
+                )
             }
         )
 
@@ -203,8 +208,72 @@ def _walk_nodes(value):
             yield from _walk_nodes(item)
 
 
+def _render_som_overlay(body, output_path):
+    """Draw Set-of-Marks numbered boxes ([1], [2], ...) over interactive UI nodes on the screenshot."""
+    result = body.get("result")
+    if not isinstance(result, dict):
+        return body
+    sc = result.get("screenshot")
+    b64 = sc.get("base64") if isinstance(sc, dict) else None
+    if not b64:
+        return body
+    interactive = []
+    seen_centers = set()
+    for node in _walk_nodes(result.get("nodes") or []):
+        if not (node.get("clickable") or node.get("editable") or node.get("checkable")):
+            continue
+        b = node.get("bounds")
+        if not isinstance(b, dict):
+            continue
+        x1, y1, x2, y2 = b.get("x1", 0), b.get("y1", 0), b.get("x2", 0), b.get("y2", 0)
+        if x2 <= x1 + 8 or y2 <= y1 + 8:
+            continue
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        bucket = (cx // 16, cy // 16)
+        if bucket in seen_centers:
+            continue
+        seen_centers.add(bucket)
+        label = (node.get("text") or node.get("contentDescription") or node.get("viewId") or "").strip()
+        interactive.append({
+            "id": len(interactive) + 1,
+            "x": cx,
+            "y": cy,
+            "bounds": b,
+            "label": label[:48],
+            "checked": node.get("checked") if node.get("checkable") else None,
+        })
+        if len(interactive) >= 60:
+            break
+    try:
+        import base64
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+
+        img = Image.open(BytesIO(base64.b64decode(b64))).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        for item in interactive:
+            b = item["bounds"]
+            x1, y1, x2, y2 = b["x1"], b["y1"], b["x2"], b["y2"]
+            draw.rectangle([x1, y1, x2, y2], outline=(229, 57, 53), width=3)
+            tag = str(item["id"])
+            tw = max(24, len(tag) * 14 + 10)
+            draw.rectangle([x1, max(0, y1 - 24), x1 + tw, max(24, y1)], fill=(229, 57, 53))
+            draw.text((x1 + 5, max(2, y1 - 21)), tag, fill=(255, 255, 255))
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        img.save(output_path, quality=85)
+        result["somPath"] = str(output_path)
+    except Exception as exc:
+        result["somError"] = str(exc)
+    result["somElements"] = [
+        {k: v for k, v in item.items() if k != "bounds" and v is not None}
+        for item in interactive
+    ]
+    result.pop("screenshot", None)
+    return body
+
+
 _DISPLAY_SCOPED_COMMANDS = {
-    "observe", "launch", "tap", "swipe", "long-press", "input", "back", "batch",
+    "observe", "launch", "open-url", "tap", "swipe", "long-press", "input", "back", "batch",
     "home", "recents", "notifications", "quick-settings",
     "clipboard-set", "clipboard-clear",
 }
@@ -233,6 +302,11 @@ def _build_action_fields(args):
         return "device.apps", {"timeout": args.timeout}
     if args.command_name == "launch":
         return "app.launch", {"timeout": args.timeout, "packageName": args.package_name}
+    if args.command_name == "open-url":
+        fields = {"timeout": args.timeout, "url": args.url}
+        if args.package_name:
+            fields["packageName"] = args.package_name
+        return "app.open_url", fields
     if args.command_name == "take-from-main":
         return "app.take_from_main", {"timeout": args.timeout}
     if args.command_name == "handoff-to-main":
@@ -329,6 +403,7 @@ def build_parser():
     observe.add_argument("--no-screenshot", action="store_true", help="return node tree only")
     observe.add_argument("--compact", action="store_true", help="flatten useful nodes and omit screenshot data")
     observe.add_argument("--match", default=None, help="compact nodes matching this case-insensitive regex")
+    observe.add_argument("--som", default=None, help="save Set-of-Marks numbered screenshot to this path and return somElements map")
     add_display_flags(observe)
 
     apps = sub.add_parser("apps", help="list installed and launchable apps")
@@ -340,6 +415,13 @@ def build_parser():
     launch.add_argument("package_name")
     launch.add_argument("--timeout", type=float, default=10)
     add_display_flags(launch)
+
+    open_url = sub.add_parser("open-url", help="open a URL or app DeepLink scheme directly on the background virtual display")
+    open_url.add_argument("target_id")
+    open_url.add_argument("url")
+    open_url.add_argument("--package-name", default=None, help="optional target package name")
+    open_url.add_argument("--timeout", type=float, default=10)
+    add_display_flags(open_url)
 
     take = sub.add_parser("take-from-main", help="move user's topmost main-screen app into the background virtual display")
     take.add_argument("target_id")
@@ -439,7 +521,7 @@ def main():
     if args.command_name == "status":
         return device_status(args)
     if args.command_name in {
-        "device-status", "apps", "launch", "take-from-main", "handoff-to-main", "release-display",
+        "device-status", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
         "observe", "tap", "swipe", "long-press", "input", "batch",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",

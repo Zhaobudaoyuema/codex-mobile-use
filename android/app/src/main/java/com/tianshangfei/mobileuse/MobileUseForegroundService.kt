@@ -310,6 +310,12 @@ class MobileUseForegroundService : Service() {
                 } else {
                     when (type) {
                         ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""), target.slot)
+                        ActionType.APP_OPEN_URL -> handleBackgroundOpenUrl(
+                            action,
+                            action.optString("url", ""),
+                            action.optString("packageName", ""),
+                            target.slot,
+                        )
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
                         ActionType.UI_BATCH -> handleBackgroundBatch(action, target.slot)
                         else -> handleBackgroundMutating(action, type, target.slot)
@@ -536,6 +542,70 @@ class MobileUseForegroundService : Service() {
         }
     }
 
+    private fun handleBackgroundOpenUrl(
+        action: JSONObject,
+        url: String,
+        packageName: String,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
+        val pkg = packageName.trim()
+        if (pkg.isNotEmpty() && !allowlist.isAllowed(pkg)) {
+            return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $pkg")
+        }
+        backgroundRejection(action, ActionType.APP_OPEN_URL, requireDisplay = false)?.let { return it }
+        if (pkg.isNotEmpty()) {
+            backgroundDisplay.findConflictingSlot(pkg, slotKey) { id -> currentPackageOn(id) }?.let { conflict ->
+                return errorResult(
+                    action,
+                    ErrorCode.APP_BUSY_ON_OTHER_DISPLAY,
+                    "package $pkg is already running on displaySlot=${conflict.key}",
+                )
+            }
+        }
+        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
+        slot.lock.lock()
+        try {
+            val displayId = try {
+                slot.display.ensureDisplay()
+            } catch (_: Throwable) {
+                return errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "trusted virtual display creation failed")
+            }
+            touchSlotActivity(slot)
+            val shell = helperHub.shellOrNull()
+                ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
+            val code = runCatching { shell.openUrl(displayId, url, pkg.ifEmpty { null }) }
+                .getOrDefault(FlyShellService.START_ERROR)
+            return when (code) {
+                FlyShellService.START_OK -> {
+                    val livePkg = currentPackageOn(displayId) ?: pkg.ifEmpty { null }
+                    if (livePkg != null) slot.lastPackage = livePkg
+                    snapshots.clear(slotTarget(slot.key))
+                    touchSlotActivity(slot)
+                    backgroundDisplay.focusSlot(slot.key)
+                    showPreviewIfEnabled("直达：${livePkg ?: url.substringBefore("://")}")
+                    updateNotification()
+                    okResult().put(
+                        "result",
+                        JSONObject()
+                            .put("changed", true)
+                            .put("url", url)
+                            .put("packageName", livePkg ?: JSONObject.NULL)
+                            .put("display", DisplayMode.BACKGROUND.wireValue)
+                            .put("displaySlot", slot.key)
+                            .put("displayId", displayId),
+                    )
+                }
+                FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
+                    action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
+                )
+                else -> errorResult(action, ErrorCode.EXEC_FAILED, "failed to open url on background display")
+            }
+        } finally {
+            slot.lock.unlock()
+        }
+    }
+
     private fun handleTakeFromMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
         backgroundRejection(action, ActionType.APP_TAKE_FROM_MAIN, requireDisplay = false)?.let { return it }
         val slot = backgroundDisplay.getOrCreateSlot(slotKey)
@@ -728,6 +798,12 @@ class MobileUseForegroundService : Service() {
                         val pkg = step.optString("packageName", "")
                         val launchRes = handleBackgroundLaunch(action, pkg, slotKey)
                         launchRes.optString("status") == "ok"
+                    }
+                    ActionType.APP_OPEN_URL -> {
+                        val url = step.optString("url", "")
+                        val pkg = step.optString("packageName", "")
+                        val openRes = handleBackgroundOpenUrl(action, url, pkg, slotKey)
+                        openRes.optString("status") == "ok"
                     }
                     ActionType.UI_TAP -> {
                         if (step.has("x") && step.has("y")) {

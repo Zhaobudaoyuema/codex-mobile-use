@@ -1,0 +1,24 @@
+name: Check mobile OTA
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/mobile-ota-*.yml
+      - deploy/ota/**
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/mobile-ota-*.yml
+      - deploy/ota/**
+
+permissions:
+  contents: read
+
+jobs:
+  receiver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check receiver without deployment or production credentials
+        run: python3 -m unittest discover -s deploy/ota -v

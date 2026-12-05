@@ -1,8 +1,8 @@
 /*
- * 虚拟屏与显示路由思路改编自 Mika (https://github.com/wangzan101/Mika)，Mika ebb0e44。
+ * 虚拟屏与显示路由思路改编自 Mika (https://github.com/wangzan101/Mika)。
  * Copyright 2026 wangzan101
  * Licensed under the Apache License, Version 2.0.
- * 本文件由天上飞裁剪并修改，仅含小型显示接口，不含 Mika Agent、任意命令、解锁或剪贴板能力。
+ * 本文件由天上飞裁剪并扩展为纯后台虚拟屏执行底座（不依赖无障碍服务、不暴露任意命令）。
  */
 package com.nami.mobileuse.background
 
@@ -11,6 +11,7 @@ import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Binder
@@ -20,15 +21,20 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Display
 import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import com.nami.mobileuse.core.BackgroundPolicy
+import com.nami.mobileuse.core.DisplayOrientationPolicy
 import com.nami.mobileuse.core.LaunchRoutePolicy
 import com.nami.mobileuse.core.TrustedVirtualDisplayFlags
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 import kotlin.system.exitProcess
 
-/** 常驻于 ADB shell(uid 2000)进程的最小虚拟屏服务。 */
+/** 常驻于 ADB shell (uid 2000) 进程的纯后台虚拟屏服务。 */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
 class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
     private val context: Context = ShellContext.create()
@@ -37,9 +43,14 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
     private val displays = HashMap<Int, VirtualDisplay>()
     private val launchLock = Any()
     private val myUser = allowedUid / PER_USER_RANGE
+    private val audioMute = AudioMuteController(context, myUser).apply { restoreStaleOnStartup() }
     private val taskManager: Any by lazy {
         Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
     }
+
+    @Volatile
+    var explicitShutdown: Boolean = false
+        private set
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         if (Build.VERSION.SDK_INT < 34 || width <= 0 || height <= 0 || dpi <= 0) return -1
@@ -55,8 +66,9 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
             )
             display = created
             val id = created.display.displayId
-            // 输入法必须留在目标屏；配置失败就销毁屏，不尝试主屏或非可信屏降级。
+            // 输入法留在目标屏；强制全屏窗口模式避免部分 ROM 默认给新屏 freeform 小窗。
             setImePolicyLocal(id)
+            setFullscreenWindowingMode(id)
             synchronized(displays) { displays[id] = created }
             id
         } catch (_: Throwable) {
@@ -67,11 +79,15 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
 
     override fun releaseDisplay(displayId: Int) {
         synchronized(displays) { displays.remove(displayId) }?.release()
+        if (synchronized(displays) { displays.isEmpty() }) {
+            audioMute.restoreAll()
+        }
     }
 
     override fun launchApp(displayId: Int, packageName: String): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_DISPLAY_INVALID
-        when (visibleOnMainScreen(packageName)) {
+        val mainVis = visibleOnMainScreen(packageName)
+        when (mainVis) {
             BackgroundPolicy.MAIN_VISIBLE -> return START_IN_USE_ON_MAIN
             BackgroundPolicy.MAIN_UNKNOWN -> return START_MAIN_UNKNOWN
         }
@@ -85,6 +101,10 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
         } catch (_: Throwable) {
             null
         } ?: return START_NOT_FOUND
+
+        // 启动前即静音，避免开屏广告或视频声打扰主屏用户；启动失败时还原。
+        audioMute.muteIfEligible(packageName, mainVis)
+
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         val started = try {
@@ -108,36 +128,36 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
             ) as Int
             result >= 0
         } catch (_: Throwable) {
-            val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
-            runCatching {
-                val process = ProcessBuilder("am", "start", "--display", displayId.toString(), "-n", component)
-                    .redirectErrorStream(true).start()
-                if (process.waitFor(START_COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                    process.exitValue() == 0
-                } else {
-                    process.destroyForcibly()
-                    false
-                }
-            }.getOrDefault(false)
+            val component = intent.component?.flattenToShortString() ?: run {
+                audioMute.unmutePackage(packageName)
+                return START_NOT_FOUND
+            }
+            runCommandSuccess("am", "start", "--display", displayId.toString(), "-n", component)
         }
-        if (!started) return START_ERROR
+        if (!started) {
+            audioMute.unmutePackage(packageName)
+            return START_ERROR
+        }
 
-        // 启动是异步的：短暂等待任务出现，并核实没有新建或移动到其它屏的同包任务。
         repeat(ROUTE_VERIFY_ATTEMPTS) {
             val after = try {
                 taskRoutes(packageName)
             } catch (_: Throwable) {
+                audioMute.unmutePackage(packageName)
                 return START_ROUTE_UNVERIFIED
             }
-            if (LaunchRoutePolicy.verified(before, after, displayId)) return START_OK
+            if (LaunchRoutePolicy.verified(before, after, displayId)) {
+                syncDisplayOrientation(displayId)
+                return START_OK
+            }
             SystemClock.sleep(ROUTE_VERIFY_INTERVAL_MS)
         }
+        audioMute.unmutePackage(packageName)
         START_ROUTE_UNVERIFIED
     }
 
     /** 0=主屏无可见同包任务，1=可见，-1=无法确认；调用方必须把 -1 当拒绝。 */
     override fun visibleOnMainScreen(packageName: String): Int = try {
-        // 不用“第一个任务”猜测可见性，否则分屏可见 App 会被漏掉。
         val visibleField = TASK_INFO.getField("isVisible")
         val inUse = tasksOn(Display.DEFAULT_DISPLAY).any { task ->
             sameApp(task, packageName) && visibleField.getBoolean(task)
@@ -156,17 +176,204 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
         val up = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0).apply {
             source = InputDevice.SOURCE_KEYBOARD
         }
-        if (!inject(down, displayId)) return false
-        return inject(up, displayId)
+        return injectEvent(down, displayId) && injectEvent(up, displayId)
+    }
+
+    override fun injectTap(displayId: Int, x: Float, y: Float): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
+        val okDown = injectEvent(down, displayId)
+        down.recycle()
+        if (!okDown) return false
+        SystemClock.sleep(TAP_DURATION_MS)
+        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+        val okUp = injectEvent(up, displayId)
+        up.recycle()
+        return okUp
+    }
+
+    override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val clamped = durationMs.coerceIn(500L, 2000L)
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
+        val okDown = injectEvent(down, displayId)
+        down.recycle()
+        if (!okDown) return false
+        SystemClock.sleep(clamped)
+        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+        val okUp = injectEvent(up, displayId)
+        up.recycle()
+        return okUp
+    }
+
+    override fun injectSwipe(
+        displayId: Int,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long,
+    ): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val clamped = durationMs.coerceIn(50L, 5000L)
+        val steps = max(2, (clamped / SWIPE_STEP_MS).toInt())
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY)
+        val okDown = injectEvent(down, displayId)
+        down.recycle()
+        if (!okDown) return false
+
+        for (i in 1..steps) {
+            val targetTime = downTime + (clamped * i) / steps
+            val wait = targetTime - SystemClock.uptimeMillis()
+            if (wait > 0) SystemClock.sleep(wait)
+            val fraction = i.toFloat() / steps.toFloat()
+            val curX = startX + (endX - startX) * fraction
+            val curY = startY + (endY - startY) * fraction
+            val move = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY)
+            val okMove = injectEvent(move, displayId)
+            move.recycle()
+            if (!okMove) return false
+        }
+
+        val up = obtainTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, endX, endY)
+        val okUp = injectEvent(up, displayId)
+        up.recycle()
+        return okUp
+    }
+
+    override fun observeDisplay(displayId: Int): String? {
+        if (!ownDisplay(displayId)) return null
+        // 若已静音的应用被用户切回主屏，立即还回声音；虚拟屏新出现的应用及时静音。
+        audioMute.releaseAnyVisibleOnMain { pkg -> visibleOnMainScreen(pkg) == BackgroundPolicy.MAIN_VISIBLE }
+        syncDisplayOrientation(displayId)
+        val observed = ShellUiAutomation.observeDisplay(displayId) ?: return null
+        val pkg = observed.optString("package", "")
+        if (pkg.isNotBlank()) {
+            audioMute.muteIfEligible(pkg, visibleOnMainScreen(pkg))
+        }
+        return observed.toString()
+    }
+
+    override fun inputText(displayId: Int, text: String): Int {
+        if (!ownDisplay(displayId)) return ShellUiAutomation.INPUT_UNKNOWN
+        val direct = ShellUiAutomation.inputText(displayId, text)
+        if (direct == ShellUiAutomation.INPUT_VERIFIED) return direct
+        // 兜底：若目标输入框不支持 ACTION_SET_TEXT 且文本为可映射键盘字符，按 displayId 注入按键（绝不碰主屏输入法/剪贴板）。
+        if (text.isNotEmpty() && injectAsciiTextOnDisplay(displayId, text)) {
+            return ShellUiAutomation.INPUT_VERIFIED
+        }
+        return direct
+    }
+
+    override fun currentPackageOnDisplay(displayId: Int): String? {
+        if (!ownDisplay(displayId)) return null
+        return runCatching {
+            val top = tasksOn(displayId).firstOrNull() ?: return@runCatching null
+            taskPackageName(top)
+        }.getOrNull()
+    }
+
+    override fun getDisplayRotation(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return Surface.ROTATION_0
+        return runCatching {
+            displayManager.getDisplay(displayId)?.rotation ?: Surface.ROTATION_0
+        }.getOrDefault(Surface.ROTATION_0)
+    }
+
+    override fun syncDisplayOrientation(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return Surface.ROTATION_0
+        val current = getDisplayRotation(displayId)
+        val desired = runCatching {
+            val top = tasksOn(displayId).firstOrNull() ?: return@runCatching null
+            val requestedOrientation = readTaskRequestedOrientation(top)
+            val bounds = readLetterboxBounds(top)
+            DisplayOrientationPolicy.desiredRotation(
+                currentRotation = current,
+                requestedOrientation = requestedOrientation,
+                appBoundsWidth = bounds?.width() ?: 0,
+                appBoundsHeight = bounds?.height() ?: 0,
+            )
+        }.getOrNull() ?: return current
+
+        if (freezeVirtualDisplayRotation(displayId, desired)) return desired
+        return current
+    }
+
+    override fun takeFromMainScreen(targetDisplayId: Int, outPackage: Array<String>?): Int = synchronized(launchLock) {
+        if (!ownDisplay(targetDisplayId)) return START_DISPLAY_INVALID
+        val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+            ?: return START_MAIN_UNKNOWN
+        val candidate = runCatching {
+            tasksOn(Display.DEFAULT_DISPLAY).firstOrNull { task ->
+                val vis = runCatching { visibleField.getBoolean(task) }.getOrDefault(false)
+                val pkg = taskPackageName(task)
+                vis && !pkg.isNullOrBlank() && pkg !in MAIN_SKIP_PACKAGES
+            }
+        }.getOrNull() ?: return START_NOT_FOUND
+
+        val taskId = runCatching { TASK_INFO.getField("taskId").getInt(candidate) }.getOrDefault(-1)
+        val pkg = taskPackageName(candidate) ?: return START_NOT_FOUND
+        if (taskId < 0) return START_ERROR
+
+        val moved = moveTaskToDisplay(taskId, targetDisplayId)
+        if (!moved) return START_ERROR
+
+        repeat(ROUTE_VERIFY_ATTEMPTS) {
+            val arrived = runCatching {
+                tasksOn(targetDisplayId).any { TASK_INFO.getField("taskId").getInt(it) == taskId }
+            }.getOrDefault(false)
+            if (arrived) {
+                audioMute.muteIfEligible(pkg, visibleOnMainScreen(pkg))
+                syncDisplayOrientation(targetDisplayId)
+                if (outPackage != null && outPackage.isNotEmpty()) outPackage[0] = pkg
+                return START_OK
+            }
+            SystemClock.sleep(ROUTE_VERIFY_INTERVAL_MS)
+        }
+        START_ROUTE_UNVERIFIED
+    }
+
+    override fun handoffToMainScreen(sourceDisplayId: Int, packageName: String?): Int = synchronized(launchLock) {
+        if (!ownDisplay(sourceDisplayId)) return START_DISPLAY_INVALID
+        val targetTask = runCatching {
+            val tasks = tasksOn(sourceDisplayId)
+            if (!packageName.isNullOrBlank()) {
+                tasks.firstOrNull { sameApp(it, packageName) }
+            } else {
+                tasks.firstOrNull()
+            }
+        }.getOrNull() ?: return START_NOT_FOUND
+
+        val taskId = runCatching { TASK_INFO.getField("taskId").getInt(targetTask) }.getOrDefault(-1)
+        val pkg = taskPackageName(targetTask)
+        if (taskId < 0) return START_ERROR
+
+        // 移回主屏前先还原声音，确保用户拿到 App 时声音正常。
+        if (!pkg.isNullOrBlank()) audioMute.unmutePackage(pkg)
+        return if (moveTaskToDisplay(taskId, Display.DEFAULT_DISPLAY)) START_OK else START_ERROR
+    }
+
+    override fun setAudioMuteEnabled(enabled: Boolean) {
+        audioMute.enabled = enabled
+        if (!enabled) audioMute.restoreAll()
+    }
+
+    override fun restoreAllMutedAudio() {
+        audioMute.restoreAll()
     }
 
     override fun identity(): IntArray = intArrayOf(Process.myUid(), Process.myPid())
 
     override fun releaseAll() {
         synchronized(displays) { displays.values.toList().also { displays.clear() } }.forEach { it.release() }
+        audioMute.restoreAll()
     }
 
     override fun shutdown() {
+        explicitShutdown = true
         releaseAll()
         exitProcess(0)
     }
@@ -187,6 +394,10 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
             (TASK_INFO.getField(field).get(task) as? ComponentName)?.packageName == packageName
         }
     }
+
+    private fun taskPackageName(task: Any): String? =
+        (TASK_INFO.getField("topActivity").get(task) as? ComponentName)?.packageName
+            ?: (TASK_INFO.getField("baseActivity").get(task) as? ComponentName)?.packageName
 
     private fun taskRoutes(packageName: String): List<LaunchRoutePolicy.TaskRoute> {
         val idField = TASK_INFO.getField("taskId")
@@ -215,22 +426,102 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
         return tasks.filter { displayField.getInt(it) == displayId }
     }
 
-    private fun inject(event: KeyEvent, displayId: Int): Boolean = try {
-        event.javaClass.getMethod("setDisplayId", Int::class.java).invoke(event, displayId)
+    private fun moveTaskToDisplay(taskId: Int, targetDisplayId: Int): Boolean {
+        val movedViaAtm = runCatching {
+            val method = taskManager.javaClass.methods.firstOrNull {
+                it.name == "moveRootTaskToDisplay" && it.parameterTypes.size == 2
+            } ?: return@runCatching false
+            method.invoke(taskManager, taskId, targetDisplayId)
+            true
+        }.getOrDefault(false)
+        if (movedViaAtm) return true
+        return runCommandSuccess("am", "display", "move-stack", taskId.toString(), targetDisplayId.toString())
+    }
+
+    private fun obtainTouchEvent(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float): MotionEvent {
+        return MotionEvent.obtain(downTime, eventTime, action, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+    }
+
+    private fun injectEvent(event: InputEvent, displayId: Int): Boolean = try {
+        event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
         val managerClass = Class.forName("android.hardware.input.InputManager")
         val manager = managerClass.getMethod("getInstance").invoke(null)!!
-        managerClass.getMethod("injectInputEvent", android.view.InputEvent::class.java, Int::class.java)
+        managerClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
             .invoke(manager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
     } catch (_: Throwable) {
         false
     }
 
+    private fun injectAsciiTextOnDisplay(displayId: Int, text: String): Boolean {
+        if (text.any { it.code < 0x20 || it.code > 0x7E }) return false
+        val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = kcm.getEvents(text.toCharArray()) ?: return false
+        for (ev in events) {
+            if (!injectEvent(ev, displayId)) return false
+        }
+        return true
+    }
+
     private fun setImePolicyLocal(displayId: Int) {
         val service = Class.forName("android.view.WindowManagerGlobal")
             .getMethod("getWindowManagerService").invoke(null)!!
-        service.javaClass.getMethod("setDisplayImePolicy", Int::class.java, Int::class.java)
+        service.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
             .invoke(service, displayId, IME_POLICY_LOCAL)
     }
+
+    private fun setFullscreenWindowingMode(displayId: Int) {
+        val ok = runCatching {
+            val service = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)!!
+            val method = service.javaClass.methods.firstOrNull {
+                it.name == "setWindowingMode" && it.parameterTypes.size == 2
+            } ?: return@runCatching false
+            method.invoke(service, displayId, WINDOWING_MODE_FULLSCREEN)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            runCommandSuccess("wm", "set-display-windowing-mode", displayId.toString(), "fullscreen")
+        }
+    }
+
+    private fun freezeVirtualDisplayRotation(displayId: Int, rotation: Int): Boolean {
+        if (displayId == Display.DEFAULT_DISPLAY) return false
+        val ok = runCatching {
+            val service = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)!!
+            val method = service.javaClass.methods.firstOrNull {
+                it.name == "freezeDisplayRotation" && it.parameterTypes.size == 2
+            } ?: return@runCatching false
+            method.invoke(service, displayId, rotation)
+            true
+        }.getOrDefault(false)
+        if (ok) return true
+        return runCommandSuccess("wm", "user-rotation", "-d", displayId.toString(), "lock", rotation.toString())
+    }
+
+    private fun readTaskRequestedOrientation(task: Any): Int = runCatching {
+        val topActivityInfo = TASK_INFO.getField("topActivityInfo").get(task) ?: return@runCatching -1
+        topActivityInfo.javaClass.getField("screenOrientation").getInt(topActivityInfo)
+    }.getOrDefault(-1)
+
+    private fun readLetterboxBounds(task: Any): Rect? = runCatching {
+        val field = TASK_INFO.fields.firstOrNull { it.name == "appCompatTaskInfo" } ?: return@runCatching null
+        val compat = field.get(task) ?: return@runCatching null
+        val rectMethod = compat.javaClass.methods.firstOrNull { it.name == "getTopActivityLetterboxBounds" }
+        rectMethod?.invoke(compat) as? Rect
+    }.getOrNull()
+
+    private fun runCommandSuccess(vararg args: String): Boolean = runCatching {
+        val process = ProcessBuilder(*args).redirectErrorStream(true).start()
+        if (process.waitFor(START_COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            process.exitValue() == 0
+        } else {
+            process.destroyForcibly()
+            false
+        }
+    }.getOrDefault(false)
 
     companion object {
         const val START_OK = 0
@@ -246,8 +537,19 @@ class NamiShellService(private val allowedUid: Int) : INamiShell.Stub() {
         private const val START_COMMAND_TIMEOUT_SECONDS = 10L
         private const val ROUTE_VERIFY_ATTEMPTS = 20
         private const val ROUTE_VERIFY_INTERVAL_MS = 100L
+        private const val TAP_DURATION_MS = 45L
+        private const val SWIPE_STEP_MS = 14L
         private const val INJECT_MODE_WAIT_FOR_RESULT = 2
         private const val IME_POLICY_LOCAL = 0
+        private const val WINDOWING_MODE_FULLSCREEN = 1
         private val TASK_INFO: Class<*> by lazy { Class.forName("android.app.TaskInfo") }
+        private val MAIN_SKIP_PACKAGES = setOf(
+            "com.nami.mobileuse",
+            "com.android.systemui",
+            "com.miui.home",
+            "com.android.launcher",
+            "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+        )
     }
 }

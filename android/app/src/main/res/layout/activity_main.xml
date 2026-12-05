@@ -55,70 +55,128 @@
             android:id="@+id/setup_title"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="25dp"
+            android:layout_marginTop="24dp"
             android:fontFamily="sans-serif-rounded"
             android:text="@string/setup_title_pending"
             android:textColor="@color/text_primary"
-            android:textSize="31sp"
+            android:textSize="28sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/relay_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="7dp"
+            android:layout_marginTop="6dp"
             android:text="@string/checking_relay"
             android:textColor="@color/text_secondary"
-            android:textSize="15sp" />
+            android:textSize="14sp" />
 
         <Button
             android:id="@+id/reauthorize_relay"
             style="@style/PrimaryButton"
             android:layout_width="wrap_content"
             android:layout_height="44dp"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             android:text="@string/reauthorize"
             android:visibility="gone" />
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="84dp"
-            android:layout_marginTop="30dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:background="@drawable/bg_device_code"
+            android:orientation="vertical"
+            android:padding="16dp">
 
-            <LinearLayout
-                android:layout_width="0dp"
+            <TextView
+                style="@style/StepTitle"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
+                android:text="@string/background_title" />
 
-                <TextView
-                    style="@style/StepTitle"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/accessibility_title" />
-
-                <TextView
-                    android:id="@+id/accessibility_permission_status"
-                    style="@style/StepCaption"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/checking" />
-            </LinearLayout>
+            <TextView
+                android:id="@+id/background_status"
+                style="@style/StepCaption"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/background_helper_needed" />
 
             <Button
-                android:id="@+id/open_accessibility"
+                android:id="@+id/open_wireless_debug_settings"
                 style="@style/PrimaryButton"
-                android:layout_width="112dp"
+                android:layout_width="match_parent"
                 android:layout_height="44dp"
-                android:text="@string/open_accessibility" />
+                android:layout_marginTop="12dp"
+                android:text="@string/wireless_debug_settings" />
+
+            <Button
+                android:id="@+id/step_aside_toggle"
+                style="@style/SecondaryButton"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:text="@string/step_aside" />
+
+            <Button
+                android:id="@+id/release_display_now"
+                style="@style/TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginTop="4dp"
+                android:text="@string/release_display_now"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_device_code"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <Switch
+                android:id="@+id/switch_floating_preview"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="后台运行悬浮预览小窗"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/overlay_permission_status"
+                style="@style/StepCaption"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:text="@string/checking" />
+
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_audio_mute"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="后台 App 自动静音（结束/主屏打开自动还原）"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
+
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_keep_alive"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="防误划后台保活（主动暂停让开时不自启）"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="64dp"
-            android:layout_marginTop="25dp"
+            android:layout_marginTop="16dp"
             android:background="@drawable/bg_device_code"
             android:gravity="center_vertical"
             android:orientation="horizontal"
@@ -160,7 +218,7 @@
             style="@style/DisclosureButton"
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="14dp"
             android:text="@string/why_permissions" />
 
         <LinearLayout
@@ -178,7 +236,7 @@
                 style="@style/DetailText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/accessibility_description_short" />
+                android:text="@string/background_permission_description" />
 
             <TextView
                 style="@style/DetailText"
@@ -193,13 +251,6 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="7dp"
                 android:text="@string/not_needed_permissions" />
-
-            <TextView
-                style="@style/DetailText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="7dp"
-                android:text="@string/background_permission_description" />
         </LinearLayout>
 
         <Button
@@ -269,6 +320,41 @@
                         style="@style/StepTitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:text="@string/autostart_title" />
+
+                    <TextView
+                        style="@style/StepCaption"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/autostart_caption" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/open_app_details"
+                    style="@style/TextButton"
+                    android:layout_width="76dp"
+                    android:layout_height="44dp"
+                    android:text="@string/go_set" />
+            </LinearLayout>
+
+            <View style="@style/Divider" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/StepTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
                         android:text="@string/install_title" />
 
                     <TextView
@@ -289,70 +375,18 @@
 
             <View style="@style/Divider" />
 
-            <TextView
-                android:id="@+id/foreground_package"
-                style="@style/StepCaption"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/foreground_empty" />
-
             <Button
                 android:id="@+id/relay_toggle"
                 style="@style/TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="44dp"
                 android:text="@string/pause_connection" />
-
         </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:background="@drawable/bg_device_code"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                style="@style/StepTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/background_title" />
-
-            <TextView
-                android:id="@+id/background_status"
-                style="@style/StepCaption"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/background_disabled" />
-
-            <Button
-                android:id="@+id/background_toggle"
-                style="@style/TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:text="@string/enable_background" />
-
-            <Button
-                android:id="@+id/open_wireless_debug_settings"
-                style="@style/SecondaryButton"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="6dp"
-                android:text="@string/wireless_debug_settings" />
-        </LinearLayout>
-
-        <Button
-            android:id="@+id/open_sms_settings"
-            style="@style/PrimaryButton"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="全局短信同步（测试版）" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="48dp"
+            android:layout_marginTop="12dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 

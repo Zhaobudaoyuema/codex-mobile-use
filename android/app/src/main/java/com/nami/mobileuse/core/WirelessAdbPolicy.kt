@@ -12,10 +12,11 @@ object WirelessAdbPolicy {
         val autoConnectEnabled: Boolean,
         val paired: Boolean,
         val relayEnabled: Boolean,
-        val accessibilityReady: Boolean,
+        val serviceReady: Boolean,
+        val paused: Boolean = false,
     ) {
         val allowed: Boolean
-            get() = backgroundEnabled && autoConnectEnabled && paired && relayEnabled && accessibilityReady
+            get() = !paused && backgroundEnabled && autoConnectEnabled && paired && relayEnabled && serviceReady
     }
 
     fun port(raw: String): Int? = raw.trim().toIntOrNull()?.takeIf { it in 1..65535 }

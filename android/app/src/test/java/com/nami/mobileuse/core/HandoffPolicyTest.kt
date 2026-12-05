@@ -30,6 +30,7 @@ class HandoffPolicyTest {
         assertEquals("apk_mismatch", HandoffPolicy.rejection(facts(apk = "/data/app/other/base.apk")))
         assertEquals("background_disabled", HandoffPolicy.rejection(facts(enabled = false)))
         assertEquals("relay_disabled", HandoffPolicy.rejection(facts().copy(relayEnabled = false)))
+        assertEquals("paused", HandoffPolicy.rejection(facts().copy(paused = true)))
         assertEquals("binder_missing", HandoffPolicy.rejection(facts(binder = false)))
     }
 

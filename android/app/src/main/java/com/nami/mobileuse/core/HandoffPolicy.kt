@@ -18,9 +18,11 @@ object HandoffPolicy {
         val hasBinder: Boolean,
         val backgroundEnabled: Boolean,
         val relayEnabled: Boolean = true,
+        val paused: Boolean = false,
     )
 
     fun rejection(f: Facts): String? = when {
+        f.paused -> "paused"
         !f.backgroundEnabled -> "background_disabled"
         !f.relayEnabled -> "relay_disabled"
         f.callingUid != SHELL_UID -> "caller_not_shell"

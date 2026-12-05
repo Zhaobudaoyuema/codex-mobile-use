@@ -12,4 +12,16 @@ interface INamiShell {
     int[] identity() = 6;
     void releaseAll() = 7;
     void shutdown() = 8;
+    boolean injectTap(int displayId, float x, float y) = 9;
+    boolean injectLongPress(int displayId, float x, float y, long durationMs) = 10;
+    boolean injectSwipe(int displayId, float startX, float startY, float endX, float endY, long durationMs) = 11;
+    String observeDisplay(int displayId) = 12;
+    int inputText(int displayId, String text) = 13;
+    String currentPackageOnDisplay(int displayId) = 14;
+    int getDisplayRotation(int displayId) = 15;
+    int syncDisplayOrientation(int displayId) = 16;
+    int takeFromMainScreen(int targetDisplayId, out String[] outPackage) = 17;
+    int handoffToMainScreen(int sourceDisplayId, String packageName) = 18;
+    void setAudioMuteEnabled(boolean enabled) = 19;
+    void restoreAllMutedAudio() = 20;
 }

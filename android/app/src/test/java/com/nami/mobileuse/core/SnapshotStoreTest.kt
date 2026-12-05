@@ -23,8 +23,12 @@ class SnapshotStoreTest {
     }
 
     @Test
-    fun absentDisplayFieldKeepsLegacyForegroundTarget() {
-        assertEquals(DisplayMode.FOREGROUND, ExecutionTarget.from(JSONObject()).mode)
+    fun absentDisplayFieldDefaultsToBackgroundTarget() {
+        assertEquals(DisplayMode.BACKGROUND, ExecutionTarget.from(JSONObject()).mode)
+        assertEquals(
+            DisplayMode.FOREGROUND,
+            ExecutionTarget.from(JSONObject().put("display", "foreground")).mode,
+        )
         assertEquals(
             DisplayMode.BACKGROUND,
             ExecutionTarget.from(JSONObject().put("display", "background")).mode,

@@ -8,7 +8,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
-import com.nami.mobileuse.MobileAccessibilityService
+import com.nami.mobileuse.MobileUseForegroundService
 import com.nami.mobileuse.core.HandoffPolicy
 import com.nami.mobileuse.core.NonceGate
 import java.security.MessageDigest
@@ -16,7 +16,7 @@ import java.security.MessageDigest
 /** App 进程中的 helper 落点。普通 App 被 Provider 权限和 UID 双重拒绝。 */
 class BackgroundHelperHub private constructor(context: Context) {
     private val app = context.applicationContext
-    private val prefs = app.getSharedPreferences(MobileAccessibilityService.PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = app.getSharedPreferences(MobileUseForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
     private val nonces = NonceGate()
     private val appToken = Binder()
 
@@ -32,8 +32,9 @@ class BackgroundHelperHub private constructor(context: Context) {
 
     @Synchronized
     fun launchInfo(): Bundle {
-        if (!prefs.getBoolean(MobileAccessibilityService.KEY_BACKGROUND_ENABLED, false) ||
-            !prefs.getBoolean(MobileAccessibilityService.KEY_RELAY_ENABLED, true)
+        if (prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) ||
+            !prefs.getBoolean(MobileUseForegroundService.KEY_BACKGROUND_ENABLED, true) ||
+            !prefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true)
         ) {
             throw SecurityException("background handoff is disabled")
         }
@@ -64,8 +65,9 @@ class BackgroundHelperHub private constructor(context: Context) {
             helperApk = extras?.getString(KEY_APK),
             appApk = app.applicationInfo.sourceDir,
             hasBinder = binder != null,
-            backgroundEnabled = prefs.getBoolean(MobileAccessibilityService.KEY_BACKGROUND_ENABLED, false),
-            relayEnabled = prefs.getBoolean(MobileAccessibilityService.KEY_RELAY_ENABLED, true),
+            backgroundEnabled = prefs.getBoolean(MobileUseForegroundService.KEY_BACKGROUND_ENABLED, true),
+            relayEnabled = prefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true),
+            paused = prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false),
         )
         HandoffPolicy.rejection(facts)?.let { return reject(it) }
         val nonce = extras?.getString(KEY_NONCE)
@@ -87,9 +89,13 @@ class BackgroundHelperHub private constructor(context: Context) {
             return reject("binder_dead")
         }
         replaceLocked(candidate)
+        runCatching {
+            candidate.setAudioMuteEnabled(prefs.getBoolean(MobileUseForegroundService.KEY_AUDIO_MUTE, true))
+        }
         return Bundle().apply {
             putBoolean(KEY_ACCEPTED, true)
             putBinder(KEY_APP_TOKEN, appToken)
+            putBoolean(KEY_KEEP_ALIVE, prefs.getBoolean(MobileUseForegroundService.KEY_KEEP_ALIVE, true))
         }
     }
 
@@ -145,6 +151,7 @@ class BackgroundHelperHub private constructor(context: Context) {
         const val KEY_REPORTED_PID = "reportedPid"
         const val KEY_ACCEPTED = "accepted"
         const val KEY_APP_TOKEN = "appToken"
+        const val KEY_KEEP_ALIVE = "keepAlive"
         const val KEY_REASON = "reason"
 
         @Volatile
@@ -169,11 +176,13 @@ class BackgroundHandoffProvider : ContentProvider() {
         val hub = BackgroundHelperHub.get(context)
         return when (method) {
             BackgroundHelperHub.METHOD_LAUNCH_INFO -> {
-                val enabled = context.getSharedPreferences(
-                    MobileAccessibilityService.PREFS_NAME,
+                val prefs = context.getSharedPreferences(
+                    MobileUseForegroundService.PREFS_NAME,
                     Context.MODE_PRIVATE,
-                ).getBoolean(MobileAccessibilityService.KEY_BACKGROUND_ENABLED, false)
-                if (enabled) runCatching { hub.launchInfo() }.getOrNull() else null
+                )
+                val allowed = !prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) &&
+                    prefs.getBoolean(MobileUseForegroundService.KEY_BACKGROUND_ENABLED, true)
+                if (allowed) runCatching { hub.launchInfo() }.getOrNull() else null
             }
             BackgroundHelperHub.METHOD_ATTACH -> hub.offer(extras, Binder.getCallingUid(), Binder.getCallingPid())
             BackgroundHelperHub.METHOD_SHUTDOWN -> {

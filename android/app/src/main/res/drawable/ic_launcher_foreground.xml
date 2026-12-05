@@ -1,7 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:inset="14%">
-    <bitmap
-        android:gravity="fill"
-        android:src="@drawable/app_icon_art" />
-</inset>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 方案 C：Codex 极简风 — 警示朱红飞翼轮廓内嵌纯白 >_ 高权限遥控符（适配 Adaptive Icon 安全区） -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+        <path
+            android:fillColor="#E53935"
+            android:pathData="M18,52 C15,50.5 15.5,46 19,44.5 L83,21 C86.5,19.5 90,23 88.5,26.5 L65,90 C63.5,93.5 59,94 57,90.5 L45,67 L18,52 Z" />
+        <path
+            android:pathData="M46,45 L56,52 L46,59"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M60,59 L70,59"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.5"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

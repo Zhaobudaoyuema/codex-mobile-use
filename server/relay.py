@@ -1,4 +1,4 @@
-"""nami-mobile-use Relay 内存中转。
+"""mobile-use Relay 内存中转。
 
 复用 ClawSocial remote_command.py 的内存 relay 语义(设备注册/会话/在线/中转/超时),
 命令负载从 `command str`/`shell` 换成通用动作协议(action dict)。

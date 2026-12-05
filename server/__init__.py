@@ -1,1 +1,1 @@
-"""nami-mobile-use Relay 服务包。"""
+"""mobile-use Relay 服务包。"""

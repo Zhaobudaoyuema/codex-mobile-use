@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "nami-mobile-use"
+rootProject.name = "mobile-use"
 include(":app")

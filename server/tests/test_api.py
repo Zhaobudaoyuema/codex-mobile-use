@@ -27,7 +27,7 @@ def test_update_manifest_and_apk(client, tmp_path, monkeypatch):
     manifest = {"versionCode": 3, "versionName": "0.3.0", "apkUrl": "https://example/update.apk", "sha256": "a" * 64}
     (tmp_path / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (tmp_path / "update.apk").write_bytes(b"apk")
-    monkeypatch.setenv("NAMI_MOBILE_UPDATE_DIR", str(tmp_path))
+    monkeypatch.setenv("MOBILE_USE_UPDATE_DIR", str(tmp_path))
 
     latest = client.get("/updates/latest.json")
     assert latest.status_code == 200

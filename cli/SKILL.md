@@ -1,17 +1,17 @@
 ---
-name: nami-mobile-use
-description: 仅在用户明确要求使用手机或本技能时，通过独立 Relay 与 Android 14+ 纯后台虚拟屏执行器（「天上飞」v0.9.2）在不抢占用户主屏的情况下观察并操作手机 App；不得因网页登录、浏览器失败或其他任务需要而自动调用。
+name: mobile-use
+description: 仅在用户明确要求使用手机或本技能时，通过独立 Relay 与 Android 14+ 纯后台虚拟屏执行器（「天上飞」v0.9.4）在不抢占用户主屏的情况下观察并操作手机 App；不得因网页登录、浏览器失败或其他任务需要而自动调用。
 ---
 
-# Nami Mobile Use（天上飞 v0.9.2 纯后台虚拟屏）
+# 天上飞（v0.9.4 纯后台虚拟屏）
 
 ## 显式调用限制
 
-只有用户在当前任务中明确要求使用手机或本技能时，才可使用本技能。允许自然语言授权，例如“用我的手机操作微信”“帮我在手机上查一下……”，不要求必须输入 `$nami-mobile-use`。
+只有用户在当前任务中明确要求使用手机或本技能时，才可使用本技能。允许自然语言授权，例如“用我的手机操作微信”“帮我在手机上查一下……”，不要求必须输入 `$mobile-use`。
 
 未获上述明确授权时，不执行本目录 CLI 的任何命令，包括设备列表与状态查询；不要因为网页需要登录、浏览器失败或其他任务受阻就自动启用手机。已授权任务范围内的后续步骤无需反复确认。
 
-运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.nami.mobileuse`，云朵图标）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
+运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.tianshangfei.mobileuse`，云朵图标）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
 
 **v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；空闲 3 分钟自动销毁虚拟屏并还原静音。
 
@@ -23,7 +23,7 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 4. 若用户指定 App，先查 [已发现应用包名](references/known-apps.md)。包表可能过期；包名未知、启动失败或用户要求最新列表时才运行 `apps <device_id>`。
 5. 操作去哪儿、神州租车、高德、小红书、12306 或微信前，先读取 [已探索 App 手册](references/app-playbooks.md) 对应小节，复用已验证入口、稳定节点和止损条件。
 
-默认从 `~/.config/nami-mobile-use/operator.env` 读取 `NAMI_MOBILE_BASE_URL` 和 `NAMI_MOBILE_OPERATOR_TOKEN`，也可用同名环境变量覆盖。**严禁输出 token**。
+默认从 `~/.config/mobile-use/operator.env` 读取 `MOBILE_USE_BASE_URL` 和 `MOBILE_USE_OPERATOR_TOKEN`，也可用同名环境变量覆盖。**严禁输出 token**。
 
 ### 当前用户的默认设备
 

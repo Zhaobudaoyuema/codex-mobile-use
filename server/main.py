@@ -1,6 +1,6 @@
-"""nami-mobile-use Relay FastAPI 服务入口。
+"""mobile-use Relay FastAPI 服务入口。
 
-独立于 namiwork 三仓与 ClawSocial 现网;无 DB,relay 纯 in-memory。
+独立于 本地 三仓与 ClawSocial 现网;无 DB,relay 纯 in-memory。
 启动:uvicorn server.main:app --port 8788
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ class DispatchActionIn(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="nami-mobile-use relay", version="0.9.0")
+    app = FastAPI(title="mobile-use relay", version="0.9.0")
     app.state.mobile_relay = MobileRelay()
     app.include_router(router)
     app.include_router(ws_router)
@@ -52,7 +52,8 @@ app = create_app()
 async def mobile_update_file(filename: str):
     if not filename or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in filename):
         raise HTTPException(status_code=404, detail="update_not_found")
-    update_dir = Path(os.getenv("NAMI_MOBILE_UPDATE_DIR", "/opt/nami-mobile-use-relay/updates"))
+    default_dir = Path(__file__).resolve().parent.parent / "updates"
+    update_dir = Path(os.getenv("MOBILE_USE_UPDATE_DIR", str(default_dir)))
     path = update_dir / filename
     if not path.is_file():
         raise HTTPException(status_code=404, detail="update_not_found")
@@ -68,7 +69,7 @@ def _relay_from_request(request: Request) -> MobileRelay:
 
 
 def _require_operator_token(authorization: str | None) -> None:
-    expected = os.getenv("NAMI_MOBILE_OPERATOR_TOKEN")
+    expected = os.getenv("MOBILE_USE_OPERATOR_TOKEN")
     if not expected:
         return
     scheme, _, token = (authorization or "").partition(" ")

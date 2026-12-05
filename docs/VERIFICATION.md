@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 新仓 | `/Users/wangtengyun/namiwork-desktop/nami-mobile-use/`(本地 git,不推 remote) |
+| 新仓 | `/Users/wangtengyun/本地-desktop/mobile-use/`(本地 git,不推 remote) |
 | server 源码 HEAD | 见 `git log --oneline`(checkpoint commit) |
 | APK 绝对路径 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 | APK SHA-256 | `69aa8203ceecd6c876035d7aa992e41ac42159aa4cd5d9840d81c59ef17d9fe2` |
@@ -18,10 +18,10 @@
 
 | 项 | 版本 / 路径 |
 |---|---|
-| JDK | Temurin 17.0.20.1,`~/.cache/nami-toolchain/jdk/Contents/Home` |
-| Gradle | 8.7,`~/.cache/nami-toolchain/gradle/gradle-8.7`;wrapper `android/gradlew` |
+| JDK | Temurin 17.0.20.1,`~/.cache/tianshangfei-toolchain/jdk/Contents/Home` |
+| Gradle | 8.7,`~/.cache/tianshangfei-toolchain/gradle/gradle-8.7`;wrapper `android/gradlew` |
 | Android SDK | `~/Library/Android/sdk`(platforms-34、build-tools 34.0.0、platform-tools) |
-| Python | 3.14.6(venv `nami-mobile-use/.venv`) |
+| Python | 3.14.6(venv `mobile-use/.venv`) |
 
 ## A1 APK 可编译 — PASS
 
@@ -30,15 +30,15 @@
 ## A2 APK 结构合法 — PASS
 
 - `apksigner verify --print-certs`:exit 0,Signer #1 = `C=US, O=Android, CN=Android Debug`。
-- `aapt dump badging`:package `com.nami.mobileuse` versionName 0.1.0;`sdkVersion:30`(minSdk)、`targetSdkVersion:34`、`compileSdkVersion:34`;launchable-activity `com.nami.mobileuse.MainActivity`。
+- `aapt dump badging`:package `com.tianshangfei.mobileuse` versionName 0.1.0;`sdkVersion:30`(minSdk)、`targetSdkVersion:34`、`compileSdkVersion:34`;launchable-activity `com.tianshangfei.mobileuse.MainActivity`。
 
 ## A3 (强化)emulator 安装 — PASS
 
-emulator(`system-images;android-34;google_apis;arm64-v8a` + AVD `nami_test`)验证:
+emulator(`system-images;android-34;google_apis;arm64-v8a` + AVD `tianshangfei_test`)验证:
 
 - `adb install -r app-debug.apk` → `Success`。
-- `am start -n com.nami.mobileuse/.MainActivity` → 前台 `ACTIVITY com.nami.mobileuse/.MainActivity pid=2919`。
-- `pm list packages` 含 `com.nami.mobileuse`;`dumpsys package` 确认无障碍服务 `com.nami.mobileuse/.MobileAccessibilityService` 已注册(BIND_ACCESSIBILITY_SERVICE + AccessibilityService action)。
+- `am start -n com.tianshangfei.mobileuse/.MainActivity` → 前台 `ACTIVITY com.tianshangfei.mobileuse/.MainActivity pid=2919`。
+- `pm list packages` 含 `com.tianshangfei.mobileuse`;`dumpsys package` 确认无障碍服务 `com.tianshangfei.mobileuse/.MobileAccessibilityService` 已注册(BIND_ACCESSIBILITY_SERVICE + AccessibilityService action)。
 
 (A3 只验安装+启动到无障碍授权入口,不判 UI 行为,符合契约口径。)
 

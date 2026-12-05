@@ -10,7 +10,7 @@ cd android && ./build-apk.sh
 ```
 
 要求本机 JDK17 + Android SDK(platforms-34、build-tools 34.0.0、platform-tools)+ Gradle 8.7。
-工具链默认读取 `~/.cache/nami-toolchain` 与 `~/Library/Android/sdk`,可用 `JAVA_HOME` / `ANDROID_HOME` / `GRADLE` 覆盖。
+工具链默认读取 `~/.cache/tianshangfei-toolchain` 与 `~/Library/Android/sdk`,可用 `JAVA_HOME` / `ANDROID_HOME` / `GRADLE` 覆盖。
 
 签名(debug 包自带 debug 签名):
 
@@ -25,7 +25,7 @@ aapt dump badging app/build/outputs/apk/debug/app-debug.apk
 cd server && pip install -r requirements.txt
 uvicorn server.main:app --host 0.0.0.0 --port 8788
 # 生产可加操作者鉴权:
-NAMI_MOBILE_OPERATOR_TOKEN=<secret> uvicorn server.main:app --host 0.0.0.0 --port 8788
+MOBILE_USE_OPERATOR_TOKEN=<secret> uvicorn server.main:app --host 0.0.0.0 --port 8788
 ```
 
 验证:
@@ -39,23 +39,23 @@ curl http://<relay-host>:8788/api/mobile/targets   # {"targets":[...]}
 
 - 开启「未知来源应用安装」。
 - `adb install app-debug.apk`,或把 APK 传到手机点安装。
-- 打开 App,点「开启无障碍服务」,在系统无障碍设置里开启「Nami Mobile Use」。
+- 打开 App,点「开启无障碍服务」,在系统无障碍设置里开启「天上飞」。
 
 ## 4. 连接 Relay(手机主动连)
 
-当前交付 APK 默认连接已部署的公网 WSS Relay。Relay 地址仍可通过 `nami_mobile_use` SharedPreferences 的 `relay_url` 覆盖；后续应在 App UI 中提供该配置项。
+当前交付 APK 默认连接已部署的公网 WSS Relay。Relay 地址仍可通过 `tianshangfei` SharedPreferences 的 `relay_url` 覆盖；后续应在 App UI 中提供该配置项。
 
 ```bash
-adb shell am start -n com.nami.mobileuse/.MainActivity
+adb shell am start -n com.tianshangfei.mobileuse/.MainActivity
 # 连接信息:
-adb shell run-as com.nami.mobileuse   # debug 包可查看 shared_prefs/nami_mobile_use.xml
+adb shell run-as com.tianshangfei.mobileuse   # debug 包可查看 shared_prefs/tianshangfei.xml
 ```
 
 连接成功后,App 首页显示「Relay:已连接」;Relay 端 `GET /api/mobile/targets/<device_id>` 返回 `"online": true`。
 
 ## 5. 配置 allowlist
 
-allowlist 存 `shared_prefs/nami_mobile_use.xml` 的 `allowlist` 键,逗号分隔包名:
+allowlist 存 `shared_prefs/tianshangfei.xml` 的 `allowlist` 键,逗号分隔包名:
 
 ```text
 com.android.settings,com.tencent.mm
@@ -97,8 +97,8 @@ v0.3.0 起首页提供「检查更新」:
 
 1. 从 ClawSocial Relay 读取 `updates/latest.json`;
 2. 仅接受更高的 `versionCode` 和 HTTPS APK URL;
-3. 下载到 App 缓存,校验 SHA-256、`com.nami.mobileuse` 包名和当前签名证书;
-4. 首次需在系统页面允许 Nami Mobile Use 安装未知应用;
+3. 下载到 App 缓存,校验 SHA-256、`com.tianshangfei.mobileuse` 包名和当前签名证书;
+4. 首次需在系统页面允许 天上飞 安装未知应用;
 5. 在系统安装器点击「更新」,保留 App 数据和 deviceId。
 
 非 Root 普通 App 无法绕过系统安装确认。后续发布必须继续使用相同签名证书,并递增 `versionCode`。
@@ -135,7 +135,7 @@ App 只连接 `127.0.0.1`，mDNS 结果必须属于本机网卡；不会向局�
 v0.5.6 的授权流程如下：
 
 1. 点击「开始授权」，阅读提示后点击「继续」。
-2. App 会优先直达 Nami Mobile Use 的无障碍详情；不支持直达的系统会退回无障碍服务列表。
+2. App 会优先直达 天上飞 的无障碍详情；不支持直达的系统会退回无障碍服务列表。
 3. 打开「使用服务」并确认系统警告，然后返回 App。
 
-系统要求这些操作由用户亲自确认，普通 App 无法静默开启无障碍。如果系统拒绝，不要开启短信等与 Nami 无关的权限。版本号和「检查更新」常驻首页底部。
+系统要求这些操作由用户亲自确认，普通 App 无法静默开启无障碍。如果系统拒绝，不要开启短信等与 天上飞 无关的权限。版本号和「检查更新」常驻首页底部。

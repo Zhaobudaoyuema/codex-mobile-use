@@ -3,13 +3,13 @@
 ## 架构与状态归属
 
 ```text
-Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.nami.mobileuse)
-                                                               -> uid 2000 NamiShellService (无线 ADB)
+Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tianshangfei.mobileuse)
+                                                               -> uid 2000 FlyShellService (无线 ADB)
                                                                   -> 后台 VirtualDisplay + 按需 ShellUiAutomation -> 目标 App
 ```
 
 - Relay 只中转在线状态和单步动作，不负责理解任务。
-- Android 执行器「天上飞」v0.9.0 起彻底移除 `AccessibilityService` 和 `RECEIVE_SMS`；所有 UI 观察与交互在独立后台虚拟屏中经 uid 2000 `NamiShellService` 完成，不抢占用户主屏。
+- Android 执行器「天上飞」v0.9.0 起彻底移除 `AccessibilityService` 和 `RECEIVE_SMS`；所有 UI 观察与交互在独立后台虚拟屏中经 uid 2000 `FlyShellService` 完成，不抢占用户主屏。
 - 页面树和截图属于一次 `ui.observe` 的权威快照，绑定当前 `displayId`；页面变化、切屏、暂停或 helper 重连后必须重新观察。
 - `actionId` 在 Relay 与设备端做有界幂等，断线后不自动重放。
 - 后台保活采用三层机制：前台常驻通知服务（`START_STICKY` + `stopWithTask=false`，带「暂停让开 / 销毁后台屏」快捷按钮）+ `JobScheduler` 周期拉活 + uid 2000 helper 进程守护；空闲 3 分钟自动销毁虚拟屏并还原应用静音。

@@ -26,7 +26,7 @@
 
 1. **默认全部走后台虚拟屏**：CLI 和协议默认 `display="background"`，显式传 `--foreground` 会直接返回 `background_only`，绝不悄悄操作主屏。
 2. **可信独立焦点虚拟屏 + 全屏窗口模式**：建屏使用 `TRUSTED | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED | OWN_DISPLAY_GROUP | DESTROY_CONTENT_ON_REMOVAL`，同步设置 `IME_POLICY_LOCAL` 和 `WINDOWING_MODE_FULLSCREEN`。
-3. **后台自动静音与账本还原**：启动前先对目标 App 设置 `PLAY_AUDIO ignore`（不静音系统包、不静音主屏已打开的同包），原模式持久化至 `/data/local/tmp/nami_mobile_use_audio_ledger.json`；释放虚拟屏、移交主屏、崩溃重启或用户自己在主屏打开该 App 时自动还原。
+3. **后台自动静音与账本还原**：启动前先对目标 App 设置 `PLAY_AUDIO ignore`（不静音系统包、不静音主屏已打开的同包），原模式持久化至 `/data/local/tmp/tianshangfei_audio_ledger.json`；释放虚拟屏、移交主屏、崩溃重启或用户自己在主屏打开该 App 时自动还原。
 4. **独立横竖屏同步**：仅按后台屏任务需求锁定虚拟屏方向，并按 `rotation` 将截帧转正，绝不修改主屏方向。
 5. **空闲 3 分钟自动销毁虚拟屏 + 一键「暂停让开」**：空闲无操作自动 `releaseDisplay()` 并还原静音，让系统里平时保持**零活跃虚拟屏**；使用支付宝/银行前也可从首页或通知栏一键点「暂停让开」，用完一键恢复且保留配对钥匙。
 6. **主屏 ↔ 虚拟屏任务交接**：
@@ -42,7 +42,7 @@
 ## 4. 三层后台保活与边界
 
 1. **独立前台服务**：`MobileUseForegroundService` 使用 `START_STICKY` + `stopWithTask="false"` + 低干扰常驻通知（带「暂停让开」按钮）。
-2. **`uid 2000` 防误划自动拉起**：非主动关闭时，若 App 被误划或系统回收，`NamiHelperMain` 先释放虚拟屏并还原静音，再尝试 `am start-foreground-service` 拉起前台服务，由 App 走全新 nonce 重新接管。用户主动点「暂停让开 / 断开 Relay / 解除配对」时 `explicitShutdown=true`，helper 立刻退出绝不自启。
+2. **`uid 2000` 防误划自动拉起**：非主动关闭时，若 App 被误划或系统回收，`FlyHelperMain` 先释放虚拟屏并还原静音，再尝试 `am start-foreground-service` 拉起前台服务，由 App 走全新 nonce 重新接管。用户主动点「暂停让开 / 断开 Relay / 解除配对」时 `explicitShutdown=true`，helper 立刻退出绝不自启。
 3. **周期兜底 + 红米配置建议**：15 分钟周期 `KeepAliveJobService` 兜底；红米/HyperOS 建议在首页「更多设置与保活」中完成：省电策略无限制、开启自启动、多任务卡片加锁。
 4. **系统边界**：手动「强行停止」或手机重启后，需手动重新开启无线调试并打开天上飞一次即可恢复（无需重新配对）。
 

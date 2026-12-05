@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "com.nami.mobileuse"
+    namespace = "com.tianshangfei.mobileuse"
     compileSdk = 34
 
     buildFeatures {
@@ -12,11 +12,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.nami.mobileuse"
+        applicationId = "com.tianshangfei.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 24
-        versionName = "0.9.3"
+        versionCode = 25
+        versionName = "0.9.4"
     }
 
     buildTypes {

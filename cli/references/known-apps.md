@@ -11,7 +11,7 @@
 | ChatGPT | `com.openai.chatgpt` |
 | Chrome | `com.android.chrome` |
 | Kimi | `com.moonshot.kimichat` |
-| Nami Mobile Use | `com.nami.mobileuse` |
+| 天上飞 | `com.tianshangfei.mobileuse` |
 | NekoBox | `moe.nb4a` |
 | QQ | `com.tencent.mobileqq` |
 | QQ邮箱 | `com.tencent.androidqqmail` |

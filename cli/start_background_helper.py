@@ -8,9 +8,9 @@ import shlex
 import subprocess
 import sys
 
-AUTHORITY = "com.nami.mobileuse.helper"
-EXPECTED_PACKAGE = "com.nami.mobileuse"
-EXPECTED_HELPER = "com.nami.mobileuse.background.NamiHelperMain"
+AUTHORITY = "com.tianshangfei.mobileuse.helper"
+EXPECTED_PACKAGE = "com.tianshangfei.mobileuse"
+EXPECTED_HELPER = "com.tianshangfei.mobileuse.background.FlyHelperMain"
 
 
 def parse_launch_info(output: str) -> dict[str, str]:

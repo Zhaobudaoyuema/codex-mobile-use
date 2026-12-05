@@ -1,4 +1,4 @@
-"""nami-mobile-use 操作者 CLI（v0.9.0 纯后台虚拟屏默认模式）。
+"""mobile-use 操作者 CLI（v0.9.0 纯后台虚拟屏默认模式）。
 
 通过 Relay 向 Android 执行器下发 status/observe/launch/tap/swipe/input/back 及主屏交接单步动作。
 默认所有界面动作均发往后台虚拟屏，不抢占用户主屏。
@@ -16,8 +16,8 @@ from urllib.error import HTTPError, URLError
 
 USER_CONFIG_PATH = Path(
     os.environ.get(
-        "NAMI_MOBILE_CONFIG",
-        "~/.config/nami-mobile-use/operator.env",
+        "MOBILE_USE_CONFIG",
+        "~/.config/mobile-use/operator.env",
     )
 ).expanduser()
 
@@ -31,15 +31,15 @@ def _load_user_config():
     config = {}
     for line in lines:
         key, separator, value = line.strip().partition("=")
-        if separator and key in {"NAMI_MOBILE_BASE_URL", "NAMI_MOBILE_OPERATOR_TOKEN"}:
+        if separator and key in {"MOBILE_USE_BASE_URL", "MOBILE_USE_OPERATOR_TOKEN"}:
             config[key] = value
     return config
 
 
 USER_CONFIG = _load_user_config()
 DEFAULT_BASE_URL = os.environ.get(
-    "NAMI_MOBILE_BASE_URL",
-    USER_CONFIG.get("NAMI_MOBILE_BASE_URL", "http://127.0.0.1:8788"),
+    "MOBILE_USE_BASE_URL",
+    USER_CONFIG.get("MOBILE_USE_BASE_URL", "http://127.0.0.1:8788"),
 )
 
 
@@ -69,11 +69,11 @@ def request_json(method, path, body=None, timeout=30, token=None):
 
 
 def base_url_from_env():
-    return (os.environ.get("NAMI_MOBILE_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+    return (os.environ.get("MOBILE_USE_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
 
 
 def operator_token():
-    return os.environ.get("NAMI_MOBILE_OPERATOR_TOKEN") or USER_CONFIG.get("NAMI_MOBILE_OPERATOR_TOKEN")
+    return os.environ.get("MOBILE_USE_OPERATOR_TOKEN") or USER_CONFIG.get("MOBILE_USE_OPERATOR_TOKEN")
 
 
 def print_json(value):
@@ -268,7 +268,7 @@ def _build_action_fields(args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="nami-mobile-use operator (background virtual display default)")
+    parser = argparse.ArgumentParser(description="mobile-use operator (background virtual display default)")
     parser.add_argument("--base-url", default=None, help=f"default: {DEFAULT_BASE_URL}")
     parser.add_argument("--session-id", default=None, help="reuse a session id (default: new per call)")
     sub = parser.add_subparsers(dest="command_name", required=True)
@@ -389,7 +389,7 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     if args.base_url:
-        os.environ["NAMI_MOBILE_BASE_URL"] = args.base_url
+        os.environ["MOBILE_USE_BASE_URL"] = args.base_url
     if args.command_name == "list":
         return list_devices(args)
     if args.command_name == "status":

@@ -1,4 +1,4 @@
-"""nami-mobile-use 通用动作协议与错误模型。
+"""mobile-use 通用动作协议与错误模型。
 
 设计目标:
 - 每个动作携带 actionId/sessionId/timeout/snapshotId。

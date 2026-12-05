@@ -1,4 +1,4 @@
-# nami-mobile-use（天上飞 v0.9.0）
+# mobile-use（天上飞 v0.9.0）
 
 独立 Android Mobile Computer Use 后台虚拟屏执行器。让 Agent 在**独立后台虚拟屏**上观察并操作普通 App，**不抢占用户主屏、不依赖无障碍服务、不含短信读取权限**。
 
@@ -33,7 +33,7 @@ Android 14+ 独立可信虚拟屏（按需建屏 · 自动静音 · 独立横竖
 ```bash
 cd server && pip install -r requirements.txt
 uvicorn server.main:app --host 0.0.0.0 --port 8788
-# 需要鉴权时：NAMI_MOBILE_OPERATOR_TOKEN=<token> uvicorn ...
+# 需要鉴权时：MOBILE_USE_OPERATOR_TOKEN=<token> uvicorn ...
 ```
 
 ### 2. Android APK

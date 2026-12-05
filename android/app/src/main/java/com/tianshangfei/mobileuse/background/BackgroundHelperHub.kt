@@ -140,6 +140,7 @@ class BackgroundHelperHub private constructor(context: Context) {
         const val METHOD_LAUNCH_INFO = "launch_info"
         const val METHOD_ATTACH = "attach"
         const val METHOD_SHUTDOWN = "shutdown"
+        const val METHOD_HEARTBEAT = "heartbeat"
         const val KEY_PACKAGE = "package"
         const val KEY_APP_UID = "uid"
         const val KEY_APK = "apk"
@@ -187,6 +188,23 @@ class BackgroundHandoffProvider : ContentProvider() {
             BackgroundHelperHub.METHOD_ATTACH -> hub.offer(extras, Binder.getCallingUid(), Binder.getCallingPid())
             BackgroundHelperHub.METHOD_SHUTDOWN -> {
                 hub.shutdown()
+                Bundle().apply { putBoolean(BackgroundHelperHub.KEY_ACCEPTED, true) }
+            }
+            BackgroundHelperHub.METHOD_HEARTBEAT -> {
+                val svc = MobileUseForegroundService.instance
+                if (svc != null) {
+                    svc.onHeartbeatAlarm()
+                } else {
+                    val prefs = context.getSharedPreferences(
+                        MobileUseForegroundService.PREFS_NAME,
+                        Context.MODE_PRIVATE,
+                    )
+                    if (!prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) &&
+                        prefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true)
+                    ) {
+                        MobileUseForegroundService.startService(context, MobileUseForegroundService.ACTION_REVIVE)
+                    }
+                }
                 Bundle().apply { putBoolean(BackgroundHelperHub.KEY_ACCEPTED, true) }
             }
             else -> null

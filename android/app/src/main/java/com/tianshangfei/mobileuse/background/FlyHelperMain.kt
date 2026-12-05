@@ -106,6 +106,26 @@ object FlyHelperMain {
                 service.releaseAll()
                 exitProcess(4)
             }
+            // uid 2000 shell 进程不在 HyperOS Millet 墓碑冻结范围内：每 20 秒发一次同步 Binder 心跳，
+            // 既能在内核层即时解冻被后台挂起的 App，又能保证单条 WebSocket 长连接 24 小时不断连。
+            val targetUserId = appUid / 100_000
+            Thread({
+                while (!service.explicitShutdown && appToken.isBinderAlive) {
+                    runCatching { Thread.sleep(20_000L) }
+                    if (service.explicitShutdown || !appToken.isBinderAlive) break
+                    runCatching {
+                        callProviderAsShell(
+                            authority = BackgroundHelperHub.AUTHORITY,
+                            method = BackgroundHelperHub.METHOD_HEARTBEAT,
+                            extras = Bundle(),
+                            userId = targetUserId,
+                        )
+                    }
+                }
+            }, "tianshangfei-shell-keepalive").apply {
+                isDaemon = true
+                start()
+            }
             Looper.loop()
         } catch (t: Throwable) {
             System.err.println("HELPER_ERR:startup:${t.javaClass.simpleName}:${t.message}")

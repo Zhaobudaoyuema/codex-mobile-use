@@ -249,6 +249,7 @@ class RelayClient(
                         return
                     }
                     "registered" -> service.onRegistered(obj.optString("device_key", ""))
+                    "client_auth_request" -> service.onClientAuthRequest(obj.optJSONObject("request"))
                     "action" -> {
                         val requestId = obj.optString("request_id", "")
                         try {

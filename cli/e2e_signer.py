@@ -153,23 +153,51 @@ def sign_action(
     action: dict[str, Any],
     private_key_hex: str,
     *,
+    client_id: str | None = None,
     now_sec: int | None = None,
     nonce: str | None = None,
 ) -> dict[str, Any]:
-    """Attach a verifiable Ed25519 E2E envelope to an action dict."""
+    """Attach a verifiable Ed25519 E2E envelope (v2 per-client or v1 legacy) to an action dict."""
     seed = bytes.fromhex(private_key_hex.strip())
     clean_action = {k: v for k, v in action.items() if k != "_e2e"}
     payload_json = json.dumps(clean_action, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
     ts = int(time.time()) if now_sec is None else int(now_sec)
     used_nonce = nonce or secrets.token_hex(12)
-    signing_input = f"v1|{target_id}|{ts}|{used_nonce}|{payload_json}".encode("utf-8")
-    sig_hex = ed25519_sign(seed, signing_input).hex()
+    if client_id:
+        signing_input = f"v2|{target_id}|{client_id}|{ts}|{used_nonce}|{payload_json}".encode("utf-8")
+        sig_hex = ed25519_sign(seed, signing_input).hex()
+        env: dict[str, Any] = {
+            "v": 2,
+            "clientId": client_id,
+            "ts": ts,
+            "nonce": used_nonce,
+            "payload": payload_json,
+            "sig": sig_hex,
+        }
+    else:
+        signing_input = f"v1|{target_id}|{ts}|{used_nonce}|{payload_json}".encode("utf-8")
+        sig_hex = ed25519_sign(seed, signing_input).hex()
+        env = {
+            "v": 1,
+            "ts": ts,
+            "nonce": used_nonce,
+            "payload": payload_json,
+            "sig": sig_hex,
+        }
     signed = dict(clean_action)
-    signed["_e2e"] = {
-        "v": 1,
-        "ts": ts,
-        "nonce": used_nonce,
-        "payload": payload_json,
-        "sig": sig_hex,
-    }
+    signed["_e2e"] = env
     return signed
+
+
+def sign_refresh_proof(
+    client_id: str,
+    refresh_token: str,
+    private_key_hex: str,
+    *,
+    now_sec: int | None = None,
+) -> tuple[int, str]:
+    """Sign a refresh request with the client's Ed25519 private key."""
+    seed = bytes.fromhex(private_key_hex.strip())
+    ts = int(time.time()) if now_sec is None else int(now_sec)
+    msg = f"refresh|{client_id}|{ts}|{refresh_token}".encode("utf-8")
+    return ts, ed25519_sign(seed, msg).hex()

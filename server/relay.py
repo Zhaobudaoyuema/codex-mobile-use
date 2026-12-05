@@ -340,6 +340,17 @@ class MobileRelay:
         while len(self._idempotency) > self._idempotency_capacity:
             self._idempotency.popitem(last=False)
 
+    async def send_control(self, target_id: str, message: dict[str, Any]) -> bool:
+        """Push a control message (e.g. client_auth_request) to a connected phone WebSocket."""
+        session = self._sessions.get(target_id)
+        if session is None:
+            return False
+        try:
+            await session.ws.send_json(message)
+            return True
+        except Exception:
+            return False
+
 
 def _optional_str(value: Any) -> str | None:
     if value is None:

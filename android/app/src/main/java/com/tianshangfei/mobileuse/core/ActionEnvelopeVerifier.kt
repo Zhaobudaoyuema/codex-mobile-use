@@ -60,6 +60,122 @@ class ActionEnvelopeVerifier(
         return verifiedPayload
     }
 
+    data class MultiClientResult(
+        val payload: JSONObject? = null,
+        val clientId: String? = null,
+        val clientName: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    ) {
+        val ok: Boolean get() = payload != null && errorCode == null
+    }
+
+    /**
+     * 多电脑零信任验签：
+     * - v=2：按 `_e2e.clientId` 查手机本地授权公钥表，校验吊销/7天闲置/30天上限后验签；
+     * - v=1：仅在 [allowLegacySharedKey] 为 true 时允许旧版内置共享公钥（便于 3 台电脑平滑迁移后一键收口）。
+     */
+    @Synchronized
+    fun verifyMultiClient(
+        targetId: String,
+        rawAction: JSONObject,
+        legacyPubKeyHex: String,
+        allowLegacySharedKey: Boolean,
+        clientLookup: (String) -> ClientAuthPolicy.ClientRecord?,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ): MultiClientResult {
+        val env = rawAction.optJSONObject("_e2e")
+        if (env == null) {
+            return if (legacyPubKeyHex.isBlank() && allowLegacySharedKey) {
+                MultiClientResult(payload = rawAction)
+            } else {
+                MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "missing _e2e signature envelope")
+            }
+        }
+        val version = env.optInt("v", -1)
+        val ts = env.optLong("ts", Long.MIN_VALUE)
+        if (ts == Long.MIN_VALUE || abs(nowSec - ts) > maxSkewSeconds) {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "e2e signature timestamp expired")
+        }
+        val nonce = env.optString("nonce", "")
+        if (nonce.length !in 16..64) {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "invalid e2e nonce")
+        }
+        val payload = env.optString("payload", "")
+        if (payload.isBlank()) {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "empty e2e payload")
+        }
+        val sigBytes = decodeHex(env.optString("sig", ""))
+            ?: return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "invalid e2e signature hex")
+        if (sigBytes.size != 64) {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "invalid e2e signature size")
+        }
+
+        pruneExpiredNonces(nowSec)
+        if (seenNonces.containsKey(nonce)) {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "e2e replay detected")
+        }
+
+        val pubBytes: ByteArray
+        val signingInput: ByteArray
+        var resolvedClientId: String? = null
+        var resolvedClientName: String? = null
+
+        if (version == 2) {
+            val cid = env.optString("clientId", "").trim()
+            if (cid.isEmpty()) {
+                return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "missing clientId in v2 envelope")
+            }
+            val record = clientLookup(cid)
+            when (val auth = ClientAuthPolicy.checkAuthorization(record, nowSec * 1000L)) {
+                is ClientAuthPolicy.CheckResult.Denied -> {
+                    return MultiClientResult(errorCode = auth.code, errorMessage = auth.message, clientId = cid)
+                }
+                ClientAuthPolicy.CheckResult.Allowed -> Unit
+            }
+            val decoded = decodeHex(record!!.pubkeyHex)
+                ?: return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "corrupt client pubkey")
+            pubBytes = decoded
+            signingInput = "v2|$targetId|$cid|$ts|$nonce|$payload".toByteArray(Charsets.UTF_8)
+            resolvedClientId = record.clientId
+            resolvedClientName = record.name
+        } else if (version == 1) {
+            if (!allowLegacySharedKey || legacyPubKeyHex.isBlank()) {
+                return MultiClientResult(
+                    errorCode = ErrorCode.NOT_ALLOWED,
+                    errorMessage = "legacy shared key disabled; run auth-login to authorize this computer",
+                )
+            }
+            val decoded = decodeHex(legacyPubKeyHex)
+                ?: return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "invalid legacy pubkey")
+            pubBytes = decoded
+            signingInput = "v1|$targetId|$ts|$nonce|$payload".toByteArray(Charsets.UTF_8)
+        } else {
+            return MultiClientResult(errorCode = ErrorCode.NOT_ALLOWED, errorMessage = "unsupported e2e version: $version")
+        }
+
+        if (!verifyEd25519(pubBytes, signingInput, sigBytes)) {
+            return MultiClientResult(
+                errorCode = ErrorCode.NOT_ALLOWED,
+                errorMessage = "e2e signature verification failed",
+                clientId = resolvedClientId,
+            )
+        }
+        val verifiedPayload = runCatching { JSONObject(payload) }.getOrNull()
+            ?: return MultiClientResult(errorCode = ErrorCode.INVALID_ACTION, errorMessage = "invalid signed payload JSON")
+
+        seenNonces[nonce] = nowSec
+        while (seenNonces.size > maxTrackedNonces) {
+            val first = seenNonces.entries.iterator().next().key
+            seenNonces.remove(first)
+        }
+        return MultiClientResult(
+            payload = verifiedPayload,
+            clientId = resolvedClientId,
+            clientName = resolvedClientName,
+        )
+    }
+
     private fun pruneExpiredNonces(nowSec: Long) {
         val cutoff = nowSec - (maxSkewSeconds * 2)
         val it = seenNonces.entries.iterator()

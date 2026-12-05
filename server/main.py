@@ -17,6 +17,7 @@ from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, W
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from .client_auth import ClientAuthError, ClientAuthStore
 from .relay import MobileRelay, RelayError
 
 router = APIRouter(prefix="/api/mobile", tags=["mobile"])
@@ -34,15 +35,35 @@ class DispatchActionIn(BaseModel):
     action: dict = Field(...)
 
 
+class ClientAuthRequestIn(BaseModel):
+    code: str = Field(..., min_length=6, max_length=32)
+    client_id: str = Field(..., min_length=3, max_length=64)
+    name: str = Field(default="", max_length=64)
+    slot: str = Field(default="default", max_length=32)
+    pubkey: str = Field(..., min_length=64, max_length=64)
+    hostname: str = Field(default="", max_length=64)
+    os: str = Field(default="", max_length=64)
+    username: str = Field(default="", max_length=64)
+    machine_fingerprint: str = Field(default="", max_length=32)
+
+
+class ClientAuthRefreshIn(BaseModel):
+    client_id: str = Field(..., min_length=3, max_length=64)
+    refresh_token: str = Field(..., min_length=16, max_length=128)
+    ts: int = Field(...)
+    sig: str = Field(..., min_length=128, max_length=128)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="mobile-use relay",
-        version="0.10.6",
+        version="0.13.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
     app.state.mobile_relay = MobileRelay()
+    app.state.client_auth = ClientAuthStore()
     app.include_router(router)
     app.include_router(ws_router)
 
@@ -87,8 +108,8 @@ def _list_skill_files(base: Path) -> dict[str, Path]:
 
 
 @router.get("/skill/manifest")
-async def skill_manifest(authorization: str | None = Header(default=None)):
-    _require_operator_token(authorization)
+async def skill_manifest(request: Request, authorization: str | None = Header(default=None)):
+    _require_operator_token(authorization, request)
     base = _skill_dir()
     files = _list_skill_files(base)
     entries = {}
@@ -103,15 +124,35 @@ async def skill_manifest(authorization: str | None = Header(default=None)):
 
 @router.get("/skill/file")
 async def skill_file(
+    request: Request,
     path: str = Query(..., min_length=1, max_length=128),
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization)
+    _require_operator_token(authorization, request)
     files = _list_skill_files(_skill_dir())
     target = files.get(path)
     if target is None or not target.is_file():
         raise HTTPException(status_code=404, detail="skill_file_not_found")
     return FileResponse(target, media_type="application/octet-stream", filename=None)
+
+
+def _client_auth_from_request(request: Request) -> ClientAuthStore:
+    store = getattr(request.app.state, "client_auth", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="client_auth_not_ready")
+    return store
+
+
+def _real_client_ip(request: Request | None) -> str:
+    if request is None:
+        return ""
+    x_real = (request.headers.get("x-real-ip") or "").strip()
+    if x_real:
+        return x_real
+    x_fwd = (request.headers.get("x-forwarded-for") or "").strip()
+    if x_fwd:
+        return x_fwd.split(",")[0].strip()
+    return request.client.host if request.client else ""
 
 
 def _relay_from_request(request: Request) -> MobileRelay:
@@ -121,15 +162,72 @@ def _relay_from_request(request: Request) -> MobileRelay:
     return relay
 
 
-def _require_operator_token(authorization: str | None) -> None:
+def _require_operator_token(authorization: str | None, request: Request | None = None) -> dict | None:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() == "bearer" and token.startswith("mba_") and request is not None:
+        try:
+            return _client_auth_from_request(request).authenticate_bearer(token, _real_client_ip(request))
+        except ClientAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
     expected = os.getenv("MOBILE_USE_OPERATOR_TOKEN")
     if not expected:
         if os.getenv("MOBILE_USE_ALLOW_INSECURE_DEV") == "1":
-            return
+            return None
         raise HTTPException(status_code=503, detail="operator_token_not_configured")
-    scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not secrets.compare_digest(token, expected):
         raise HTTPException(status_code=401, detail="operator_token_required")
+    return None
+
+
+@router.post("/auth/request")
+async def request_client_auth(request: Request, payload: ClientAuthRequestIn):
+    store = _client_auth_from_request(request)
+    relay = _relay_from_request(request)
+    source_ip = _real_client_ip(request)
+    try:
+        request_id, target_id, req_payload = store.submit_auth_request(
+            code=payload.code,
+            client_id=payload.client_id,
+            name=payload.name,
+            slot=payload.slot,
+            pubkey=payload.pubkey,
+            hostname=payload.hostname,
+            os_info=payload.os,
+            username=payload.username,
+            machine_fingerprint=payload.machine_fingerprint,
+            source_ip=source_ip,
+        )
+    except ClientAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+    pushed = await relay.send_control(target_id, {"type": "client_auth_request", "request": req_payload})
+    if not pushed:
+        raise HTTPException(status_code=409, detail={"code": "target_offline", "message": "phone is currently offline"})
+    return {"status": "pending", "request_id": request_id, "target_id": target_id}
+
+
+@router.get("/auth/poll/{request_id}")
+async def poll_client_auth(request: Request, request_id: str):
+    store = _client_auth_from_request(request)
+    try:
+        return store.poll_auth_request(request_id)
+    except ClientAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+@router.post("/auth/refresh")
+async def refresh_client_auth(request: Request, payload: ClientAuthRefreshIn):
+    store = _client_auth_from_request(request)
+    try:
+        return store.refresh_access_token(
+            client_id=payload.client_id,
+            refresh_token=payload.refresh_token,
+            ts=payload.ts,
+            sig_hex=payload.sig,
+            source_ip=_real_client_ip(request),
+        )
+    except ClientAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 def _allowed_target_ids() -> set[str]:
@@ -170,7 +268,7 @@ async def list_targets(
     request: Request,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization)
+    _require_operator_token(authorization, request)
     relay = _relay_from_request(request)
     return {"targets": relay.list_targets()}
 
@@ -181,7 +279,7 @@ async def target_status(
     target_id: str,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization)
+    _require_operator_token(authorization, request)
     relay = _relay_from_request(request)
     return relay.target_status(target_id)
 
@@ -192,10 +290,14 @@ async def dispatch_action(
     payload: DispatchActionIn,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization)
+    _require_operator_token(authorization, request)
     relay = _relay_from_request(request)
+    action = dict(payload.action)
+    src_ip = _real_client_ip(request)
+    if src_ip:
+        action["_sourceIp"] = src_ip
     try:
-        return await relay.dispatch_action(target_id=payload.target_id, action=payload.action)
+        return await relay.dispatch_action(target_id=payload.target_id, action=action)
     except RelayError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -244,6 +346,31 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
                     await ws.send_json({"type": "pong", "ts": msg.get("ts")})
                     continue
                 if msg.get("type") == "pong":
+                    continue
+                if msg.get("type") == "pairing_code_create":
+                    ws.app.state.client_auth.register_pairing_code(
+                        target_id,
+                        str(msg.get("code") or ""),
+                        msg.get("expiresAtMs"),
+                    )
+                    continue
+                if msg.get("type") == "client_auth_decision":
+                    ws.app.state.client_auth.decide_auth_request(
+                        target_id,
+                        str(msg.get("requestId") or ""),
+                        bool(msg.get("approved", False)),
+                        bool(msg.get("trusted", False)),
+                    )
+                    continue
+                if msg.get("type") == "client_revoke":
+                    ws.app.state.client_auth.revoke_client(target_id, str(msg.get("clientId") or ""))
+                    continue
+                if msg.get("type") == "client_trust_update":
+                    ws.app.state.client_auth.set_trusted(
+                        target_id,
+                        str(msg.get("clientId") or ""),
+                        bool(msg.get("trusted", False)),
+                    )
                     continue
                 msg["target_id"] = target_id
                 await relay.handle_message(msg)

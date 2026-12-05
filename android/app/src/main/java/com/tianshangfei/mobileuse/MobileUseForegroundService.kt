@@ -91,6 +91,7 @@ class MobileUseForegroundService : Service() {
         private const val NOTIFICATION_ID = 9001
         private const val TAKEOVER_CHANNEL_ID = "tianshangfei_takeover"
         private const val TAKEOVER_NOTIFICATION_ID = 9002
+        private const val AUTH_NOTIFICATION_ID = 9003
         private const val IDLE_CHECK_INTERVAL_MS = 15_000L
         private const val HEARTBEAT_ALARM_MS = 45_000L
         private val BACKGROUND = ExecutionTarget(DisplayMode.BACKGROUND)
@@ -115,6 +116,8 @@ class MobileUseForegroundService : Service() {
     }
 
     private lateinit var prefs: SharedPreferences
+    lateinit var clientsStore: AuthorizedClientsStore
+        private set
     private lateinit var helperHub: BackgroundHelperHub
     private lateinit var backgroundDisplay: BackgroundDisplayPool
     private lateinit var previewController: FloatingPreviewController
@@ -172,6 +175,7 @@ class MobileUseForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        clientsStore = AuthorizedClientsStore(this)
         ensureNotificationChannel()
 
         helperHub = BackgroundHelperHub.get(this)
@@ -281,7 +285,120 @@ class MobileUseForegroundService : Service() {
                         .put("displayTargetProtocol", 2),
                 ),
         )
+        // 重连后同步当前未过期的 1 小时配对码到 Relay
+        val activeCode = clientsStore.activePairingCode
+        val activeExp = clientsStore.activePairingExpiresAtMs
+        if (activeCode != null && activeExp > System.currentTimeMillis()) {
+            relay.send(
+                JSONObject()
+                    .put("type", "pairing_code_create")
+                    .put("code", activeCode)
+                    .put("expiresAtMs", activeExp),
+            )
+        }
         updateNotification()
+    }
+
+    fun generateAndPushPairingCode(): String? {
+        if (!::relay.isInitialized || !relay.connected) return null
+        val (code, expMs) = clientsStore.createPairingCode()
+        relay.send(
+            JSONObject()
+                .put("type", "pairing_code_create")
+                .put("code", code)
+                .put("expiresAtMs", expMs),
+        )
+        return code
+    }
+
+    fun onClientAuthRequest(reqObj: JSONObject?) {
+        if (reqObj == null) return
+        val reqId = reqObj.optString("requestId", "").trim()
+        val cid = reqObj.optString("clientId", "").trim()
+        val pub = reqObj.optString("pubkeyHex", "").trim()
+        if (reqId.isEmpty() || cid.isEmpty() || pub.length != 64) return
+        val req = com.tianshangfei.mobileuse.core.ClientAuthPolicy.PendingAuthRequest(
+            requestId = reqId,
+            clientId = cid,
+            name = reqObj.optString("name", cid),
+            slot = reqObj.optString("slot", "default"),
+            pubkeyHex = pub,
+            hostname = reqObj.optString("hostname", ""),
+            os = reqObj.optString("os", ""),
+            username = reqObj.optString("username", ""),
+            machineFingerprint = reqObj.optString("machineFingerprint", ""),
+            sourceIp = reqObj.optString("sourceIp", ""),
+            createdAtMs = reqObj.optLong("createdAtMs", System.currentTimeMillis()),
+        )
+        clientsStore.addPendingRequest(req)
+        postClientAuthNotification(req)
+    }
+
+    fun decideClientAuth(requestId: String, approved: Boolean, trusted: Boolean) {
+        if (approved) {
+            clientsStore.approveRequest(requestId, trusted)
+        } else {
+            clientsStore.rejectRequest(requestId)
+        }
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(AUTH_NOTIFICATION_ID)
+        }
+        if (::relay.isInitialized) {
+            relay.send(
+                JSONObject()
+                    .put("type", "client_auth_decision")
+                    .put("requestId", requestId)
+                    .put("approved", approved)
+                    .put("trusted", trusted),
+            )
+        }
+    }
+
+    fun revokeAuthorizedClient(clientId: String) {
+        clientsStore.revokeClient(clientId)
+        if (::relay.isInitialized) {
+            relay.send(
+                JSONObject()
+                    .put("type", "client_revoke")
+                    .put("clientId", clientId),
+            )
+        }
+    }
+
+    fun setClientTrusted(clientId: String, trusted: Boolean) {
+        clientsStore.setTrusted(clientId, trusted)
+        if (::relay.isInitialized) {
+            relay.send(
+                JSONObject()
+                    .put("type", "client_trust_update")
+                    .put("clientId", clientId)
+                    .put("trusted", trusted),
+            )
+        }
+    }
+
+    private fun postClientAuthNotification(req: com.tianshangfei.mobileuse.core.ClientAuthPolicy.PendingAuthRequest) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            val openIntent = PendingIntent.getActivity(
+                this,
+                9204,
+                Intent(this, AuthorizedClientsActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val detail = "${req.name} (${req.hostname.ifBlank { req.os }}) · IP ${req.sourceIp.ifBlank { "-" }} · 槽位 ${req.slot}"
+            val n = Notification.Builder(this, TAKEOVER_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_fly)
+                .setContentTitle("新电脑申请授权：${req.name}")
+                .setContentText(detail)
+                .setStyle(Notification.BigTextStyle().bigText("$detail\n点击进入「已授权电脑」核对并批准或拒绝"))
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .build()
+            nm.notify(AUTH_NOTIFICATION_ID, n)
+        }
     }
 
     fun onConnectionStateChanged() {
@@ -308,8 +425,24 @@ class MobileUseForegroundService : Service() {
     }
 
     fun handleAction(rawAction: JSONObject): JSONObject {
-        val action = envelopeVerifier.verifyAndUnwrap(deviceId(), rawAction, OPERATOR_PUBKEY)
-            ?: return errorResult(rawAction, "unauthorized_operator", "missing or invalid E2E operator signature")
+        val verified = envelopeVerifier.verifyMultiClient(
+            targetId = deviceId(),
+            rawAction = rawAction,
+            legacyPubKeyHex = OPERATOR_PUBKEY,
+            allowLegacySharedKey = clientsStore.allowLegacySharedKey(),
+            clientLookup = { cid -> clientsStore.getClient(cid) },
+        )
+        if (!verified.ok || verified.payload == null) {
+            return errorResult(
+                rawAction,
+                verified.errorCode ?: "unauthorized_operator",
+                verified.errorMessage ?: "missing or invalid E2E operator signature",
+            )
+        }
+        verified.clientId?.let { cid ->
+            clientsStore.touchActivity(cid, rawAction.optString("_sourceIp", ""))
+        }
+        val action = verified.payload
         val actionId = action.optString("actionId", "")
         idempotency.get(actionId)?.let { return it }
         ActionValidator.validate(action)?.let { code ->

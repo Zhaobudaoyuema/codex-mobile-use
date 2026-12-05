@@ -36,6 +36,10 @@
         </activity>
 
         <activity android:name=".wireless.WirelessDebugActivity" android:exported="false" />
+        <activity
+            android:name=".AuthorizedClientsActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
         <receiver android:name=".wireless.WirelessPairingReceiver" android:exported="false" />
 
         <service

@@ -134,6 +134,9 @@ class MainActivity : Activity() {
         }
 
         findViewById<View>(R.id.row_helper_state).setOnClickListener { openWirelessDebug() }
+        findViewById<View>(R.id.row_authorized_clients).setOnClickListener {
+            startActivity(Intent(this, AuthorizedClientsActivity::class.java))
+        }
         findViewById<Button>(R.id.open_wireless_debug_settings).setOnClickListener { openWirelessDebug() }
 
         findViewById<Button>(R.id.copy_device_code).setOnClickListener {
@@ -300,6 +303,25 @@ class MainActivity : Activity() {
         val secondaryTextAction = findViewById<Button>(R.id.secondary_text_action)
         val checkRelayState = findViewById<TextView>(R.id.check_relay_state)
         val checkHelperState = findViewById<TextView>(R.id.check_helper_state)
+        val checkClientsState = findViewById<TextView>(R.id.check_clients_state)
+
+        val clientsStore = service?.clientsStore
+        val pendingAuthCount = clientsStore?.listPendingRequests()?.size ?: 0
+        val activeClientsCount = clientsStore?.activeClientCount() ?: 0
+        when {
+            pendingAuthCount > 0 -> {
+                checkClientsState.text = "$pendingAuthCount 条待审批 ›"
+                checkClientsState.setTextColor(getColor(R.color.status_attention))
+            }
+            activeClientsCount > 0 -> {
+                checkClientsState.text = "$activeClientsCount 台已授权 ›"
+                checkClientsState.setTextColor(getColor(R.color.status_ok))
+            }
+            else -> {
+                checkClientsState.text = "添加电脑 ›"
+                checkClientsState.setTextColor(getColor(R.color.text_secondary))
+            }
+        }
 
         val overlayStatus = findViewById<TextView>(R.id.overlay_permission_status)
         val batteryPermission = findViewById<TextView>(R.id.battery_permission_status)

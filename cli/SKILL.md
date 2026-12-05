@@ -15,7 +15,20 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 **v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；支持多轮对话热切复用已有 App 页面，空闲 10 分钟自动销毁虚拟屏并还原静音。
 
-**在线同步（多电脑零维护）**：执行 `list` / `device-status` 时 CLI 会自动从云端 Relay 静默检查并热更新本目录的 `SKILL.md`、`mobile_operator.py` 和 `references/*`（绝不动本地 `operator.env`）；也可随时手动运行 `python3 <skill目录>/mobile_operator.py self-update` 立即拉取最新版。
+**在线同步（多电脑零维护）**：执行 `list` / `device-status` 时 CLI 会自动从云端 Relay 静默检查并热更新本目录的 `SKILL.md`、`mobile_operator.py` 和 `references/*`（绝不动本地 `operator.env`）；也可随时手动运行 `python3 <skill目录>/mobile_operator.py self-update
+python3 <skill目录>/mobile_operator.py auth-status
+python3 <skill目录>/mobile_operator.py --slot <槽位> auth-login --code <1小时配对码> --name "<本机AI名称>"` 立即拉取最新版。
+
+## 首次接入与独立设备授权（一机一钥）
+
+每台电脑/云主机使用**独立的本地 Ed25519 私钥**（严禁多台电脑共享同一份私钥）：
+1. 如果本机尚未授权（`auth-status` 无 `clientId` 或收到 `client_revoked` / `client_idle_expired` / `client_expired`）：请向用户索取手机「天上飞 → 已授权电脑 → + 生成 1 小时配对码」里的一次性配对码。
+2. 根据自己当前的运行环境起一个清晰易辨认的名称（例如 `Codex云主机`、`Muse云电脑`、`MacBook本机`）与独立槽位（如 `--slot cloud` / `--slot muse`），运行：
+   ```text
+   python3 <skill目录>/mobile_operator.py --base-url <Relay地址> --slot <槽位> auth-login --code <配对码> --name "<本机AI名称>"
+   ```
+   CLI 会自动在本地生成 Ed25519 密钥对，并自动上报主机名、系统版本、用户名、机器指纹与公钥指纹供用户在手机端核对批准。
+3. 批准后有效期默认 **7 天闲置自动失效 / 最长 30 天**（访问令牌 24 小时由 CLI 自动静默续期；用户在手机可随时一键吊销单台电脑，也可将主力本机设为长期信任）。
 
 ## 开始前
 
@@ -55,6 +68,8 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 ```text
 python3 <skill目录>/mobile_operator.py list
 python3 <skill目录>/mobile_operator.py self-update
+python3 <skill目录>/mobile_operator.py auth-status
+python3 <skill目录>/mobile_operator.py --slot <槽位> auth-login --code <1小时配对码> --name "<本机AI名称>"
 python3 <skill目录>/mobile_operator.py status <device_id>
 python3 <skill目录>/mobile_operator.py device-status <device_id>
 python3 <skill目录>/mobile_operator.py apps <device_id> --timeout 30

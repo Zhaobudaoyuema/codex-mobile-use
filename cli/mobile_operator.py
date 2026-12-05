@@ -4,10 +4,14 @@
 默认所有界面动作均发往后台虚拟屏，不抢占用户主屏。
 """
 import argparse
+import getpass
 import hashlib
 import json
 import os
+import platform
 import re
+import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -20,9 +24,17 @@ _DIRECT_OPENER = build_opener(ProxyHandler({}))
 _PROXY_OPENER = build_opener()
 
 try:
-    from .e2e_signer import sign_action as _sign_action
+    from .e2e_signer import (
+        generate_keypair_hex as _generate_keypair_hex,
+        sign_action as _sign_action,
+        sign_refresh_proof as _sign_refresh_proof,
+    )
 except ImportError:
-    from e2e_signer import sign_action as _sign_action
+    from e2e_signer import (
+        generate_keypair_hex as _generate_keypair_hex,
+        sign_action as _sign_action,
+        sign_refresh_proof as _sign_refresh_proof,
+    )
 
 USER_CONFIG_PATH = Path(
     os.environ.get(
@@ -115,30 +127,99 @@ def resolve_package_name(name):
     return _APP_ALIASES.get(raw.lower(), raw)
 
 
+_CONFIG_KEYS = {
+    "MOBILE_USE_BASE_URL",
+    "MOBILE_USE_OPERATOR_TOKEN",
+    "MOBILE_USE_OPERATOR_PRIVATE_KEY",
+    "MOBILE_USE_DEFAULT_DEVICE_ID",
+    "MOBILE_USE_SLOT",
+    "MOBILE_USE_CLIENT_ID",
+    "MOBILE_USE_REFRESH_TOKEN",
+    "MOBILE_USE_ACCESS_EXPIRES_AT",
+}
+
+
+def _active_config_path():
+    if USER_CONFIG_PATH.is_file():
+        return USER_CONFIG_PATH
+    sibling = Path(__file__).resolve().parent / "operator.env"
+    if sibling.is_file():
+        return sibling
+    return USER_CONFIG_PATH
+
+
 def _load_user_config():
     """Read the local operator endpoint/token/key without changing process-wide environment."""
-    candidates = [USER_CONFIG_PATH, Path(__file__).resolve().parent / "operator.env"]
-    lines = None
-    for path in candidates:
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            break
-        except (FileNotFoundError, OSError):
-            continue
-    if not lines:
+    path = _active_config_path()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (FileNotFoundError, OSError):
         return {}
     config = {}
     for line in lines:
         key, separator, value = line.strip().partition("=")
-        if separator and key in {
-            "MOBILE_USE_BASE_URL",
-            "MOBILE_USE_OPERATOR_TOKEN",
-            "MOBILE_USE_OPERATOR_PRIVATE_KEY",
-            "MOBILE_USE_DEFAULT_DEVICE_ID",
-            "MOBILE_USE_SLOT",
-        }:
+        if separator and key in _CONFIG_KEYS:
             config[key] = value
     return config
+
+
+def _save_user_config(updates):
+    """Persist updated auth keys to operator.env with strict 0600 permissions."""
+    path = _active_config_path()
+    current = _load_user_config()
+    current.update({k: str(v) for k, v in updates.items() if k in _CONFIG_KEYS and v is not None})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join(f"{k}={v}" for k, v in current.items() if v != "") + "\n"
+    tmp = path.with_suffix(".env.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    USER_CONFIG.clear()
+    USER_CONFIG.update(current)
+
+
+def _collect_machine_info():
+    """Collect privacy-preserving local computer metadata for phone approval & audit."""
+    hostname = socket.gethostname() or "unknown"
+    os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
+    try:
+        username = getpass.getuser()
+    except Exception:
+        username = os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    raw_id = ""
+    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            text = Path(candidate).read_text(encoding="utf-8").strip()
+            if text:
+                raw_id = text
+                break
+        except OSError:
+            pass
+    if not raw_id and platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                timeout=2,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if m:
+                raw_id = m.group(1)
+        except Exception:
+            pass
+    if not raw_id:
+        raw_id = f"{uuid.getnode()}:{hostname}"
+    fp = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
+    return {
+        "hostname": hostname[:64],
+        "os": os_info[:64],
+        "username": username[:64],
+        "machine_fingerprint": fp,
+    }
 
 
 USER_CONFIG = _load_user_config()
@@ -179,11 +260,137 @@ def base_url_from_env():
 
 
 def operator_token():
+    _maybe_refresh_access_token()
     return os.environ.get("MOBILE_USE_OPERATOR_TOKEN") or USER_CONFIG.get("MOBILE_USE_OPERATOR_TOKEN")
 
 
 def operator_private_key():
     return os.environ.get("MOBILE_USE_OPERATOR_PRIVATE_KEY") or USER_CONFIG.get("MOBILE_USE_OPERATOR_PRIVATE_KEY")
+
+
+def operator_client_id():
+    return os.environ.get("MOBILE_USE_CLIENT_ID") or USER_CONFIG.get("MOBILE_USE_CLIENT_ID") or None
+
+
+def _maybe_refresh_access_token(force=False):
+    """Silently rotate 24h access token using refresh token + Ed25519 proof before expiry."""
+    if os.environ.get("MOBILE_USE_OPERATOR_TOKEN"):
+        return False
+    cid = USER_CONFIG.get("MOBILE_USE_CLIENT_ID")
+    rtok = USER_CONFIG.get("MOBILE_USE_REFRESH_TOKEN")
+    priv = USER_CONFIG.get("MOBILE_USE_OPERATOR_PRIVATE_KEY")
+    if not (cid and rtok and priv):
+        return False
+    try:
+        exp = int(USER_CONFIG.get("MOBILE_USE_ACCESS_EXPIRES_AT") or "0")
+    except ValueError:
+        exp = 0
+    now = int(time.time())
+    if not force and exp > now + 600:
+        return False
+    try:
+        ts, sig_hex = _sign_refresh_proof(cid, rtok, priv, now_sec=now)
+        status, body = request_json(
+            "POST",
+            "/api/mobile/auth/refresh",
+            {"client_id": cid, "refresh_token": rtok, "ts": ts, "sig": sig_hex},
+            timeout=15,
+        )
+        if status == 200 and isinstance(body, dict) and body.get("access_token"):
+            _save_user_config({
+                "MOBILE_USE_OPERATOR_TOKEN": body["access_token"],
+                "MOBILE_USE_ACCESS_EXPIRES_AT": body.get("access_expires_at", now + 86400),
+            })
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def auth_login(args):
+    """Pair this computer with the phone using a 1-hour single-use pairing code and a local Ed25519 keypair."""
+    priv_hex, pub_hex = _generate_keypair_hex()
+    machine = _collect_machine_info()
+    client_id = f"cli-{uuid.uuid4().hex[:10]}"
+    slot = args.slot or os.environ.get("MOBILE_USE_SLOT") or "default"
+    name = (args.name or "").strip() or f"{machine['username'] or 'agent'}@{machine['hostname']}"
+
+    status, body = request_json(
+        "POST",
+        "/api/mobile/auth/request",
+        {
+            "code": args.code.strip().upper(),
+            "client_id": client_id,
+            "name": name,
+            "slot": slot,
+            "pubkey": pub_hex,
+            **machine,
+        },
+        timeout=15,
+    )
+    if status != 200 or not isinstance(body, dict) or not body.get("request_id"):
+        print_json({"status": status, "body": body})
+        return 1
+
+    request_id = body["request_id"]
+    sys.stderr.write(
+        f"[mobile-use] 已向手机提交授权申请（名称={name}, 槽位={slot}, 公钥指纹={pub_hex[:12]}），请在手机「天上飞 → 已授权电脑」点批准…\n"
+    )
+    sys.stderr.flush()
+
+    deadline = time.time() + max(30, int(args.wait_timeout))
+    while time.time() < deadline:
+        time.sleep(2.0)
+        p_status, p_body = request_json("GET", f"/api/mobile/auth/poll/{quote(request_id)}", timeout=15)
+        if p_status != 200 or not isinstance(p_body, dict):
+            continue
+        state = p_body.get("status")
+        if state == "pending":
+            continue
+        if state == "rejected":
+            print_json({"status": "rejected", "detail": "authorization was rejected on the phone"})
+            return 1
+        if state == "approved":
+            _save_user_config({
+                "MOBILE_USE_BASE_URL": base_url_from_env(),
+                "MOBILE_USE_CLIENT_ID": client_id,
+                "MOBILE_USE_OPERATOR_TOKEN": p_body["access_token"],
+                "MOBILE_USE_REFRESH_TOKEN": p_body["refresh_token"],
+                "MOBILE_USE_ACCESS_EXPIRES_AT": p_body["access_expires_at"],
+                "MOBILE_USE_OPERATOR_PRIVATE_KEY": priv_hex,
+                "MOBILE_USE_DEFAULT_DEVICE_ID": p_body["target_id"],
+                "MOBILE_USE_SLOT": p_body.get("slot") or slot,
+            })
+            print_json({
+                "status": "approved",
+                "clientId": client_id,
+                "name": name,
+                "targetId": p_body["target_id"],
+                "slot": p_body.get("slot") or slot,
+                "trusted": p_body.get("trusted", False),
+                "pubkeyFingerprint": pub_hex[:12],
+                "machine": machine,
+                "configPath": str(_active_config_path()),
+            })
+            return 0
+    print_json({"status": "timeout", "detail": "timed out waiting for phone approval"})
+    return 1
+
+
+def auth_status(args):
+    cid = operator_client_id()
+    exp = USER_CONFIG.get("MOBILE_USE_ACCESS_EXPIRES_AT")
+    print_json({
+        "status": "ok",
+        "mode": "per_client_v2" if cid else "legacy_shared_v1",
+        "clientId": cid,
+        "slot": _resolve_slot(args),
+        "defaultDeviceId": USER_CONFIG.get("MOBILE_USE_DEFAULT_DEVICE_ID"),
+        "accessExpiresAt": int(exp) if exp and exp.isdigit() else None,
+        "configPath": str(_active_config_path()),
+        "machine": _collect_machine_info(),
+    })
+    return 0
 
 
 def print_json(value):
@@ -316,14 +523,27 @@ def dispatch(args):
 
 def _dispatch_raw(target_id, action, timeout=20):
     priv_key = operator_private_key()
-    signed = _sign_action(target_id, action, priv_key) if priv_key else action
-    return request_json(
+    cid = operator_client_id()
+    signed = _sign_action(target_id, action, priv_key, client_id=cid) if priv_key else action
+    status, body = request_json(
         "POST",
         "/api/mobile/dispatch",
         {"target_id": target_id, "action": signed},
         timeout=timeout,
         token=operator_token(),
     )
+    if status == 401 and isinstance(body, dict):
+        detail = body.get("detail")
+        code = detail.get("code") if isinstance(detail, dict) else detail
+        if code == "access_token_expired" and _maybe_refresh_access_token(force=True):
+            status, body = request_json(
+                "POST",
+                "/api/mobile/dispatch",
+                {"target_id": target_id, "action": signed},
+                timeout=timeout,
+                token=operator_token(),
+            )
+    return status, body
 
 
 def _save_vision_fallback_screenshot(args, body):
@@ -1030,6 +1250,13 @@ def build_parser():
     sub.add_parser("list", help="list known devices")
     sub.add_parser("self-update", help="sync latest SKILL.md, mobile_operator.py, and references online from Relay (preserves operator.env)")
 
+    a_login = sub.add_parser("auth-login", help="authorize this computer with a 1-hour pairing code from the phone (generates local Ed25519 keypair)")
+    a_login.add_argument("--code", required=True, help="1-hour single-use pairing code shown in '天上飞 → 已授权电脑'")
+    a_login.add_argument("--name", default=None, help="descriptive computer/agent name (e.g. 'Muse云电脑', 'Codex云主机', 'MacBook Pro')")
+    a_login.add_argument("--wait-timeout", type=int, default=180, help="seconds to wait for phone approval (default 180)")
+
+    sub.add_parser("auth-status", help="show current computer's authorization identity and local machine info")
+
     status = sub.add_parser("status", help="show one device status")
     status.add_argument("target_id")
 
@@ -1274,6 +1501,10 @@ def main():
         return list_devices(args)
     if args.command_name == "self-update":
         return self_update(args)
+    if args.command_name == "auth-login":
+        return auth_login(args)
+    if args.command_name == "auth-status":
+        return auth_status(args)
     if args.command_name == "status":
         return device_status(args)
     if args.command_name == "shortcut-save":

@@ -23,6 +23,26 @@ object WirelessAdbPolicy {
 
     fun pairingCode(raw: String): String? = raw.trim().takeIf { Regex("[0-9]{6}").matches(it) }
 
+    /**
+     * 解析通知栏快捷回复：
+     * - 仅 6 位数字（如 "123456"）→ (null, "123456")，使用自动发现的端口
+     * - "端口 6位码" 或 "端口:6位码"（如 "39876 123456"）→ (39876, "123456")，免切后台手填端口兜底
+     */
+    fun parsePairingReply(raw: String): Pair<Int?, String>? {
+        val trimmed = raw.trim()
+        pairingCode(trimmed)?.let { return null to it }
+        val parts = trimmed.split(Regex("[\\s:,：/]+")).filter { it.isNotBlank() }
+        if (parts.size == 2) {
+            val p0 = port(parts[0])
+            val c1 = pairingCode(parts[1])
+            if (p0 != null && c1 != null) return p0 to c1
+            val c0 = pairingCode(parts[0])
+            val p1 = port(parts[1])
+            if (c0 != null && p1 != null) return p1 to c0
+        }
+        return null
+    }
+
     /** 配对端口只来自配对发现或本次手填，绝不复用连接端口缓存。 */
     fun pairingCandidates(manualPort: Int?, discovered: Collection<Int> = emptyList()): List<Int> =
         if (manualPort != null) listOf(manualPort).filter { it in 1..65535 }

@@ -119,6 +119,8 @@ class WirelessDebugActivity : Activity() {
             pendingNotificationStart = false
             pendingPairingPort = null
             manager.startPairing(port)
+            toast("已开始后台监听，即将打开系统无线调试；点“使用配对码配对”后直接在通知栏填码")
+            openWirelessDebugging()
             return
         }
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -145,6 +147,7 @@ class WirelessDebugActivity : Activity() {
         ) {
             // 只恢复这一次待处理点击，不由 onResume 再重复启动。
             manager.startPairing(port)
+            openWirelessDebugging()
         } else {
             showNotificationBlocked()
         }

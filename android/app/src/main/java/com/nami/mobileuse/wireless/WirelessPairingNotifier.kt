@@ -37,12 +37,18 @@ object WirelessPairingNotifier {
             manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    fun searching(context: Context) = show(context, "正在查找配对窗口", "请回到无线调试，点“使用配对码配对”", null, true)
+    fun searching(context: Context) = show(
+        context,
+        "正在监听无线调试配对",
+        "请点击系统“使用配对码配对”；发现端口后直接点下方填写 6 位码，无需切回天上飞",
+        null,
+        true,
+    )
 
     fun input(context: Context, port: Int?, error: String? = null) = show(
         context,
-        "输入六位配对码",
-        error ?: if (port == null) "未自动找到端口；也可返回天上飞手填配对端口" else "已找到本机配对服务，无需离开系统配对窗口",
+        if (port != null) "已发现配对端口 $port · 点下方填 6 位码" else "输入配对码（无需切回天上飞）",
+        error ?: if (port == null) "未自动发现端口时，可直接填“端口 6位码”（如 39876 123456）" else "不要关闭系统弹窗，直接在通知栏回复 6 位配对码即可自动配对",
         port,
         true,
     )
@@ -90,7 +96,7 @@ object WirelessPairingNotifier {
     }
 
     private fun replyAction(context: Context, port: Int?): Notification.Action {
-        val remote = RemoteInput.Builder(KEY_CODE).setLabel("六位配对码").setAllowFreeFormInput(true).build()
+        val remote = RemoteInput.Builder(KEY_CODE).setLabel("6位配对码（或 端口 6位码）").setAllowFreeFormInput(true).build()
         val intent = Intent(context, WirelessPairingReceiver::class.java).setAction(ACTION_SUBMIT)
             .putExtra(EXTRA_GENERATION, WirelessAdbManager.get(context).pairingGeneration())
         port?.let { intent.putExtra(EXTRA_PORT, it) }

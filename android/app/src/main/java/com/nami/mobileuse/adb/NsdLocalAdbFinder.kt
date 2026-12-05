@@ -66,6 +66,62 @@ class NsdLocalAdbFinder(context: Context) {
         return ports.toList()
     }
 
+    /**
+     * 持续监听本机配对服务（类似 Shizuku），用户打开系统「使用配对码配对」弹窗的瞬间立刻回调端口，
+     * 直到配对完成、被取消或超过 timeoutMs。
+     */
+    fun watchPorts(serviceType: String, timeoutMs: Long, onPortFound: (Int) -> Unit) {
+        require(serviceType == AdbServiceTypes.PAIRING || serviceType == AdbServiceTypes.CONNECT)
+        require(timeoutMs > 0)
+        val events = LinkedBlockingQueue<Any>()
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onServiceFound(info: NsdServiceInfo) { events.offer(info) }
+            override fun onServiceLost(info: NsdServiceInfo) = Unit
+            override fun onDiscoveryStarted(serviceType: String) = Unit
+            override fun onDiscoveryStopped(serviceType: String) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { events.offer(FAILED) }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+        }
+        active[listener] = events
+        try {
+            nsd.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (error: RuntimeException) {
+            active.remove(listener)
+            throw error
+        }
+        val own = ownAddresses()
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var lastPort: Int? = null
+        try {
+            while (!Thread.currentThread().isInterrupted) {
+                val now = SystemClock.elapsedRealtime()
+                if (now >= deadline) break
+                val event = try {
+                    events.poll(deadline - now, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                when (event) {
+                    null -> break
+                    FAILED, CANCELLED -> break
+                    is NsdServiceInfo -> {
+                        val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtMost(RESOLVE_MS)
+                        if (remaining <= 0) break
+                        val port = resolve(event, remaining, own)
+                        if (port != null && port != lastPort) {
+                            lastPort = port
+                            onPortFound(port)
+                        }
+                    }
+                }
+            }
+        } finally {
+            active.remove(listener)
+            runCatching { nsd.stopServiceDiscovery(listener) }
+        }
+    }
+
     fun cancelAll() {
         active.values.forEach { it.offer(CANCELLED) }
         active.keys.forEach { listener -> runCatching { nsd.stopServiceDiscovery(listener) } }

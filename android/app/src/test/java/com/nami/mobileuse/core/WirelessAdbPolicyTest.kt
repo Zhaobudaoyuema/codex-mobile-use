@@ -30,6 +30,13 @@ class WirelessAdbPolicyTest {
         assertNull(WirelessAdbPolicy.pairingCode("12345"))
         assertNull(WirelessAdbPolicy.pairingCode("1234567"))
         assertNull(WirelessAdbPolicy.pairingCode("abcdef"))
+
+        assertEquals(null to "123456", WirelessAdbPolicy.parsePairingReply("123456"))
+        assertEquals(39876 to "123456", WirelessAdbPolicy.parsePairingReply("39876 123456"))
+        assertEquals(39876 to "123456", WirelessAdbPolicy.parsePairingReply("39876:123456"))
+        assertEquals(39876 to "123456", WirelessAdbPolicy.parsePairingReply("123456 39876"))
+        assertNull(WirelessAdbPolicy.parsePairingReply("39876"))
+        assertNull(WirelessAdbPolicy.parsePairingReply("99999 123456"))
     }
 
     @Test

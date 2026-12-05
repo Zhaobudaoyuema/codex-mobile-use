@@ -68,10 +68,17 @@ class WirelessAdbManager private constructor(context: Context) {
     fun pairingGeneration(): Long = pairGate.current()
 
     /** A reply queued by a cancelled notification must not create another pairing attempt. */
-    fun submitNotificationPairingCode(code: String, port: Int?, generation: Long) {
+    fun submitNotificationPairingCode(rawReply: String, port: Int?, generation: Long) {
         pairGate.commitIfCurrent(generation) {
             if (state == STATE_DISCOVERING || state == STATE_PAIR_INPUT) {
-                submitPairingCode(code, port)
+                val parsed = WirelessAdbPolicy.parsePairingReply(rawReply)
+                if (parsed == null) {
+                    detail = "请输入 6 位配对码（或“端口 6位码”，例如 39876 123456）"
+                    WirelessPairingNotifier.input(app, port ?: pairingPort, detail)
+                } else {
+                    val (inlinePort, code) = parsed
+                    submitPairingCode(code, inlinePort ?: port)
+                }
             }
         }
     }
@@ -164,7 +171,7 @@ class WirelessAdbManager private constructor(context: Context) {
         val token = pairGate.current()
         pairingPort = manualPort
         state = STATE_DISCOVERING
-        detail = if (manualPort == null) "正在发现本机配对服务" else "等待输入六位配对码"
+        detail = if (manualPort == null) "已开启持续监听（3 分钟内有效）；请前往无线调试点“使用配对码配对”" else "等待输入六位配对码"
         if (manualPort != null) {
             WirelessPairingNotifier.input(app, manualPort)
         } else {
@@ -173,20 +180,24 @@ class WirelessAdbManager private constructor(context: Context) {
         pairFuture = pairExecutor.submit {
             try {
                 if (manualPort == null) {
-                    val found = finder.findPorts(AdbServiceTypes.PAIRING, DISCOVERY_TIMEOUT_MS)
-                    pairGate.commitIfCurrent(token) {
-                        pairingPort = found.firstOrNull()
-                        state = STATE_PAIR_INPUT
-                        detail = if (found.isEmpty()) {
-                            "未找到配对端口；请确认配对窗口仍打开，或手填配对端口"
-                        } else {
-                            "已找到本机配对服务，请在通知中填写六位配对码"
+                    finder.watchPorts(AdbServiceTypes.PAIRING, PAIRING_WATCH_TIMEOUT_MS) { foundPort ->
+                        pairGate.commitIfCurrent(token) {
+                            pairingPort = foundPort
+                            state = STATE_PAIR_INPUT
+                            detail = "已自动发现配对端口 $foundPort，请直接在通知栏填写 6 位配对码"
+                            WirelessPairingNotifier.input(app, foundPort)
                         }
-                        WirelessPairingNotifier.input(app, pairingPort)
+                    }
+                    pairGate.commitIfCurrent(token) {
+                        if (pairingPort == null && state == STATE_DISCOVERING) {
+                            state = STATE_PAIR_INPUT
+                            detail = "3 分钟内未自动发现配对服务；可在通知栏输入“端口 6位码”或点重试"
+                            WirelessPairingNotifier.input(app, null, detail)
+                        }
                     }
                 }
             } catch (_: Throwable) {
-                pairGate.commitIfCurrent(token) { pairFailed("配对服务发现失败，请重试或手填配对端口") }
+                pairGate.commitIfCurrent(token) { pairFailed("配对服务监听失败，可在通知栏输入“端口 6位码”或重试") }
             } finally {
                 pairGate.closeResources(token)
             }
@@ -565,6 +576,7 @@ class WirelessAdbManager private constructor(context: Context) {
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_CONNECT_PORT = "connect_port"
         private const val DISCOVERY_TIMEOUT_MS = 7_000L
+        private const val PAIRING_WATCH_TIMEOUT_MS = 180_000L
         private const val PAIR_TIMEOUT_MS = 15_000
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val HANDOFF_TIMEOUT_MS = 15_000L

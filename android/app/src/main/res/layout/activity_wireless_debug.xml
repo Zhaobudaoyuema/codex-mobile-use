@@ -21,7 +21,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="先返回首页开启无障碍并允许后台虚拟屏，再按以下步骤配对。\n1. 在开发者选项中开启“USB 调试”和“无线调试”。USB 调试只是授权开关，不要求插线。\n2. 点下方“开始配对”，再回到系统无线调试，点“使用配对码配对”。不要关闭六位码窗口。\n3. 在弹出的天上飞通知中直接填写六位码。也可分屏后在此手填配对端口和码。\n4. 配对成功后保持“自动连接”，退出本页也会继续运行后台助手。\n\n重启手机或关闭无线调试后，需要手动重新开启无线调试；App 不会自动修改系统开关。" />
+            android:text="免切后台配对流程（不需要手填端口、不需要无障碍）：\n1. 确保开发者选项中已开启「USB 调试」和「无线调试」（不用插线）。\n2. 点下方蓝色按钮「一键开始配对」，App 会在后台持续监听 3 分钟并自动帮你跳转到系统「无线调试」。\n3. 点「使用配对码配对」弹窗出来后，不要切回天上飞——直接下拉通知栏点「填写配对码」，输入 6 位数字即可自动配对并连接后台助手！\n4. 如果自动监听没发现端口，直接在通知栏输入「端口 空格 6位码」（例如 39876 123456）同样免切后台。" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -67,7 +67,7 @@
             style="@style/PrimaryButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="开始配对 / 重试" />
+            android:text="一键开始配对（自动打开无线调试）" />
         <Button
             android:id="@+id/stop_pairing"
             style="@style/TextButton"

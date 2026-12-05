@@ -75,6 +75,8 @@ class BackgroundSourceStructureTest {
         assertTrue(source.contains("R.drawable.ic_stat_fly"))
         assertFalse(File("src/main/res/drawable/cloud_avatar.xml").exists())
         assertFalse(File("src/main/res/drawable/ic_stat_cloud.xml").exists())
+        assertFalse(source.contains("wss://"))
+        assertTrue(File("src/main/java/com/tianshangfei/mobileuse/UpdateManager.kt").readText().contains("BuildConfig.DEFAULT_UPDATE_URL"))
     }
 
     @Test

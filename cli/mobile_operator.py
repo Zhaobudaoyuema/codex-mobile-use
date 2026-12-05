@@ -14,6 +14,11 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+try:
+    from .e2e_signer import sign_action as _sign_action
+except ImportError:
+    from e2e_signer import sign_action as _sign_action
+
 USER_CONFIG_PATH = Path(
     os.environ.get(
         "MOBILE_USE_CONFIG",
@@ -31,7 +36,11 @@ def _load_user_config():
     config = {}
     for line in lines:
         key, separator, value = line.strip().partition("=")
-        if separator and key in {"MOBILE_USE_BASE_URL", "MOBILE_USE_OPERATOR_TOKEN"}:
+        if separator and key in {
+            "MOBILE_USE_BASE_URL",
+            "MOBILE_USE_OPERATOR_TOKEN",
+            "MOBILE_USE_OPERATOR_PRIVATE_KEY",
+        }:
             config[key] = value
     return config
 
@@ -76,6 +85,10 @@ def operator_token():
     return os.environ.get("MOBILE_USE_OPERATOR_TOKEN") or USER_CONFIG.get("MOBILE_USE_OPERATOR_TOKEN")
 
 
+def operator_private_key():
+    return os.environ.get("MOBILE_USE_OPERATOR_PRIVATE_KEY") or USER_CONFIG.get("MOBILE_USE_OPERATOR_PRIVATE_KEY")
+
+
 def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
@@ -85,13 +98,13 @@ def new_session_id():
 
 
 def list_devices(args):
-    status, body = request_json("GET", "/api/mobile/targets")
+    status, body = request_json("GET", "/api/mobile/targets", token=operator_token())
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
 
 def device_status(args):
-    status, body = request_json("GET", f"/api/mobile/targets/{quote(args.target_id)}")
+    status, body = request_json("GET", f"/api/mobile/targets/{quote(args.target_id)}", token=operator_token())
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
@@ -101,6 +114,9 @@ def dispatch(args):
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
     action.update(action_fields)
+    priv_key = operator_private_key()
+    if priv_key:
+        action = _sign_action(args.target_id, action, priv_key)
     status, body = request_json(
         "POST",
         "/api/mobile/dispatch",

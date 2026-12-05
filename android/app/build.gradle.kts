@@ -1,6 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val privateProps = Properties().apply {
+    val file = rootProject.file("local.private.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun privateSetting(key: String): String {
+    val raw = System.getenv(key)?.takeIf { it.isNotBlank() }
+        ?: privateProps.getProperty(key)?.trim().orEmpty()
+    return raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 android {
@@ -9,14 +22,20 @@ android {
 
     buildFeatures {
         aidl = true
+        buildConfig = true
     }
 
     defaultConfig {
         applicationId = "com.tianshangfei.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 36
-        versionName = "0.10.5"
+        versionCode = 37
+        versionName = "0.10.6"
+
+        buildConfigField("String", "DEFAULT_RELAY_URL", "\"${privateSetting("MOBILE_USE_RELAY_URL")}\"")
+        buildConfigField("String", "DEFAULT_UPDATE_URL", "\"${privateSetting("MOBILE_USE_UPDATE_URL")}\"")
+        buildConfigField("String", "DEVICE_SECRET", "\"${privateSetting("MOBILE_USE_DEVICE_SECRET")}\"")
+        buildConfigField("String", "OPERATOR_PUBKEY", "\"${privateSetting("MOBILE_USE_OPERATOR_PUBKEY")}\"")
     }
 
     lint {

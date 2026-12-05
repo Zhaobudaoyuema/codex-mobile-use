@@ -62,6 +62,10 @@ class UpdateManager(
     private var pendingApk: File? = null
 
     fun checkAndInstall() {
+        if (LATEST_URL.isBlank()) {
+            status("未配置更新源地址")
+            return
+        }
         status("正在检查更新…")
         client.newCall(Request.Builder().url(LATEST_URL).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = status("检查更新失败:${e.message ?: "network error"}")
@@ -217,7 +221,6 @@ class UpdateManager(
 
     companion object {
         const val ACTION_INSTALL_STATUS = "com.tianshangfei.mobileuse.INSTALL_STATUS"
-        const val LATEST_URL =
-            "https://relay.example.com/your-private-route/updates/latest.json"
+        val LATEST_URL: String = BuildConfig.DEFAULT_UPDATE_URL
     }
 }

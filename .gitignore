@@ -6,6 +6,7 @@ android/app/build/
 android/.gradle/
 local.properties
 android/local.properties
+android/local.private.properties
 
 # Python
 .venv/

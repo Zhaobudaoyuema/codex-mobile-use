@@ -56,8 +56,11 @@ class RelayClient(
         val key = service.deviceKey()
         val wsUrl = "$url/ws/mobile/target?id=$deviceId" + (if (key.isNotBlank()) "&key=$key" else "")
 
-        val request = Request.Builder().url(wsUrl).build()
-        ws = client.newWebSocket(request, listener)
+        val requestBuilder = Request.Builder().url(wsUrl)
+        if (MobileUseForegroundService.DEVICE_SECRET.isNotBlank()) {
+            requestBuilder.header("X-Device-Secret", MobileUseForegroundService.DEVICE_SECRET)
+        }
+        ws = client.newWebSocket(requestBuilder.build(), listener)
     }
 
     fun disconnect() {
@@ -85,10 +88,13 @@ class RelayClient(
             .put("previous_device_key", previousKey)
             .toString()
             .toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(registrationUrl(service.relayUrl()))
             .post(body)
-            .build()
+        if (MobileUseForegroundService.DEVICE_SECRET.isNotBlank()) {
+            requestBuilder.header("X-Device-Secret", MobileUseForegroundService.DEVICE_SECRET)
+        }
+        val request = requestBuilder.build()
         client.newCall(request).enqueue(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {

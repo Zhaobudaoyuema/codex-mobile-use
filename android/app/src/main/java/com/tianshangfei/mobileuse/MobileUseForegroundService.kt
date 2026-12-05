@@ -63,7 +63,10 @@ class MobileUseForegroundService : Service() {
         const val KEY_FLOATING_PREVIEW = "floating_preview_enabled"
         const val KEY_AUDIO_MUTE = "background_audio_mute"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
-        const val DEFAULT_RELAY_URL = "wss://relay.example.com/your-private-route"
+        private const val KEY_BUILTIN_RELAY_URL = "builtin_relay_url"
+        val DEFAULT_RELAY_URL: String = BuildConfig.DEFAULT_RELAY_URL
+        val DEVICE_SECRET: String = BuildConfig.DEVICE_SECRET
+        val OPERATOR_PUBKEY: String = BuildConfig.OPERATOR_PUBKEY
 
         const val ACTION_START = "com.tianshangfei.mobileuse.ACTION_START"
         const val ACTION_REVIVE = "com.tianshangfei.mobileuse.ACTION_REVIVE"
@@ -104,6 +107,7 @@ class MobileUseForegroundService : Service() {
     private lateinit var relay: RelayClient
 
     private val snapshots = SnapshotStore()
+    private val envelopeVerifier = com.tianshangfei.mobileuse.core.ActionEnvelopeVerifier()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val idleWatchRunnable = object : Runnable {
         override fun run() {
@@ -259,7 +263,9 @@ class MobileUseForegroundService : Service() {
         relay.send(result)
     }
 
-    fun handleAction(action: JSONObject): JSONObject {
+    fun handleAction(rawAction: JSONObject): JSONObject {
+        val action = envelopeVerifier.verifyAndUnwrap(deviceId(), rawAction, OPERATOR_PUBKEY)
+            ?: return errorResult(rawAction, "unauthorized_operator", "missing or invalid E2E operator signature")
         val actionId = action.optString("actionId", "")
         idempotency.get(actionId)?.let { return it }
         ActionValidator.validate(action)?.let { code ->
@@ -797,7 +803,21 @@ class MobileUseForegroundService : Service() {
         }
     }
 
-    fun relayUrl(): String = prefs.getString(KEY_RELAY_URL, DEFAULT_RELAY_URL) ?: DEFAULT_RELAY_URL
+    fun relayUrl(): String {
+        val saved = prefs.getString(KEY_RELAY_URL, null)
+        val lastBuiltin = prefs.getString(KEY_BUILTIN_RELAY_URL, null)
+        if (DEFAULT_RELAY_URL.isNotBlank() && lastBuiltin != DEFAULT_RELAY_URL) {
+            if (saved.isNullOrBlank() || lastBuiltin == null || saved == lastBuiltin) {
+                prefs.edit()
+                    .putString(KEY_RELAY_URL, DEFAULT_RELAY_URL)
+                    .putString(KEY_BUILTIN_RELAY_URL, DEFAULT_RELAY_URL)
+                    .apply()
+                return DEFAULT_RELAY_URL
+            }
+            prefs.edit().putString(KEY_BUILTIN_RELAY_URL, DEFAULT_RELAY_URL).apply()
+        }
+        return saved?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_URL
+    }
     fun deviceId(): String = getOrCreateDeviceId(this)
     fun deviceKey(): String = prefs.getString(KEY_DEVICE_KEY, "") ?: ""
     fun relayEnabled(): Boolean = prefs.getBoolean(KEY_RELAY_ENABLED, true)

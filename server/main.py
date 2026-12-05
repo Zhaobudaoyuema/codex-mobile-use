@@ -33,7 +33,13 @@ class DispatchActionIn(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="mobile-use relay", version="0.9.0")
+    app = FastAPI(
+        title="mobile-use relay",
+        version="0.10.6",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.mobile_relay = MobileRelay()
     app.include_router(router)
     app.include_router(ws_router)
@@ -71,14 +77,39 @@ def _relay_from_request(request: Request) -> MobileRelay:
 def _require_operator_token(authorization: str | None) -> None:
     expected = os.getenv("MOBILE_USE_OPERATOR_TOKEN")
     if not expected:
-        return
+        if os.getenv("MOBILE_USE_ALLOW_INSECURE_DEV") == "1":
+            return
+        raise HTTPException(status_code=503, detail="operator_token_not_configured")
     scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not secrets.compare_digest(token, expected):
         raise HTTPException(status_code=401, detail="operator_token_required")
 
 
+def _allowed_target_ids() -> set[str]:
+    raw = os.getenv("MOBILE_USE_ALLOWED_TARGET_IDS", "")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _check_device_access(device_secret: str | None, target_id: str | None) -> tuple[int, str] | None:
+    expected_secret = os.getenv("MOBILE_USE_DEVICE_SECRET")
+    if expected_secret:
+        if not device_secret or not secrets.compare_digest(device_secret, expected_secret):
+            return 401, "device_secret_required"
+    allowed = _allowed_target_ids()
+    if allowed and (not target_id or target_id not in allowed):
+        return 403, "device_not_allowed"
+    return None
+
+
 @router.post("/devices/register")
-async def register_device(request: Request, payload: RegisterDeviceIn):
+async def register_device(
+    request: Request,
+    payload: RegisterDeviceIn,
+    x_device_secret: str | None = Header(default=None),
+):
+    denied = _check_device_access(x_device_secret, payload.target_id)
+    if denied is not None:
+        raise HTTPException(status_code=denied[0], detail=denied[1])
     relay = _relay_from_request(request)
     try:
         return await relay.register_device(payload.target_id, expires_in_minutes=payload.expires_in_minutes,
@@ -88,13 +119,22 @@ async def register_device(request: Request, payload: RegisterDeviceIn):
 
 
 @router.get("/targets")
-async def list_targets(request: Request):
+async def list_targets(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_operator_token(authorization)
     relay = _relay_from_request(request)
     return {"targets": relay.list_targets()}
 
 
 @router.get("/targets/{target_id}")
-async def target_status(request: Request, target_id: str):
+async def target_status(
+    request: Request,
+    target_id: str,
+    authorization: str | None = Header(default=None),
+):
+    _require_operator_token(authorization)
     relay = _relay_from_request(request)
     return relay.target_status(target_id)
 
@@ -118,6 +158,10 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
     relay = ws.app.state.mobile_relay
     try:
         target_id = relay.normalize_target_id(id)
+        denied = _check_device_access(ws.headers.get("x-device-secret"), target_id)
+        if denied is not None:
+            await ws.close(code=1008, reason=denied[1])
+            return
         session, device_key = await relay.attach(ws, target_id, key or None)
     except RelayError as exc:
         await ws.close(code=1008, reason=exc.code)

@@ -25,9 +25,9 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 默认从 `~/.config/mobile-use/operator.env` 读取 `MOBILE_USE_BASE_URL` 和 `MOBILE_USE_OPERATOR_TOKEN`，也可用同名环境变量覆盖。**严禁输出 token**。
 
-### 当前用户的默认设备
+### 默认设备
 
-- 默认设备：`dev-yourdevice0001`（红米，认证型号 `YOUR_DEVICE_MODEL`）。用户另行指定设备时以本次指定为准。
+- 优先读取 `~/.config/mobile-use/operator.env` 中的 `MOBILE_USE_DEFAULT_DEVICE_ID`；未配置时先运行 `list` 获取当前在线设备 ID。用户另行指定设备时以本次指定为准。
 
 ## 操作循环
 

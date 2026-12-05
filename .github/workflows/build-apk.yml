@@ -3,7 +3,10 @@ name: Build APK
 on:
   workflow_dispatch:
   push:
+    branches:
+      - master
     paths:
+      - android/**
       - .github/workflows/build-apk.yml
 
 permissions:
@@ -22,15 +25,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages and accept licenses
+      - name: Install Android SDK 34 packages
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
-      - name: Build debug APK
+      - name: Build debug APK and run JVM tests
         env:
           GRADLE: ${{ github.workspace }}/android/gradlew
         run: |

@@ -1,0 +1,79 @@
+name: Prepare mobile OTA candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full master commit chosen by the agent
+        required: true
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: mobile-ota-build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pin candidate source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+          cp deploy/ota/ota_candidate.py "$RUNNER_TEMP/ota_candidate.py"
+          git checkout --detach "$SOURCE_SHA"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y age
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+      - name: Build, verify and encrypt candidate
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.MOBILE_OTA_SIGNING_KEYSTORE_B64 }}
+          MOBILE_USE_UPDATE_URL: ${{ secrets.MOBILE_OTA_UPDATE_URL }}
+          MOBILE_USE_RELAY_URL: ${{ secrets.MOBILE_OTA_RELAY_URL }}
+          MOBILE_USE_DEVICE_SECRET: ${{ secrets.MOBILE_OTA_DEVICE_SECRET }}
+          MOBILE_USE_OPERATOR_PUBKEY: ${{ secrets.MOBILE_OTA_LEGACY_OPERATOR_PUBKEY }}
+          OTA_AGE_RECIPIENT: ${{ vars.MOBILE_OTA_AGE_RECIPIENT }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          umask 077
+          : "${SIGNING_KEYSTORE:?}" "${MOBILE_USE_DEVICE_SECRET:?}" "${OTA_AGE_RECIPIENT:?}"
+          [[ "$MOBILE_USE_UPDATE_URL" == https://*/updates/latest.json ]]
+          [[ "$MOBILE_USE_RELAY_URL" == wss://* ]]
+          [[ "$OTA_AGE_RECIPIENT" =~ ^age1[a-z0-9]+$ ]]
+          stage="$(mktemp -d)"
+          key="$HOME/.android/debug.keystore"
+          trap 'rm -rf "$stage"; rm -f "$key"' EXIT
+          mkdir -p "$HOME/.android"
+          printf '%s' "$SIGNING_KEYSTORE" | base64 --decode > "$key"
+          (cd android && bash ./gradlew testDebugUnitTest assembleRelease --console=plain)
+          cp android/app/build/outputs/apk/release/app-release.apk "$stage/app.apk"
+          python3 "$RUNNER_TEMP/ota_candidate.py" --apk "$stage/app.apk" \
+            --tools "$ANDROID_HOME/build-tools/34.0.0" --commit "$SOURCE_SHA" > "$stage/candidate.json"
+          mkdir -p ota-output
+          tar -C "$stage" -cf - app.apk candidate.json | \
+            age --encrypt --recipient "$OTA_AGE_RECIPIENT" --output ota-output/candidate.age
+          { echo '### Verified encrypted OTA candidate'; cat "$stage/candidate.json"; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-ota-${{ inputs.source_sha }}
+          path: ota-output/candidate.age
+          if-no-files-found: error
+          retention-days: 14

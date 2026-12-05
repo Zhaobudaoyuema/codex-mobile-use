@@ -1,0 +1,94 @@
+name: Publish verified mobile OTA
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full master commit associated with the candidate
+        required: true
+        type: string
+      candidate_run_id:
+        description: Successful Prepare mobile OTA candidate workflow run ID
+        required: true
+        type: string
+      mode:
+        description: Verify without writing, or publish an approved candidate
+        required: true
+        type: choice
+        default: verify
+        options: [verify, publish]
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: mobile-ota-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: mobile-ota-production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate source and candidate workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+          if git show-ref --verify --quiet refs/remotes/origin/release; then
+            git merge-base --is-ancestor origin/release "$SOURCE_SHA"
+          fi
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mobile-ota-build.yml" --jq .id)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg id "$workflow_id" \
+            '(.workflow_id|tostring) == $id and .conclusion == "success" and .event == "workflow_dispatch" and .head_branch == "master"' >/dev/null
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "mobile-ota-$SOURCE_SHA" --dir ota-input
+          test -s ota-input/candidate.age
+      - name: Publish and verify live version; then advance release
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          OTA_MODE: ${{ inputs.mode }}
+          OTA_SSH_HOST: ${{ secrets.MOBILE_OTA_SSH_HOST }}
+          OTA_SSH_USER: ${{ secrets.MOBILE_OTA_SSH_USER }}
+          OTA_SSH_KEY: ${{ secrets.MOBILE_OTA_SSH_KEY }}
+          OTA_KNOWN_HOSTS: ${{ secrets.MOBILE_OTA_SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          : "${OTA_SSH_HOST:?}" "${OTA_SSH_USER:?}" "${OTA_SSH_KEY:?}" "${OTA_KNOWN_HOSTS:?}"
+          [[ "$OTA_SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ "$OTA_SSH_USER" =~ ^[a-z_][a-z_0-9-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$OTA_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$OTA_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          case "$OTA_MODE" in
+            verify) command=mobile-ota-verify ;;
+            publish) command=mobile-ota-publish ;;
+            *) exit 1 ;;
+          esac
+          ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -o ConnectTimeout=10 "$OTA_SSH_USER@$OTA_SSH_HOST" "$command" "$SOURCE_SHA" \
+            < ota-input/candidate.age > "$ssh_dir/receipt.json"
+          jq -e --arg sha "$SOURCE_SHA" '.sourceSha == $sha and (.versionCode | type == "number")' \
+            "$ssh_dir/receipt.json" >/dev/null
+          if [[ "$OTA_MODE" == publish ]]; then
+            jq -e '.verifiedOnly != true' "$ssh_dir/receipt.json" >/dev/null
+            git push origin "$SOURCE_SHA:refs/heads/release"
+          else
+            jq -e '.verifiedOnly == true' "$ssh_dir/receipt.json" >/dev/null
+          fi
+          { echo "### OTA $OTA_MODE receipt"; cat "$ssh_dir/receipt.json"; } >> "$GITHUB_STEP_SUMMARY"

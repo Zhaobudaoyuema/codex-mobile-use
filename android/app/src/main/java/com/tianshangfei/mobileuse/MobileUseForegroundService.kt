@@ -23,6 +23,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
+import com.tianshangfei.mobileuse.background.BackgroundDisplayPool
 import com.tianshangfei.mobileuse.background.BackgroundHelperHub
 import com.tianshangfei.mobileuse.background.CaptureResult
 import com.tianshangfei.mobileuse.background.FlyShellService
@@ -45,6 +46,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * 纯后台虚拟屏执行内核（v0.9.0）：
@@ -108,11 +110,10 @@ class MobileUseForegroundService : Service() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var helperHub: BackgroundHelperHub
-    private lateinit var backgroundDisplay: BackgroundDisplayController
+    private lateinit var backgroundDisplay: BackgroundDisplayPool
     private lateinit var previewController: FloatingPreviewController
-    private lateinit var backgroundExecutor: ActionExecutor
-    private lateinit var backgroundMutating: MutatingActionHandler
     private lateinit var relay: RelayClient
+    private val actionPool = Executors.newFixedThreadPool(4)
 
     private val snapshots = SnapshotStore()
     private val envelopeVerifier = com.tianshangfei.mobileuse.core.ActionEnvelopeVerifier()
@@ -149,7 +150,7 @@ class MobileUseForegroundService : Service() {
         ensureNotificationChannel()
 
         helperHub = BackgroundHelperHub.get(this)
-        backgroundDisplay = BackgroundDisplayController(this, helperHub)
+        backgroundDisplay = BackgroundDisplayPool(this, helperHub)
         previewController = FloatingPreviewController(
             context = this,
             onHandoffToMain = {
@@ -170,18 +171,6 @@ class MobileUseForegroundService : Service() {
             updateNotification()
             WirelessAdbManager.get(this).onHelperLost()
         }
-        backgroundExecutor = ActionExecutor(
-            hub = helperHub,
-            displayIdProvider = { backgroundDisplay.displayId ?: -1 },
-        )
-        backgroundMutating = MutatingActionHandler(
-            executor = backgroundExecutor,
-            allowlistProvider = { allowlist },
-            currentPackageProvider = { currentBackgroundPackage() },
-            currentSnapshotIdProvider = {
-                snapshots.currentId(BACKGROUND, backgroundDisplay.displayId ?: -1)
-            },
-        )
         allowlist = PackageAllowlist.parse(prefs.getString(KEY_ALLOWLIST, ""))
         relay = RelayClient(this)
         instance = this
@@ -237,6 +226,7 @@ class MobileUseForegroundService : Service() {
         mainHandler.removeCallbacks(idleWatchRunnable)
         cancelHeartbeatAlarm()
         unregisterNetworkWatch()
+        runCatching { actionPool.shutdownNow() }
         WirelessAdbManager.get(this).cancelConnect()
         if (::previewController.isInitialized) previewController.hide()
         if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
@@ -280,9 +270,15 @@ class MobileUseForegroundService : Service() {
 
     fun onAction(requestId: String, action: JSONObject?) {
         if (action == null) return
-        val result = handleAction(action)
-        result.put("type", "result").put("request_id", requestId)
-        relay.send(result)
+        actionPool.execute {
+            val result = try {
+                handleAction(action)
+            } catch (_: Throwable) {
+                errorResult(action, ErrorCode.INTERNAL, "executor_failed")
+            }
+            result.put("type", "result").put("request_id", requestId)
+            relay.send(result)
+        }
     }
 
     fun handleAction(rawAction: JSONObject): JSONObject {
@@ -296,11 +292,11 @@ class MobileUseForegroundService : Service() {
         val target = ExecutionTarget.from(action)
         val type = action.optString("type")
         val result = when (type) {
-            ActionType.DEVICE_STATUS -> handleStatus()
+            ActionType.DEVICE_STATUS -> handleStatus(target.slot)
             ActionType.DEVICE_APPS -> handleApps()
-            ActionType.DISPLAY_RELEASE -> handleDisplayRelease()
-            ActionType.APP_TAKE_FROM_MAIN -> handleTakeFromMain(action)
-            ActionType.APP_HANDOFF_TO_MAIN -> handleHandoffToMain(action)
+            ActionType.DISPLAY_RELEASE -> handleDisplayRelease(target.slot, action.optBoolean("all", false))
+            ActionType.APP_TAKE_FROM_MAIN -> handleTakeFromMain(action, target.slot)
+            ActionType.APP_HANDOFF_TO_MAIN -> handleHandoffToMain(action, target.slot)
             else -> {
                 if (target.mode == DisplayMode.FOREGROUND) {
                     errorResult(
@@ -310,10 +306,10 @@ class MobileUseForegroundService : Service() {
                     )
                 } else {
                     when (type) {
-                        ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""))
-                        ActionType.UI_OBSERVE -> handleBackgroundObserve(action)
-                        ActionType.UI_BATCH -> handleBackgroundBatch(action)
-                        else -> handleBackgroundMutating(action, type)
+                        ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""), target.slot)
+                        ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
+                        ActionType.UI_BATCH -> handleBackgroundBatch(action, target.slot)
+                        else -> handleBackgroundMutating(action, type, target.slot)
                     }
                 }
             }
@@ -322,25 +318,42 @@ class MobileUseForegroundService : Service() {
         return result
     }
 
-    private fun handleStatus(): JSONObject {
-        val bgPkg = currentBackgroundPackage()
+    private fun handleStatus(slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
+        val activeSlots = backgroundDisplay.activeSlots()
+        val selectedSlot = backgroundDisplay.getSlot(slotKey) ?: activeSlots.firstOrNull()
+        val selectedDisplayId = selectedSlot?.display?.displayId
+        val bgPkg = currentPackageOn(selectedDisplayId)
         val backgroundState = when {
             isPaused() -> "paused"
             !backgroundEnabled() -> "disabled"
             isKeyguardLocked() -> "locked"
             !helperHub.ready -> "helper_unavailable"
-            backgroundDisplay.displayId != null -> "background"
+            activeSlots.isNotEmpty() -> "background"
             else -> "ready"
+        }
+        val displaysJson = JSONArray()
+        for (slot in activeSlots) {
+            val id = slot.display.displayId ?: continue
+            displaysJson.put(
+                JSONObject()
+                    .put("slot", slot.key)
+                    .put("displayId", id)
+                    .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL),
+            )
         }
         val background = JSONObject()
             .put("enabled", backgroundEnabled())
             .put("paused", isPaused())
             .put("helperReady", helperHub.ready)
-            .put("displayId", backgroundDisplay.displayId ?: JSONObject.NULL)
+            .put("displayId", selectedDisplayId ?: JSONObject.NULL)
+            .put("displaySlot", selectedSlot?.key ?: slotKey)
+            .put("activeDisplayCount", activeSlots.size)
+            .put("maxDisplays", backgroundDisplay.maxDisplays)
+            .put("displays", displaysJson)
             .put("state", backgroundState)
             .put("package", bgPkg ?: JSONObject.NULL)
-            .put("width", backgroundDisplay.width)
-            .put("height", backgroundDisplay.height)
+            .put("width", selectedSlot?.display?.width ?: 0)
+            .put("height", selectedSlot?.display?.height ?: 0)
             .put("audioMuteEnabled", audioMuteEnabled())
             .put("floatingPreviewEnabled", floatingPreviewEnabled())
             .put("keepAliveEnabled", keepAliveEnabled())
@@ -353,19 +366,44 @@ class MobileUseForegroundService : Service() {
                 .put("paused", isPaused())
                 .put("connected", relay.connected)
                 .put("relayEnabled", relayEnabled())
-                .put("backgroundSnapshotId", snapshots.currentId(BACKGROUND, backgroundDisplay.displayId ?: -1) ?: JSONObject.NULL)
+                .put(
+                    "backgroundSnapshotId",
+                    if (selectedDisplayId != null && selectedSlot != null) {
+                        snapshots.currentId(ExecutionTarget(DisplayMode.BACKGROUND, selectedSlot.key), selectedDisplayId)
+                            ?: JSONObject.NULL
+                    } else {
+                        JSONObject.NULL
+                    },
+                )
                 .put("background", background)
                 .put("helperReady", helperHub.ready)
-                .put("backgroundDisplayId", backgroundDisplay.displayId ?: JSONObject.NULL)
+                .put("backgroundDisplayId", selectedDisplayId ?: JSONObject.NULL)
                 .put("allowAll", allowlist.allowsAll())
                 .put("allowlist", allowlist.allowedPackages().joinToString(",")),
         )
     }
 
-    private fun handleDisplayRelease(): JSONObject {
-        val hadDisplay = backgroundDisplay.displayId != null
-        releaseVirtualDisplay("动作已释放后台屏")
-        return okResult().put("result", JSONObject().put("changed", hadDisplay).put("released", true))
+    private fun handleDisplayRelease(slotKey: String = ExecutionTarget.DEFAULT_SLOT, releaseAll: Boolean = false): JSONObject {
+        val hadDisplay = backgroundDisplay.activeCount() > 0
+        if (releaseAll || backgroundDisplay.getSlot(slotKey) == null) {
+            releaseVirtualDisplay("动作已释放后台屏")
+        } else {
+            val slot = backgroundDisplay.getSlot(slotKey)
+            if (slot != null) {
+                slot.lock.lock()
+                try {
+                    backgroundDisplay.releaseSlot(slotKey)
+                    snapshots.clear(ExecutionTarget(DisplayMode.BACKGROUND, slotKey))
+                } finally {
+                    slot.lock.unlock()
+                }
+            }
+            if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
+                previewController.hide()
+            }
+            updateNotification()
+        }
+        return okResult().put("result", JSONObject().put("changed", hadDisplay).put("released", true).put("displaySlot", slotKey))
     }
 
     @Suppress("DEPRECATION")
@@ -397,121 +435,204 @@ class MobileUseForegroundService : Service() {
         )
     }
 
-    private fun handleBackgroundLaunch(action: JSONObject, packageName: String): JSONObject {
+    private fun slotTarget(slotKey: String) = ExecutionTarget(DisplayMode.BACKGROUND, slotKey)
+
+    private fun slotExecutor(slot: BackgroundDisplayPool.Slot) = ActionExecutor(
+        hub = helperHub,
+        displayIdProvider = { slot.display.displayId ?: -1 },
+    )
+
+    private fun slotMutating(slot: BackgroundDisplayPool.Slot) = MutatingActionHandler(
+        executor = slotExecutor(slot),
+        allowlistProvider = { allowlist },
+        currentPackageProvider = { currentPackageOn(slot.display.displayId) },
+        currentSnapshotIdProvider = {
+            snapshots.currentId(slotTarget(slot.key), slot.display.displayId ?: -1)
+        },
+    )
+
+    private fun handleBackgroundLaunch(
+        action: JSONObject,
+        packageName: String,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
         if (!allowlist.isAllowed(packageName)) {
             return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $packageName")
         }
         backgroundRejection(action, ActionType.APP_LAUNCH, requireDisplay = false)?.let { return it }
-        val displayId = try {
-            backgroundDisplay.ensureDisplay()
-        } catch (_: Throwable) {
-            return errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "trusted virtual display creation failed")
-        }
-        touchDisplayActivity()
-        backgroundRejection(action, ActionType.APP_LAUNCH, requireDisplay = true, targetPackage = packageName)
-            ?.let { return it }
-        val shell = helperHub.shellOrNull()
-            ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
-        val code = try {
-            shell.launchApp(displayId, packageName)
-        } catch (_: Throwable) {
-            FlyShellService.START_ERROR
-        }
-        return when (code) {
-            FlyShellService.START_OK -> {
-                snapshots.clear(BACKGROUND)
-                touchDisplayActivity()
-                showPreviewIfEnabled("后台运行：$packageName")
-                updateNotification()
-                okResult().put(
-                    "result",
-                    JSONObject()
-                        .put("changed", true)
-                        .put("packageName", packageName)
-                        .put("display", DisplayMode.BACKGROUND.wireValue)
-                        .put("displayId", displayId),
-                )
-            }
-            FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
-                action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
-            )
-            FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "package is not launchable: $packageName")
-            FlyShellService.START_MAIN_UNKNOWN -> errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "cannot verify main-display app occupancy")
-            FlyShellService.START_DISPLAY_INVALID -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "helper rejected target display")
-            FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(
+        backgroundDisplay.findConflictingSlot(packageName, slotKey) { id -> currentPackageOn(id) }?.let { conflict ->
+            return errorResult(
                 action,
-                ErrorCode.DISPLAY_UNAVAILABLE,
-                "target task was not verified on the requested background display",
+                ErrorCode.APP_BUSY_ON_OTHER_DISPLAY,
+                "package $packageName is already running on displaySlot=${conflict.key}",
             )
-            else -> errorResult(action, ErrorCode.EXEC_FAILED, "helper failed to launch app on background display")
         }
-    }
-
-    private fun handleTakeFromMain(action: JSONObject): JSONObject {
-        backgroundRejection(action, ActionType.APP_TAKE_FROM_MAIN, requireDisplay = false)?.let { return it }
-        val displayId = try {
-            backgroundDisplay.ensureDisplay()
-        } catch (_: Throwable) {
-            return errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "trusted virtual display creation failed")
-        }
-        val shell = helperHub.shellOrNull()
-            ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
-        val pkgOut = arrayOf("")
-        val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
-        return when (code) {
-            FlyShellService.START_OK -> {
-                val pkg = pkgOut.firstOrNull().orEmpty()
-                snapshots.clear(BACKGROUND)
-                touchDisplayActivity()
-                showPreviewIfEnabled("已接手：$pkg")
-                updateNotification()
-                okResult().put(
-                    "result",
-                    JSONObject()
-                        .put("changed", true)
-                        .put("packageName", pkg)
-                        .put("display", DisplayMode.BACKGROUND.wireValue)
-                        .put("displayId", displayId),
-                )
+        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+            ?: return errorResult(
+                action,
+                ErrorCode.DISPLAY_POOL_FULL,
+                "max ${backgroundDisplay.maxDisplays} concurrent background displays reached; release an idle slot first",
+            )
+        slot.lock.lock()
+        try {
+            val displayId = try {
+                slot.display.ensureDisplay()
+            } catch (_: Throwable) {
+                return errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "trusted virtual display creation failed")
             }
-            FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "no user app visible on main display")
-            FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "task move to background display not verified")
-            else -> errorResult(action, ErrorCode.EXEC_FAILED, "failed to move main-display app to background display")
+            touchSlotActivity(slot)
+            backgroundRejection(
+                action,
+                ActionType.APP_LAUNCH,
+                requireDisplay = true,
+                targetPackage = packageName,
+                displayIdOverride = displayId,
+            )?.let { return it }
+            val shell = helperHub.shellOrNull()
+                ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
+            val code = try {
+                shell.launchApp(displayId, packageName)
+            } catch (_: Throwable) {
+                FlyShellService.START_ERROR
+            }
+            return when (code) {
+                FlyShellService.START_OK -> {
+                    slot.lastPackage = packageName
+                    snapshots.clear(slotTarget(slot.key))
+                    touchSlotActivity(slot)
+                    backgroundDisplay.focusSlot(slot.key)
+                    showPreviewIfEnabled("后台运行：$packageName")
+                    updateNotification()
+                    okResult().put(
+                        "result",
+                        JSONObject()
+                            .put("changed", true)
+                            .put("packageName", packageName)
+                            .put("display", DisplayMode.BACKGROUND.wireValue)
+                            .put("displaySlot", slot.key)
+                            .put("displayId", displayId),
+                    )
+                }
+                FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
+                    action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
+                )
+                FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "package is not launchable: $packageName")
+                FlyShellService.START_MAIN_UNKNOWN -> errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "cannot verify main-display app occupancy")
+                FlyShellService.START_DISPLAY_INVALID -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "helper rejected target display")
+                FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(
+                    action,
+                    ErrorCode.DISPLAY_UNAVAILABLE,
+                    "target task was not verified on the requested background display",
+                )
+                else -> errorResult(action, ErrorCode.EXEC_FAILED, "helper failed to launch app on background display")
+            }
+        } finally {
+            slot.lock.unlock()
         }
     }
 
-    private fun handleHandoffToMain(action: JSONObject): JSONObject {
-        backgroundRejection(action, ActionType.APP_HANDOFF_TO_MAIN, requireDisplay = true)?.let { return it }
-        val displayId = backgroundDisplay.displayId ?: -1
-        val shell = helperHub.shellOrNull()
-            ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
-        val packageName = action.optString("packageName", "").ifBlank { currentBackgroundPackage() ?: "" }
-        val code = runCatching { shell.handoffToMainScreen(displayId, packageName) }.getOrDefault(FlyShellService.START_ERROR)
-        return if (code == FlyShellService.START_OK) {
-            snapshots.clear(BACKGROUND)
-            touchDisplayActivity()
-            updateNotification()
-            okResult().put("result", JSONObject().put("changed", true).put("packageName", packageName))
-        } else {
-            errorResult(action, ErrorCode.EXEC_FAILED, "failed to move background app to main display")
+    private fun handleTakeFromMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
+        backgroundRejection(action, ActionType.APP_TAKE_FROM_MAIN, requireDisplay = false)?.let { return it }
+        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
+        slot.lock.lock()
+        try {
+            val displayId = try {
+                slot.display.ensureDisplay()
+            } catch (_: Throwable) {
+                return errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "trusted virtual display creation failed")
+            }
+            val shell = helperHub.shellOrNull()
+                ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
+            val pkgOut = arrayOf("")
+            val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
+            return when (code) {
+                FlyShellService.START_OK -> {
+                    val pkg = pkgOut.firstOrNull().orEmpty()
+                    slot.lastPackage = pkg
+                    snapshots.clear(slotTarget(slot.key))
+                    touchSlotActivity(slot)
+                    backgroundDisplay.focusSlot(slot.key)
+                    showPreviewIfEnabled("已接手：$pkg")
+                    updateNotification()
+                    okResult().put(
+                        "result",
+                        JSONObject()
+                            .put("changed", true)
+                            .put("packageName", pkg)
+                            .put("display", DisplayMode.BACKGROUND.wireValue)
+                            .put("displaySlot", slot.key)
+                            .put("displayId", displayId),
+                    )
+                }
+                FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "no user app visible on main display")
+                FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "task move to background display not verified")
+                else -> errorResult(action, ErrorCode.EXEC_FAILED, "failed to move main-display app to background display")
+            }
+        } finally {
+            slot.lock.unlock()
         }
     }
 
-    private fun handleBackgroundObserve(action: JSONObject): JSONObject {
-        backgroundRejection(action, ActionType.UI_OBSERVE, requireDisplay = true)?.let { return it }
-        val displayId = backgroundDisplay.displayId ?: -1
-        val shell = helperHub.shellOrNull()
-            ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
-        val currentPkg = currentBackgroundPackage() ?: ""
-        if (currentPkg.isNotBlank()) {
-            backgroundRejection(action, ActionType.UI_OBSERVE, requireDisplay = true, targetPackage = currentPkg)
+    private fun handleHandoffToMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
+        val slot = backgroundDisplay.getSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
+        slot.lock.lock()
+        try {
+            val displayId = slot.display.displayId ?: -1
+            backgroundRejection(action, ActionType.APP_HANDOFF_TO_MAIN, requireDisplay = true, displayIdOverride = displayId)
                 ?.let { return it }
+            val shell = helperHub.shellOrNull()
+                ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
+            val packageName = action.optString("packageName", "").ifBlank { currentPackageOn(displayId) ?: "" }
+            val code = runCatching { shell.handoffToMainScreen(displayId, packageName) }.getOrDefault(FlyShellService.START_ERROR)
+            return if (code == FlyShellService.START_OK) {
+                snapshots.clear(slotTarget(slot.key))
+                touchSlotActivity(slot)
+                updateNotification()
+                okResult().put("result", JSONObject().put("changed", true).put("packageName", packageName).put("displaySlot", slot.key))
+            } else {
+                errorResult(action, ErrorCode.EXEC_FAILED, "failed to move background app to main display")
+            }
+        } finally {
+            slot.lock.unlock()
+        }
+    }
+
+    private fun handleBackgroundObserve(
+        action: JSONObject,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
+        val slot = backgroundDisplay.getSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
+        slot.lock.lock()
+        try {
+            return handleBackgroundObserveLocked(action, slot)
+        } finally {
+            slot.lock.unlock()
+        }
+    }
+
+    private fun handleBackgroundObserveLocked(action: JSONObject, slot: BackgroundDisplayPool.Slot): JSONObject {
+        val displayId = slot.display.displayId ?: -1
+        backgroundRejection(action, ActionType.UI_OBSERVE, requireDisplay = true, displayIdOverride = displayId)?.let { return it }
+        val shell = helperHub.shellOrNull()
+            ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
+        val currentPkg = currentPackageOn(displayId) ?: ""
+        if (currentPkg.isNotBlank()) {
+            backgroundRejection(
+                action,
+                ActionType.UI_OBSERVE,
+                requireDisplay = true,
+                targetPackage = currentPkg,
+                displayIdOverride = displayId,
+            )?.let { return it }
             if (!allowlist.isAllowed(currentPkg)) {
                 return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $currentPkg")
             }
         }
 
-        touchDisplayActivity()
+        touchSlotActivity(slot)
         val rawTree = runCatching { shell.observeDisplay(displayId) }.getOrNull()
         val treeObj = rawTree?.let { runCatching { JSONObject(it) }.getOrNull() }
         val observedPkg = treeObj?.optString("package", "")?.ifBlank { currentPkg } ?: currentPkg
@@ -519,13 +640,19 @@ class MobileUseForegroundService : Service() {
             return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "background window unavailable; retry or relaunch")
         }
         if (observedPkg.isNotBlank()) {
-            backgroundRejection(action, ActionType.UI_OBSERVE, requireDisplay = true, targetPackage = observedPkg)
-                ?.let { return it }
+            slot.lastPackage = observedPkg
+            backgroundRejection(
+                action,
+                ActionType.UI_OBSERVE,
+                requireDisplay = true,
+                targetPackage = observedPkg,
+                displayIdOverride = displayId,
+            )?.let { return it }
             if (!allowlist.isAllowed(observedPkg)) {
                 return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $observedPkg")
             }
         }
-        if (backgroundDisplay.displayId != displayId) {
+        if (slot.display.displayId != displayId) {
             return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "background display changed during observation; retry")
         }
 
@@ -535,9 +662,10 @@ class MobileUseForegroundService : Service() {
             .put("snapshotId", snapshotId)
             .put("package", observedPkg)
             .put("display", DisplayMode.BACKGROUND.wireValue)
+            .put("displaySlot", slot.key)
             .put("displayId", displayId)
-            .put("displayWidth", backgroundDisplay.width)
-            .put("displayHeight", backgroundDisplay.height)
+            .put("displayWidth", slot.display.width)
+            .put("displayHeight", slot.display.height)
             .put("rotation", rotation)
             .put("nodes", treeObj?.optJSONArray("nodes") ?: JSONArray())
             .put("nodeCount", treeObj?.optInt("nodeCount", 0) ?: 0)
@@ -546,7 +674,7 @@ class MobileUseForegroundService : Service() {
 
         val includeScreenshot = action.optBoolean("includeScreenshot", true)
         if (includeScreenshot) {
-            when (val shot = backgroundDisplay.capture(rotation)) {
+            when (val shot = slot.display.capture(rotation)) {
                 is CaptureResult.Success -> {
                     try {
                         result.put("screenshot", encodeScreenshot(shot.bitmap))
@@ -560,7 +688,7 @@ class MobileUseForegroundService : Service() {
             }
         }
 
-        snapshots.put(BACKGROUND, snapshotId, displayId)
+        snapshots.put(slotTarget(slot.key), snapshotId, displayId)
         if (observedPkg.isNotBlank()) showPreviewIfEnabled("后台运行：$observedPkg")
         return okResult().put("result", result)
     }
@@ -569,104 +697,115 @@ class MobileUseForegroundService : Service() {
      * 本地连续执行 1..8 步后台动作链，每步智能轮询等待界面就绪（替代盲目 sleep），
      * 并在结束后直接附带一次无截图 observe，把多轮大模型往返压成单次请求。
      */
-    private fun handleBackgroundBatch(action: JSONObject): JSONObject {
+    private fun handleBackgroundBatch(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
         val steps = action.optJSONArray("steps")
             ?: return errorResult(action, ErrorCode.INVALID_ACTION, "ui.batch requires steps array")
-        val startedAt = System.currentTimeMillis()
-        var completed = 0
-        var failedStepIndex = -1
-        var failedReason: String? = null
+        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
+        slot.lock.lock()
+        try {
+            val executor = slotExecutor(slot)
+            val startedAt = System.currentTimeMillis()
+            var completed = 0
+            var failedStepIndex = -1
+            var failedReason: String? = null
 
-        for (i in 0 until steps.length()) {
-            val step = steps.optJSONObject(i) ?: continue
-            val stepType = step.optString("type", "")
-            val optional = step.optBoolean("optional", false)
-            val waitChangeMs = step.optLong("waitForChangeMs", if (stepType == ActionType.APP_LAUNCH) 2200L else 1000L)
-                .coerceIn(0L, 5000L)
+            for (i in 0 until steps.length()) {
+                val step = steps.optJSONObject(i) ?: continue
+                val stepType = step.optString("type", "")
+                val optional = step.optBoolean("optional", false)
+                val waitChangeMs = step.optLong("waitForChangeMs", if (stepType == ActionType.APP_LAUNCH) 2200L else 1000L)
+                    .coerceIn(0L, 5000L)
 
-            val beforeSig = if (waitChangeMs > 0L) backgroundTreeSignature() else null
-            val stepOk = when (stepType) {
-                ActionType.APP_LAUNCH -> {
-                    val pkg = step.optString("packageName", "")
-                    val launchRes = handleBackgroundLaunch(action, pkg)
-                    launchRes.optString("status") == "ok"
-                }
-                ActionType.UI_TAP -> {
-                    if (step.has("x") && step.has("y")) {
-                        val x = step.optDouble("x", -1.0).toFloat()
-                        val y = step.optDouble("y", -1.0).toFloat()
-                        backgroundExecutor.tap(x, y) is ExecuteResult.Completed
-                    } else {
-                        val waitNodeMs = step.optLong("waitForNodeMs", 1800L).coerceIn(0L, 5000L)
-                        val pt = findNodeCenterWithWait(
-                            matchText = step.optString("matchText", ""),
-                            matchDesc = step.optString("matchDesc", ""),
-                            matchViewId = step.optString("matchViewId", ""),
-                            timeoutMs = waitNodeMs,
-                        )
-                        if (pt != null) {
-                            backgroundExecutor.tap(pt.first, pt.second) is ExecuteResult.Completed
+                val beforeSig = if (waitChangeMs > 0L) backgroundTreeSignature(slot.display.displayId) else null
+                val stepOk = when (stepType) {
+                    ActionType.APP_LAUNCH -> {
+                        val pkg = step.optString("packageName", "")
+                        val launchRes = handleBackgroundLaunch(action, pkg, slotKey)
+                        launchRes.optString("status") == "ok"
+                    }
+                    ActionType.UI_TAP -> {
+                        if (step.has("x") && step.has("y")) {
+                            val x = step.optDouble("x", -1.0).toFloat()
+                            val y = step.optDouble("y", -1.0).toFloat()
+                            executor.tap(x, y) is ExecuteResult.Completed
                         } else {
-                            false
+                            val waitNodeMs = step.optLong("waitForNodeMs", 1800L).coerceIn(0L, 5000L)
+                            val pt = findNodeCenterWithWait(
+                                displayId = slot.display.displayId,
+                                matchText = step.optString("matchText", ""),
+                                matchDesc = step.optString("matchDesc", ""),
+                                matchViewId = step.optString("matchViewId", ""),
+                                timeoutMs = waitNodeMs,
+                            )
+                            if (pt != null) {
+                                executor.tap(pt.first, pt.second) is ExecuteResult.Completed
+                            } else {
+                                false
+                            }
                         }
                     }
+                    ActionType.UI_INPUT -> {
+                        val text = step.optString("text", "")
+                        executor.inputText(text) != InputResult.Rejected
+                    }
+                    ActionType.UI_SWIPE -> {
+                        executor.swipe(
+                            step.optDouble("startX", 0.0).toFloat(),
+                            step.optDouble("startY", 0.0).toFloat(),
+                            step.optDouble("endX", 0.0).toFloat(),
+                            step.optDouble("endY", 0.0).toFloat(),
+                            step.optLong("durationMs", 300L),
+                        ) is ExecuteResult.Completed
+                    }
+                    ActionType.UI_BACK -> executor.back() is ExecuteResult.Completed
+                    else -> false
                 }
-                ActionType.UI_INPUT -> {
-                    val text = step.optString("text", "")
-                    backgroundExecutor.inputText(text) != InputResult.Rejected
+
+                if (!stepOk) {
+                    if (optional) continue
+                    failedStepIndex = i
+                    failedReason = "batch step $i ($stepType) failed"
+                    break
                 }
-                ActionType.UI_SWIPE -> {
-                    backgroundExecutor.swipe(
-                        step.optDouble("startX", 0.0).toFloat(),
-                        step.optDouble("startY", 0.0).toFloat(),
-                        step.optDouble("endX", 0.0).toFloat(),
-                        step.optDouble("endY", 0.0).toFloat(),
-                        step.optLong("durationMs", 300L),
-                    ) is ExecuteResult.Completed
+                completed++
+                touchSlotActivity(slot)
+                if (waitChangeMs > 0L) {
+                    waitForBackgroundUiChange(slot.display.displayId, beforeSig, waitChangeMs)
                 }
-                ActionType.UI_BACK -> backgroundExecutor.back() is ExecuteResult.Completed
-                else -> false
             }
 
-            if (!stepOk) {
-                if (optional) continue
-                failedStepIndex = i
-                failedReason = "batch step $i ($stepType) failed"
-                break
+            val observeAfter = action.optBoolean("observeAfter", true)
+            val observeObj = if (observeAfter && slot.display.displayId != null) {
+                val obsAction = JSONObject()
+                    .put("type", ActionType.UI_OBSERVE)
+                    .put("actionId", "${action.optString("actionId")}-obs")
+                    .put("sessionId", action.optString("sessionId"))
+                    .put("displaySlot", slot.key)
+                    .put("timeout", 10)
+                    .put("includeScreenshot", false)
+                handleBackgroundObserveLocked(obsAction, slot)
+            } else {
+                null
             }
-            completed++
-            touchDisplayActivity()
-            if (waitChangeMs > 0L) {
-                waitForBackgroundUiChange(beforeSig, waitChangeMs)
+
+            val baseResult = observeObj?.optJSONObject("result") ?: JSONObject()
+            baseResult.put("displaySlot", slot.key)
+            baseResult.put("completedSteps", completed)
+            baseResult.put("totalSteps", steps.length())
+            baseResult.put("elapsedMs", System.currentTimeMillis() - startedAt)
+            if (failedStepIndex >= 0) {
+                baseResult.put("failedStepIndex", failedStepIndex)
+                baseResult.put("failedReason", failedReason)
             }
+            return okResult().put("result", baseResult)
+        } finally {
+            slot.lock.unlock()
         }
-
-        val observeAfter = action.optBoolean("observeAfter", true)
-        val observeObj = if (observeAfter && backgroundDisplay.displayId != null) {
-            val obsAction = JSONObject()
-                .put("type", ActionType.UI_OBSERVE)
-                .put("actionId", "${action.optString("actionId")}-obs")
-                .put("sessionId", action.optString("sessionId"))
-                .put("timeout", 10)
-                .put("includeScreenshot", false)
-            handleBackgroundObserve(obsAction)
-        } else {
-            null
-        }
-
-        val baseResult = observeObj?.optJSONObject("result") ?: JSONObject()
-        baseResult.put("completedSteps", completed)
-        baseResult.put("totalSteps", steps.length())
-        baseResult.put("elapsedMs", System.currentTimeMillis() - startedAt)
-        if (failedStepIndex >= 0) {
-            baseResult.put("failedStepIndex", failedStepIndex)
-            baseResult.put("failedReason", failedReason)
-        }
-        return okResult().put("result", baseResult)
     }
 
-    private fun backgroundTreeSignature(): String? {
-        val displayId = backgroundDisplay.displayId ?: return null
+    private fun backgroundTreeSignature(displayId: Int?): String? {
+        if (displayId == null) return null
         val shell = helperHub.shellOrNull() ?: return null
         val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
@@ -675,14 +814,12 @@ class MobileUseForegroundService : Service() {
         return "$pkg#$count#${raw.length}"
     }
 
-    private fun waitForBackgroundUiChange(beforeSig: String?, maxWaitMs: Long) {
+    private fun waitForBackgroundUiChange(displayId: Int?, beforeSig: String?, maxWaitMs: Long) {
         val deadline = System.currentTimeMillis() + maxWaitMs
-        // 最少给系统 140ms 处理输入事件
         runCatching { Thread.sleep(140L) }
         while (System.currentTimeMillis() < deadline) {
-            val cur = backgroundTreeSignature()
+            val cur = backgroundTreeSignature(displayId)
             if (cur != null && cur != beforeSig && !cur.endsWith("#0#0")) {
-                // 检测到界面变化后再短暂等 120ms 让渲染稳定
                 runCatching { Thread.sleep(120L) }
                 return
             }
@@ -691,6 +828,7 @@ class MobileUseForegroundService : Service() {
     }
 
     private fun findNodeCenterWithWait(
+        displayId: Int?,
         matchText: String,
         matchDesc: String,
         matchViewId: String,
@@ -698,7 +836,7 @@ class MobileUseForegroundService : Service() {
     ): Pair<Float, Float>? {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            val pt = findNodeCenterOnce(matchText, matchDesc, matchViewId)
+            val pt = findNodeCenterOnce(displayId, matchText, matchDesc, matchViewId)
             if (pt != null) return pt
             if (System.currentTimeMillis() >= deadline) return null
             runCatching { Thread.sleep(120L) }
@@ -706,11 +844,12 @@ class MobileUseForegroundService : Service() {
     }
 
     private fun findNodeCenterOnce(
+        displayId: Int?,
         matchText: String,
         matchDesc: String,
         matchViewId: String,
     ): Pair<Float, Float>? {
-        val displayId = backgroundDisplay.displayId ?: return null
+        if (displayId == null) return null
         val shell = helperHub.shellOrNull() ?: return null
         val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
@@ -753,11 +892,24 @@ class MobileUseForegroundService : Service() {
         return null
     }
 
-    private fun handleBackgroundMutating(action: JSONObject, type: String): JSONObject {
-        val pkg = currentBackgroundPackage() ?: ""
-        backgroundRejection(action, type, requireDisplay = true, targetPackage = pkg)?.let { return it }
-        touchDisplayActivity()
-        return backgroundMutating.handle(action, type)
+    private fun handleBackgroundMutating(
+        action: JSONObject,
+        type: String,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
+        val slot = backgroundDisplay.getSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
+        slot.lock.lock()
+        try {
+            val displayId = slot.display.displayId ?: -1
+            val pkg = currentPackageOn(displayId) ?: ""
+            backgroundRejection(action, type, requireDisplay = true, targetPackage = pkg, displayIdOverride = displayId)
+                ?.let { return it }
+            touchSlotActivity(slot)
+            return slotMutating(slot).handle(action, type)
+        } finally {
+            slot.lock.unlock()
+        }
     }
 
     private fun backgroundRejection(
@@ -765,6 +917,7 @@ class MobileUseForegroundService : Service() {
         type: String,
         requireDisplay: Boolean,
         targetPackage: String? = null,
+        displayIdOverride: Int? = null,
     ): JSONObject? {
         val mainVisibility = if (targetPackage.isNullOrBlank()) {
             BackgroundPolicy.MAIN_UNKNOWN
@@ -779,7 +932,7 @@ class MobileUseForegroundService : Service() {
             actionType = type,
             enabled = backgroundEnabled(),
             helperReady = helperHub.ready,
-            displayId = backgroundDisplay.displayId,
+            displayId = displayIdOverride ?: backgroundDisplay.displayId,
             sdkInt = Build.VERSION.SDK_INT,
             keyguardLocked = isKeyguardLocked(),
             paused = isPaused(),
@@ -791,34 +944,50 @@ class MobileUseForegroundService : Service() {
     }
 
     private fun checkIdleDisplayTeardown() {
-        val hasDisplay = backgroundDisplay.displayId != null
-        if (IdleDisplayPolicy.shouldTeardown(hasDisplay, lastDisplayActivityMs, SystemClock.uptimeMillis())) {
-            releaseVirtualDisplay("空闲超时已自动销毁后台屏")
+        val released = backgroundDisplay.releaseIdleSlots(
+            SystemClock.elapsedRealtime(),
+            IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS,
+        )
+        if (released.isNotEmpty()) {
+            for (slotKey in released) {
+                snapshots.clear(slotTarget(slotKey))
+            }
+            if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
+                previewController.hide()
+            }
+            updateNotification(if (backgroundDisplay.activeCount() == 0) "空闲超时已自动销毁后台屏" else null)
         }
     }
 
-    private fun touchDisplayActivity() {
-        lastDisplayActivityMs = SystemClock.uptimeMillis()
+    private fun touchSlotActivity(slot: BackgroundDisplayPool.Slot) {
+        val now = SystemClock.elapsedRealtime()
+        slot.lastActivityMs = now
+        lastDisplayActivityMs = now
     }
 
-    private fun currentBackgroundPackage(): String? {
-        val id = backgroundDisplay.displayId ?: return null
-        return runCatching { helperHub.shellOrNull()?.currentPackageOnDisplay(id) }.getOrNull()
+    private fun currentPackageOn(displayId: Int?): String? {
+        if (displayId == null || displayId <= 0) return null
+        return runCatching { helperHub.shellOrNull()?.currentPackageOnDisplay(displayId) }.getOrNull()
     }
+
+    private fun currentBackgroundPackage(): String? = currentPackageOn(backgroundDisplay.displayId)
 
     private fun showPreviewIfEnabled(label: String) {
         if (floatingPreviewEnabled() && backgroundDisplay.displayId != null) {
-            previewController.show(label)
+            val count = backgroundDisplay.activeCount()
+            val title = if (count > 1) "$label ($count 屏)" else label
+            previewController.show(title)
         }
     }
 
     private fun handoffCurrentToMainFromUi() {
-        val id = backgroundDisplay.displayId ?: return
-        val pkg = currentBackgroundPackage()
+        val slotKey = backgroundDisplay.focusedSlotKey ?: ExecutionTarget.DEFAULT_SLOT
+        val slot = backgroundDisplay.getSlot(slotKey)
+        val id = slot?.display?.displayId ?: backgroundDisplay.displayId ?: return
+        val pkg = currentPackageOn(id)
         runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, pkg) }
-        // 销毁旧虚拟屏但保留「交还后台 | ×」浮标，让用户完成操作后随时把 App 交回后台或退出接管。
-        if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
-        snapshots.clear(BACKGROUND)
+        if (::backgroundDisplay.isInitialized) backgroundDisplay.releaseSlot(slotKey)
+        snapshots.clear(slotTarget(slotKey))
         updateNotification("已移交主屏接管")
         if (::previewController.isInitialized) {
             previewController.showTakeoverPill(pkg ?: "后台应用")
@@ -831,8 +1000,9 @@ class MobileUseForegroundService : Service() {
             if (::previewController.isInitialized) previewController.hide()
             return
         }
-        val displayId = runCatching { backgroundDisplay.ensureDisplay() }.getOrNull()
-        if (displayId == null) {
+        val slot = backgroundDisplay.getOrCreateSlot(ExecutionTarget.DEFAULT_SLOT)
+        val displayId = slot?.let { runCatching { it.display.ensureDisplay() }.getOrNull() }
+        if (slot == null || displayId == null) {
             if (::previewController.isInitialized) previewController.hide()
             return
         }
@@ -840,13 +1010,18 @@ class MobileUseForegroundService : Service() {
         val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
         if (code == FlyShellService.START_OK) {
             val pkg = pkgOut.firstOrNull().orEmpty()
-            snapshots.clear(BACKGROUND)
-            touchDisplayActivity()
+            slot.lastPackage = pkg
+            snapshots.clear(slotTarget(slot.key))
+            touchSlotActivity(slot)
+            backgroundDisplay.focusSlot(slot.key)
             showPreviewIfEnabled(pkg.ifBlank { "后台虚拟屏" })
             updateNotification()
         } else {
-            // 主屏当前没有可移回的用户 App（例如已在桌面），直接释放虚拟屏并退出接管浮标。
-            releaseVirtualDisplay("已退出接管")
+            backgroundDisplay.releaseSlot(slot.key)
+            if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
+                previewController.hide()
+            }
+            updateNotification("已退出接管")
         }
     }
 
@@ -963,11 +1138,13 @@ class MobileUseForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val activeCount = if (::backgroundDisplay.isInitialized) backgroundDisplay.activeCount() else 0
         val activeDisplayId = if (::backgroundDisplay.isInitialized) backgroundDisplay.displayId else null
         val helperReady = ::helperHub.isInitialized && helperHub.ready
         val relayConnected = ::relay.isInitialized && relay.connected
 
         val content = overrideText ?: when {
+            activeCount > 1 -> "后台虚拟屏运行中（$activeCount 块屏并行），主屏不受干扰"
             activeDisplayId != null -> "后台虚拟屏运行中（displayId=$activeDisplayId），主屏不受干扰"
             helperReady && relayConnected -> "已连接 · 后台虚拟屏就绪（空闲零虚拟屏）"
             relayConnected -> "已连接云端 · 等待无线调试就绪"

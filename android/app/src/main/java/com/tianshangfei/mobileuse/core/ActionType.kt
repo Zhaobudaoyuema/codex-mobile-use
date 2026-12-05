@@ -56,6 +56,8 @@ object ErrorCode {
     const val HELPER_UNAVAILABLE = "helper_unavailable"
     const val DISPLAY_UNAVAILABLE = "display_unavailable"
     const val APP_IN_USE_ON_MAIN = "app_in_use_on_main"
+    const val APP_BUSY_ON_OTHER_DISPLAY = "app_busy_on_other_display"
+    const val DISPLAY_POOL_FULL = "display_pool_full"
     const val UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     const val DEVICE_LOCKED = "device_locked"
     const val PAUSED = "paused"

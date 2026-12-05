@@ -212,6 +212,9 @@ _DISPLAY_SCOPED_COMMANDS = {
 
 def _build_action(args):
     action_type, fields = _build_action_fields(args)
+    slot = getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT")
+    if slot:
+        fields["displaySlot"] = slot
     if args.command_name in _DISPLAY_SCOPED_COMMANDS:
         if getattr(args, "foreground", False):
             fields["display"] = "foreground"
@@ -301,6 +304,7 @@ def build_parser():
     parser = argparse.ArgumentParser(description="mobile-use operator (background virtual display default)")
     parser.add_argument("--base-url", default=None, help=f"default: {DEFAULT_BASE_URL}")
     parser.add_argument("--session-id", default=None, help="reuse a session id (default: new per call)")
+    parser.add_argument("--slot", default=None, help="virtual display slot name for multi-AI concurrency (e.g. codex, muse; default: default)")
     sub = parser.add_subparsers(dest="command_name", required=True)
 
     sub.add_parser("list", help="list known devices")

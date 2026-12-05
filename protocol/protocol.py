@@ -102,6 +102,8 @@ class ErrorCode:
     HELPER_UNAVAILABLE = "helper_unavailable"
     DISPLAY_UNAVAILABLE = "display_unavailable"
     APP_IN_USE_ON_MAIN = "app_in_use_on_main"
+    APP_BUSY_ON_OTHER_DISPLAY = "app_busy_on_other_display"
+    DISPLAY_POOL_FULL = "display_pool_full"
     UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     DEVICE_LOCKED = "device_locked"
     PAUSED = "paused"

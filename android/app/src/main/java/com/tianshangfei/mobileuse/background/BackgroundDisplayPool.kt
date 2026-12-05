@@ -1,0 +1,180 @@
+package com.tianshangfei.mobileuse.background
+
+import android.content.Context
+import android.os.SystemClock
+import java.util.concurrent.locks.ReentrantLock
+
+/**
+ * 多后台虚拟屏并发池（最多 MAX_DISPLAYS=3 块独立虚拟屏，按 displaySlot 隔离）。
+ *
+ * 并发保证：
+ * - 不同 AI（如 Codex 用 slot="codex"、Muse 用 slot="muse"）各自持有独立 VirtualDisplay、独立 ImageReader 与独立 ReentrantLock，可真正并行操作不同 App。
+ * - 同一 slot 的并发请求经 slot.lock 串行化，避免状态竞争。
+ * - 同一个 App 包名同一时间只能运行在一个 slot 上，防止两个 AI 争抢同一 App。
+ * - 悬浮小窗只订阅当前 focusedSlotKey 的帧，其余屏零预览开销。
+ */
+class BackgroundDisplayPool(
+    context: Context,
+    private val hub: BackgroundHelperHub,
+    val maxDisplays: Int = MAX_DISPLAYS,
+) {
+    class Slot(
+        val key: String,
+        val display: BackgroundDisplayController,
+    ) {
+        val lock = ReentrantLock()
+        @Volatile
+        var lastActivityMs: Long = SystemClock.elapsedRealtime()
+        @Volatile
+        var lastPackage: String? = null
+    }
+
+    private val app = context.applicationContext
+    private val poolLock = Any()
+    private val slots = LinkedHashMap<String, Slot>()
+
+    @Volatile
+    var previewSink: BackgroundDisplayController.PreviewSink? = null
+        set(value) {
+            field = value
+            synchronized(poolLock) { syncPreviewSinkLocked() }
+        }
+
+    @Volatile
+    var focusedSlotKey: String? = null
+        private set
+
+    /** 兼容单屏调用：返回当前聚焦（或首个活跃）虚拟屏的 displayId。 */
+    val displayId: Int?
+        get() = synchronized(poolLock) {
+            val focused = focusedSlotKey?.let { slots[it]?.display?.displayId }
+            focused ?: slots.values.firstNotNullOfOrNull { it.display.displayId }
+        }
+
+    fun activeCount(): Int = synchronized(poolLock) {
+        slots.values.count { it.display.displayId != null }
+    }
+
+    fun activeSlots(): List<Slot> = synchronized(poolLock) {
+        slots.values.filter { it.display.displayId != null }.toList()
+    }
+
+    fun getSlot(slotKey: String): Slot? = synchronized(poolLock) { slots[slotKey] }
+
+    /**
+     * 获取或分配指定 slot 的虚拟屏槽位；若已达并发上限（默认 3 块）返回 null。
+     */
+    fun getOrCreateSlot(slotKey: String): Slot? = synchronized(poolLock) {
+        slots[slotKey]?.let {
+            if (focusedSlotKey == null) {
+                focusedSlotKey = slotKey
+                syncPreviewSinkLocked()
+            }
+            return@synchronized it
+        }
+        val active = slots.values.count { it.display.displayId != null }
+        if (active >= maxDisplays) return@synchronized null
+        val controller = BackgroundDisplayController(app, hub)
+        val slot = Slot(slotKey, controller)
+        slots[slotKey] = slot
+        focusedSlotKey = slotKey
+        syncPreviewSinkLocked()
+        slot
+    }
+
+    fun focusSlot(slotKey: String) = synchronized(poolLock) {
+        if (slots.containsKey(slotKey)) {
+            focusedSlotKey = slotKey
+            syncPreviewSinkLocked()
+        }
+    }
+
+    /** 切换到下一块活跃虚拟屏预览，返回 (当前序号1-based, 活跃总数, slotKey)。 */
+    fun cycleFocusedSlot(): Triple<Int, Int, String>? = synchronized(poolLock) {
+        val active = slots.values.filter { it.display.displayId != null }
+        if (active.isEmpty()) return@synchronized null
+        val curIdx = active.indexOfFirst { it.key == focusedSlotKey }
+        val nextIdx = (curIdx + 1) % active.size
+        focusedSlotKey = active[nextIdx].key
+        syncPreviewSinkLocked()
+        Triple(nextIdx + 1, active.size, active[nextIdx].key)
+    }
+
+    fun findConflictingSlot(
+        packageName: String,
+        excludeSlotKey: String,
+        packageLookup: (Int) -> String?,
+    ): Slot? {
+        val others = synchronized(poolLock) {
+            slots.values.filter { it.key != excludeSlotKey && it.display.displayId != null }.toList()
+        }
+        for (slot in others) {
+            val id = slot.display.displayId ?: continue
+            val livePkg = packageLookup(id) ?: slot.lastPackage
+            if (livePkg == packageName) return slot
+        }
+        return null
+    }
+
+    fun releaseSlot(slotKey: String): Boolean {
+        val removed = synchronized(poolLock) {
+            val s = slots.remove(slotKey)
+            if (focusedSlotKey == slotKey) {
+                focusedSlotKey = slots.values.firstOrNull { it.display.displayId != null }?.key
+            }
+            syncPreviewSinkLocked()
+            s
+        } ?: return false
+        removed.display.release()
+        return true
+    }
+
+    fun releaseIdleSlots(nowMs: Long, idleTimeoutMs: Long): List<String> {
+        val idleKeys = synchronized(poolLock) {
+            slots.values
+                .filter { it.display.displayId != null && (nowMs - it.lastActivityMs) >= idleTimeoutMs }
+                .map { it.key }
+        }
+        val released = mutableListOf<String>()
+        for (key in idleKeys) {
+            if (releaseSlot(key)) released.add(key)
+        }
+        return released
+    }
+
+    fun release() {
+        val all = synchronized(poolLock) {
+            val copy = slots.values.toList()
+            slots.clear()
+            focusedSlotKey = null
+            copy
+        }
+        for (slot in all) {
+            runCatching { slot.display.release() }
+        }
+    }
+
+    fun onHelperLost() {
+        val all = synchronized(poolLock) {
+            val copy = slots.values.toList()
+            slots.clear()
+            focusedSlotKey = null
+            copy
+        }
+        for (slot in all) {
+            runCatching { slot.display.onHelperLost() }
+        }
+    }
+
+    private fun syncPreviewSinkLocked() {
+        val sink = previewSink
+        val targetKey = focusedSlotKey
+        for ((key, slot) in slots) {
+            slot.display.previewSink = if (key == targetKey) sink else null
+        }
+    }
+
+    companion object {
+        const val MAX_DISPLAYS = 3
+    }
+}

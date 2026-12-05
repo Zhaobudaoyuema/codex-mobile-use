@@ -8,16 +8,28 @@ enum class DisplayMode(val wireValue: String) {
     BACKGROUND("background"),
 }
 
-data class ExecutionTarget(val mode: DisplayMode) {
-    val snapshotKey: String get() = mode.wireValue
+data class ExecutionTarget(
+    val mode: DisplayMode,
+    val slot: String = DEFAULT_SLOT,
+) {
+    val snapshotKey: String get() = "${mode.wireValue}:$slot"
 
     companion object {
+        const val DEFAULT_SLOT = "default"
+        private val SLOT_RE = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+
+        fun normalizeSlot(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            return if (clean.isNotEmpty() && SLOT_RE.matches(clean)) clean else DEFAULT_SLOT
+        }
+
         fun from(action: JSONObject): ExecutionTarget = ExecutionTarget(
-            if (action.optString("display", DisplayMode.BACKGROUND.wireValue) == DisplayMode.FOREGROUND.wireValue) {
+            mode = if (action.optString("display", DisplayMode.BACKGROUND.wireValue) == DisplayMode.FOREGROUND.wireValue) {
                 DisplayMode.FOREGROUND
             } else {
                 DisplayMode.BACKGROUND
             },
+            slot = normalizeSlot(action.optString("displaySlot", DEFAULT_SLOT)),
         )
     }
 }

@@ -163,21 +163,18 @@ def _relay_from_request(request: Request) -> MobileRelay:
 
 
 def _require_operator_token(authorization: str | None, request: Request | None = None) -> dict | None:
+    if os.getenv("MOBILE_USE_ALLOW_INSECURE_DEV") == "1" and not authorization:
+        return None
     scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() == "bearer" and token.startswith("mba_") and request is not None:
-        try:
-            return _client_auth_from_request(request).authenticate_bearer(token, _real_client_ip(request))
-        except ClientAuthError as exc:
-            raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
-
-    expected = os.getenv("MOBILE_USE_OPERATOR_TOKEN")
-    if not expected:
-        if os.getenv("MOBILE_USE_ALLOW_INSECURE_DEV") == "1":
-            return None
-        raise HTTPException(status_code=503, detail="operator_token_not_configured")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(token, expected):
-        raise HTTPException(status_code=401, detail="operator_token_required")
-    return None
+    if scheme.lower() != "bearer" or not token.startswith("mba_") or request is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "client_auth_required", "message": "per-computer authorization required; run auth-login with a 1-hour pairing code"},
+        )
+    try:
+        return _client_auth_from_request(request).authenticate_bearer(token, _real_client_ip(request))
+    except ClientAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.post("/auth/request")

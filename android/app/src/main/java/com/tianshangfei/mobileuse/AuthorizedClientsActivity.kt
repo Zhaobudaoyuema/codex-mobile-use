@@ -11,7 +11,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.tianshangfei.mobileuse.core.ClientAuthPolicy
@@ -229,43 +228,13 @@ class AuthorizedClientsActivity : Activity() {
         val clients = store.listClients()
         if (clients.isEmpty()) {
             val emptyCard = makeCard()
-            emptyCard.addView(makeHintText("暂无通过配对码注册的独立电脑。点击上方「生成 1 小时配对码」即可为 Mac / Codex / Muse 分配独立密钥。"))
+            emptyCard.addView(makeHintText("暂无已授权电脑。点击上方「+ 生成 1 小时配对码」即可为 Mac / Codex / Muse 分配独立密钥。"))
             contentContainer.addView(emptyCard)
         } else {
             for (c in clients) {
                 contentContainer.addView(buildClientCard(svc, c, now))
             }
         }
-
-        // 4. 兼容旧共享密钥开关
-        val legacyCard = makeCard()
-        val switchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val legacyLabelCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        legacyLabelCol.addView(makeSectionTitle("兼容旧版共享私钥"))
-        legacyLabelCol.addView(
-            makeHintText("将 Mac / Codex / Muse 全部用配对码单独注册完后，关闭此开关即可让旧版共享密钥全部失效。"),
-        )
-        val sw = Switch(this).apply {
-            isChecked = store.allowLegacySharedKey()
-            setOnCheckedChangeListener { _, checked ->
-                store.setAllowLegacySharedKey(checked)
-                Toast.makeText(
-                    this@AuthorizedClientsActivity,
-                    if (checked) "已开启旧版共享密钥兼容" else "已停用旧版共享密钥，仅允许已批准电脑",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        }
-        switchRow.addView(legacyLabelCol)
-        switchRow.addView(sw)
-        legacyCard.addView(switchRow)
-        contentContainer.addView(legacyCard)
     }
 
     private fun buildClientCard(

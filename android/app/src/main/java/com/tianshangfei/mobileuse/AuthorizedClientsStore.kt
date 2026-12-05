@@ -41,13 +41,6 @@ class AuthorizedClientsStore(context: Context) {
         listeners.forEach { runCatching { it() } }
     }
 
-    fun allowLegacySharedKey(): Boolean = prefs.getBoolean(KEY_ALLOW_LEGACY, true)
-
-    fun setAllowLegacySharedKey(allow: Boolean) {
-        prefs.edit().putBoolean(KEY_ALLOW_LEGACY, allow).apply()
-        notifyListeners()
-    }
-
     fun createPairingCode(): Pair<String, Long> = synchronized(lock) {
         val code = ClientAuthPolicy.generatePairingCode()
         val exp = System.currentTimeMillis() + ClientAuthPolicy.PAIRING_CODE_TTL_MS
@@ -179,6 +172,5 @@ class AuthorizedClientsStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "tianshangfei_clients"
         private const val KEY_CLIENTS_JSON = "clients_json"
-        private const val KEY_ALLOW_LEGACY = "allow_legacy_shared_key"
     }
 }

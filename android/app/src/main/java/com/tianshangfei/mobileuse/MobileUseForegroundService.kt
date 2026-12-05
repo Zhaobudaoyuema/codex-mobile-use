@@ -428,8 +428,8 @@ class MobileUseForegroundService : Service() {
         val verified = envelopeVerifier.verifyMultiClient(
             targetId = deviceId(),
             rawAction = rawAction,
-            legacyPubKeyHex = OPERATOR_PUBKEY,
-            allowLegacySharedKey = clientsStore.allowLegacySharedKey(),
+            legacyPubKeyHex = "",
+            allowLegacySharedKey = false,
             clientLookup = { cid -> clientsStore.getClient(cid) },
         )
         if (!verified.ok || verified.payload == null) {

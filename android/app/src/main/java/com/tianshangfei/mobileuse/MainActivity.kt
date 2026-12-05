@@ -1,6 +1,7 @@
 package com.tianshangfei.mobileuse
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -36,9 +37,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private var returningFromSystemWireless = false
+    private var justUpdated = false
+    private var autoReconnectAttemptedForUpdate = false
+
     private enum class PrimaryActionMode {
         OPEN_PAIRING,
         RECONNECT_HELPER,
+        OPEN_SYSTEM_WIRELESS_DEBUG,
         REAUTHORIZE_RELAY,
         RESUME_FROM_PAUSE,
         NONE,
@@ -46,6 +52,8 @@ class MainActivity : Activity() {
 
     private enum class SecondaryActionMode {
         OPEN_WIRELESS_SETTINGS,
+        OPEN_SYSTEM_WIRELESS_DEBUG,
+        RETRY_RECONNECT,
         RELEASE_DISPLAY,
         NONE,
     }
@@ -55,6 +63,16 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         val prefs = getSharedPreferences(MobileUseForegroundService.PREFS_NAME, MODE_PRIVATE)
+        val currentVersionCode = runCatching {
+            packageManager.getPackageInfo(packageName, 0).longVersionCode
+        }.getOrDefault(0L)
+        val lastVersionCode = prefs.getLong("last_seen_version_code", 0L)
+        if (lastVersionCode in 1 until currentVersionCode) {
+            justUpdated = true
+        }
+        if (currentVersionCode > 0L && currentVersionCode != lastVersionCode) {
+            prefs.edit().putLong("last_seen_version_code", currentVersionCode).apply()
+        }
         if (!prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false)) {
             MobileUseForegroundService.startService(this)
         }
@@ -70,6 +88,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "正在重连后台虚拟屏…", Toast.LENGTH_SHORT).show()
                     refresh()
                 }
+                PrimaryActionMode.OPEN_SYSTEM_WIRELESS_DEBUG -> openSystemWirelessDebugging()
                 PrimaryActionMode.REAUTHORIZE_RELAY -> {
                     MobileUseForegroundService.instance?.reauthorizeRelay()
                     refresh()
@@ -99,6 +118,12 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.secondary_text_action).setOnClickListener {
             when (secondaryActionMode) {
                 SecondaryActionMode.OPEN_WIRELESS_SETTINGS -> openWirelessDebug()
+                SecondaryActionMode.OPEN_SYSTEM_WIRELESS_DEBUG -> openSystemWirelessDebugging()
+                SecondaryActionMode.RETRY_RECONNECT -> {
+                    WirelessAdbManager.get(this).requestConnect(null)
+                    Toast.makeText(this, "正在重试连接后台虚拟屏…", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
                 SecondaryActionMode.RELEASE_DISPLAY -> {
                     MobileUseForegroundService.instance?.releaseVirtualDisplay("已手动销毁后台屏")
                     Toast.makeText(this, "已关闭后台虚拟屏", Toast.LENGTH_SHORT).show()
@@ -213,7 +238,20 @@ class MainActivity : Activity() {
         }
         handler.removeCallbacks(refreshRunnable)
         handler.post(refreshRunnable)
-        WirelessAdbManager.get(this).onSettingsChanged()
+        val wireless = WirelessAdbManager.get(this)
+        wireless.onSettingsChanged()
+        if (returningFromSystemWireless) {
+            returningFromSystemWireless = false
+            if (wireless.paired() && wireless.state != WirelessAdbManager.STATE_READY) {
+                wireless.requestConnect(null)
+                Toast.makeText(this, "已返回，正在自动重连后台虚拟屏…", Toast.LENGTH_SHORT).show()
+            }
+        } else if (justUpdated && !autoReconnectAttemptedForUpdate && wireless.paired()) {
+            autoReconnectAttemptedForUpdate = true
+            if (wireless.state != WirelessAdbManager.STATE_READY) {
+                wireless.requestConnect(null)
+            }
+        }
         if (::updateManager.isInitialized) updateManager.resumePendingInstall()
     }
 
@@ -224,6 +262,17 @@ class MainActivity : Activity() {
 
     private fun openWirelessDebug() {
         startActivity(Intent(this, WirelessDebugActivity::class.java))
+    }
+
+    private fun openSystemWirelessDebugging() {
+        returningFromSystemWireless = true
+        try {
+            startActivity(Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS"))
+        } catch (_: ActivityNotFoundException) {
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+        } catch (_: SecurityException) {
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+        }
     }
 
     private fun refresh() {
@@ -367,21 +416,42 @@ class MainActivity : Activity() {
             }
             paired -> {
                 val connecting = wireless.state == WirelessAdbManager.STATE_CONNECTING
+                val failed = wireless.state == WirelessAdbManager.STATE_FAILED
                 setPill(
                     statusPill,
                     if (connecting) R.string.checking else R.string.status_reconnect,
                     R.drawable.bg_pill_attention,
                     R.color.status_attention,
                 )
-                setupTitle.text = if (connecting) "正在连接后台虚拟屏…" else getString(R.string.setup_title_reconnect)
-                heroDesc.text = wireless.detail.ifBlank { getString(R.string.hero_desc_reconnect) }
-                primaryActionMode = PrimaryActionMode.RECONNECT_HELPER
-                primaryButton.setText(R.string.action_reconnect_now)
-                primaryButton.visibility = View.VISIBLE
                 stepAsideToggle.visibility = View.GONE
-                secondaryActionMode = SecondaryActionMode.OPEN_WIRELESS_SETTINGS
-                secondaryTextAction.setText(R.string.action_open_wireless_settings)
+                primaryButton.visibility = View.VISIBLE
                 secondaryTextAction.visibility = View.VISIBLE
+                when {
+                    failed -> {
+                        setupTitle.text = if (justUpdated) "刚完成更新，请开启系统无线调试" else "需要开启系统无线调试"
+                        heroDesc.text = "更新或切换网络后系统常会自动关闭无线调试。点下方直达系统设置打开开关，返回即自动重连，无需重新配对。"
+                        primaryActionMode = PrimaryActionMode.OPEN_SYSTEM_WIRELESS_DEBUG
+                        primaryButton.text = "去开启系统无线调试"
+                        secondaryActionMode = SecondaryActionMode.RETRY_RECONNECT
+                        secondaryTextAction.text = "已开启，点此重试重连"
+                    }
+                    connecting -> {
+                        setupTitle.text = "正在连接后台虚拟屏…"
+                        heroDesc.text = wireless.detail.ifBlank { "若系统无线调试开关已关闭，可直接点下方跳转开启，返回即自动连上。" }
+                        primaryActionMode = PrimaryActionMode.OPEN_SYSTEM_WIRELESS_DEBUG
+                        primaryButton.text = "去开启系统无线调试"
+                        secondaryActionMode = SecondaryActionMode.OPEN_WIRELESS_SETTINGS
+                        secondaryTextAction.text = "无线调试详情 / 重新配对"
+                    }
+                    else -> {
+                        setupTitle.text = if (justUpdated) "刚完成更新，需重连后台虚拟屏" else getString(R.string.setup_title_reconnect)
+                        heroDesc.text = wireless.detail.ifBlank { getString(R.string.hero_desc_reconnect) }
+                        primaryActionMode = PrimaryActionMode.RECONNECT_HELPER
+                        primaryButton.setText(R.string.action_reconnect_now)
+                        secondaryActionMode = SecondaryActionMode.OPEN_SYSTEM_WIRELESS_DEBUG
+                        secondaryTextAction.text = "去开启系统无线调试"
+                    }
+                }
             }
             else -> {
                 setPill(statusPill, R.string.status_waiting, R.drawable.bg_pill_attention, R.color.status_attention)

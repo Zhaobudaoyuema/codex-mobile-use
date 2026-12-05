@@ -96,10 +96,12 @@ object HelperLaunch {
      * adbd 关闭 exec 流时会结束其进程组，因此用 setsid 独立会话。
      * sh 先读 nonce，再经管道交给 helper；第二次 read 让流保持到 App 收到 Binder 交接。
      */
+    const val HELPER_LOG_PATH = "/data/local/tmp/tianshangfei_helper.log"
+
     fun command(info: Info): String =
         "read n; (echo \"\$n\" | CLASSPATH=${quote(info.apkPath)} setsid app_process /system/bin " +
             "--nice-name=${quote(info.packageName + ":helper")} ${quote(info.helperClass)} " +
-            "${quote(info.packageName)} ${info.appUid} ${quote(info.certPin)} >/dev/null 2>&1 &); read _"
+            "${quote(info.packageName)} ${info.appUid} ${quote(info.certPin)} >$HELPER_LOG_PATH 2>&1 &); read _"
 
     fun stdinLine(nonce: String): ByteArray {
         require(Regex("[A-Za-z0-9_-]{32,64}").matches(nonce)) { "invalid one-time nonce" }

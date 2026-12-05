@@ -469,7 +469,15 @@ class WirelessAdbManager private constructor(context: Context) {
                 Thread.sleep(100L)
             }
             ensureConnect(token, ignoreAutoSwitch)
-            if (!hub.ready) throw IOException("helper handoff timed out")
+            if (!hub.ready) {
+                val diag = runCatching {
+                    connection.exec("tail -c 260 ${HelperLaunch.HELPER_LOG_PATH} 2>/dev/null").use { diagStream ->
+                        diagStream.inputStream.readBytes().toString(Charsets.UTF_8).trim()
+                            .replace(Regex("\\s+"), " ").take(220)
+                    }
+                }.getOrNull().orEmpty()
+                throw IOException(if (diag.isNotBlank()) "helper handoff timed out ($diag)" else "helper handoff timed out")
+            }
             connectGate.commitIfCurrent(token) {
                 if (connectAllowed(ignoreAutoSwitch)) {
                     prefs.edit().putInt(KEY_CONNECT_PORT, connection.remotePort).apply()

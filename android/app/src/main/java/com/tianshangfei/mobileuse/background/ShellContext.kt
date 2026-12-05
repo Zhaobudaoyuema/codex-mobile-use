@@ -44,7 +44,9 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
         @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
         fun create(): Context {
             val at = Class.forName("android.app.ActivityThread")
-            val thread = at.getMethod("currentActivityThread").invoke(null) ?: newActivityThread(at)
+            val thread = at.getMethod("currentActivityThread").invoke(null)
+                ?: runCatching { at.getMethod("systemMain").invoke(null) }.getOrNull()
+                ?: newActivityThread(at)
             val system = at.getDeclaredMethod("getSystemContext").invoke(thread) as Context
             val context = ShellContext(system)
             if (at.getDeclaredField("mInitialApplication").apply { isAccessible = true }.get(thread) == null) {

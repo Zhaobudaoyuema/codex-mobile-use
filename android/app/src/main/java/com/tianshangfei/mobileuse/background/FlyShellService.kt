@@ -38,12 +38,13 @@ import kotlin.system.exitProcess
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
 class FlyShellService(private val allowedUid: Int) : IFlyShell.Stub() {
     private val context: Context = ShellContext.create()
-    private val displayManager: DisplayManager = DisplayManager::class.java
-        .getDeclaredConstructor(Context::class.java).apply { isAccessible = true }.newInstance(context)
+    private val displayManager: DisplayManager = context.getSystemService(DisplayManager::class.java)
+        ?: DisplayManager::class.java
+            .getDeclaredConstructor(Context::class.java).apply { isAccessible = true }.newInstance(context)
     private val displays = HashMap<Int, VirtualDisplay>()
     private val launchLock = Any()
     private val myUser = allowedUid / PER_USER_RANGE
-    private val audioMute = AudioMuteController(context, myUser).apply { restoreStaleOnStartup() }
+    private val audioMute = AudioMuteController(context, myUser).apply { runCatching { restoreStaleOnStartup() } }
     private val taskManager: Any by lazy {
         Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
     }

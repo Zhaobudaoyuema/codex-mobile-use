@@ -24,6 +24,7 @@ class ActionType:
     DISPLAY_RELEASE = "display.release"
     UI_OBSERVE = "ui.observe"
     UI_TAP = "ui.tap"
+    UI_DOUBLE_TAP = "ui.double_tap"
     UI_SWIPE = "ui.swipe"
     UI_INPUT = "ui.input"
     UI_CLIPBOARD_SET = "ui.clipboard_set"
@@ -35,6 +36,9 @@ class ActionType:
     UI_NOTIFICATIONS = "ui.notifications"
     UI_QUICK_SETTINGS = "ui.quick_settings"
     UI_BATCH = "ui.batch"
+    UI_KEY = "ui.key"
+    UI_WAIT_FOR = "ui.wait_for"
+    UI_SCROLL_TO = "ui.scroll_to"
 
     ALL: frozenset[str] = frozenset(
         {
@@ -47,6 +51,7 @@ class ActionType:
             DISPLAY_RELEASE,
             UI_OBSERVE,
             UI_TAP,
+            UI_DOUBLE_TAP,
             UI_SWIPE,
             UI_INPUT,
             UI_CLIPBOARD_SET,
@@ -58,19 +63,22 @@ class ActionType:
             UI_NOTIFICATIONS,
             UI_QUICK_SETTINGS,
             UI_BATCH,
+            UI_KEY,
+            UI_WAIT_FOR,
+            UI_SCROLL_TO,
         }
     )
 
     # 执行这些动作前,调用方必须持有目标已在最近一次 observe 得到的 snapshotId;
     # 设备端在执行动作时会重新解析节点,旧 ref 失效即返回 stale_ref。
-    REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK})
+    REQUIRES_SNAPSHOT: frozenset[str] = frozenset({UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK})
 
     MUTATING: frozenset[str] = frozenset(
         {
-            UI_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
+            UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
             UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
-            UI_BATCH,
+            UI_BATCH, UI_KEY, UI_SCROLL_TO,
         }
     )
 
@@ -192,11 +200,11 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         if not isinstance(include_screenshot, bool):
             return {"code": ErrorCode.INVALID_ACTION, "message": "includeScreenshot must be boolean"}
         return {}
-    if action_type == ActionType.UI_TAP:
+    if action_type in (ActionType.UI_TAP, ActionType.UI_DOUBLE_TAP):
         x = action.get("x")
         y = action.get("y")
         if not _is_number(x) or not _is_number(y):
-            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.tap requires numeric x,y"}
+            return {"code": ErrorCode.INVALID_ACTION, "message": f"{action_type} requires numeric x,y"}
         return {}
     if action_type == ActionType.UI_LONG_PRESS:
         if not _is_number(action.get("x")) or not _is_number(action.get("y")):
@@ -220,18 +228,34 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         text = action.get("text")
         if not isinstance(text, str):
             return {"code": ErrorCode.INVALID_ACTION, "message": "text must be a string"}
+        if len(text) > 10000:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "text too long (max 10000)"}
+        return {}
+    if action_type == ActionType.UI_KEY:
+        key_code = action.get("keyCode")
+        key_name = action.get("key")
+        valid_code = isinstance(key_code, int) and not isinstance(key_code, bool) and key_code > 0
+        valid_name = isinstance(key_name, str) and bool(key_name.strip())
+        if not valid_code and not valid_name:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "ui.key requires key or positive keyCode"}
+        return {}
+    if action_type in (ActionType.UI_WAIT_FOR, ActionType.UI_SCROLL_TO):
+        if not any(
+            isinstance(action.get(k), str) and action.get(k).strip()
+            for k in ("matchText", "matchDesc", "matchViewId")
+        ):
+            return {"code": ErrorCode.INVALID_ACTION, "message": f"{action_type} requires matchText, matchDesc, or matchViewId"}
+        return {}
     if action_type == ActionType.UI_BATCH:
         steps = action.get("steps")
         if not isinstance(steps, list) or not (1 <= len(steps) <= 8):
             return {"code": ErrorCode.INVALID_ACTION, "message": "ui.batch requires 1-8 steps"}
         for step in steps:
             if not isinstance(step, dict) or step.get("type") not in {
-                ActionType.APP_LAUNCH, ActionType.APP_OPEN_URL, ActionType.UI_TAP, ActionType.UI_INPUT, ActionType.UI_SWIPE, ActionType.UI_BACK
+                ActionType.APP_LAUNCH, ActionType.APP_OPEN_URL, ActionType.UI_TAP, ActionType.UI_DOUBLE_TAP, ActionType.UI_INPUT,
+                ActionType.UI_SWIPE, ActionType.UI_BACK, ActionType.UI_KEY, ActionType.UI_WAIT_FOR, ActionType.UI_SCROLL_TO,
             }:
                 return {"code": ErrorCode.INVALID_ACTION, "message": "invalid step in ui.batch"}
-        return {}
-        if len(text) > 10000:
-            return {"code": ErrorCode.INVALID_ACTION, "message": "text too long (max 10000)"}
         return {}
     return {}
 

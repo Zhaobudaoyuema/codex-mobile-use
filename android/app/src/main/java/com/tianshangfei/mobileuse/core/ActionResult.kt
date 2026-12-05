@@ -24,12 +24,14 @@ sealed class InputResult {
  */
 interface ActionOps {
     fun tap(x: Float, y: Float): ExecuteResult
+    fun doubleTap(x: Float, y: Float): ExecuteResult = ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "double_tap not supported")
     fun longPress(x: Float, y: Float, durationMs: Long): ExecuteResult
     fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): ExecuteResult
     fun inputText(text: String): InputResult
     fun clipboardSet(text: String): ExecuteResult
     fun clipboardClear(): ExecuteResult
     fun back(): ExecuteResult
+    fun key(keyCode: Int): ExecuteResult = ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "key not supported")
     fun home(): ExecuteResult
     fun recents(): ExecuteResult
     fun notifications(): ExecuteResult

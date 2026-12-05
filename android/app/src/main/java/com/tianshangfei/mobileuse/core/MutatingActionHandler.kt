@@ -54,6 +54,10 @@ class MutatingActionHandler(
                 action.optDouble("x").toFloat(),
                 action.optDouble("y").toFloat(),
             )
+            ActionType.UI_DOUBLE_TAP -> executor.doubleTap(
+                action.optDouble("x").toFloat(),
+                action.optDouble("y").toFloat(),
+            )
             ActionType.UI_LONG_PRESS -> executor.longPress(
                 action.optDouble("x").toFloat(),
                 action.optDouble("y").toFloat(),
@@ -66,7 +70,30 @@ class MutatingActionHandler(
                 action.optDouble("endY").toFloat(),
                 action.optLong("durationMs", 300),
             )
-            ActionType.UI_INPUT -> mapInput(executor.inputText(action.optString("text", "")))
+            ActionType.UI_INPUT -> {
+                val clear = action.optBoolean("clear", false)
+                val text = action.optString("text", "")
+                val submit = action.optBoolean("submit", false)
+                if (clear) {
+                    val clearRes = mapInput(executor.inputText(""))
+                    if (clearRes !is ExecuteResult.Completed) return clearRes
+                }
+                val inputRes = if (clear && text.isEmpty()) {
+                    ExecuteResult.Completed(changed = true)
+                } else {
+                    mapInput(executor.inputText(text))
+                }
+                if (inputRes is ExecuteResult.Completed && submit) {
+                    executor.key(KEYCODE_ENTER)
+                } else {
+                    inputRes
+                }
+            }
+            ActionType.UI_KEY -> {
+                val code = resolveKeyCode(action)
+                if (code <= 0) ExecuteResult.Failed(ErrorCode.INVALID_ACTION, "unsupported key")
+                else executor.key(code)
+            }
             ActionType.UI_CLIPBOARD_SET -> executor.clipboardSet(action.optString("text", ""))
             ActionType.UI_CLIPBOARD_CLEAR -> executor.clipboardClear()
             ActionType.UI_BACK -> executor.back()
@@ -99,5 +126,28 @@ class MutatingActionHandler(
         obj.put("error", JSONObject().put("code", code).put("message", message))
         obj.put("actionId", action.optString("actionId"))
         return obj
+    }
+
+    companion object {
+        const val KEYCODE_ENTER = 66
+        const val KEYCODE_DEL = 67
+        const val KEYCODE_TAB = 61
+        const val KEYCODE_ESCAPE = 111
+        const val KEYCODE_SEARCH = 84
+        const val KEYCODE_BACK = 4
+
+        fun resolveKeyCode(action: JSONObject): Int {
+            val explicit = action.optInt("keyCode", -1)
+            if (explicit > 0) return explicit
+            return when (action.optString("key", "").trim().lowercase()) {
+                "enter", "return" -> KEYCODE_ENTER
+                "delete", "backspace", "del" -> KEYCODE_DEL
+                "tab" -> KEYCODE_TAB
+                "escape", "esc" -> KEYCODE_ESCAPE
+                "search" -> KEYCODE_SEARCH
+                "back" -> KEYCODE_BACK
+                else -> -1
+            }
+        }
     }
 }

@@ -271,5 +271,140 @@ def test_loop_guard_detects_stagnant_screen_and_resets_per_slot(tmp_path, monkey
     assert r4["unchangedStreak"] == 0
 
 
+def test_v012_action_builders_observe_after_key_wait_scroll_crop():
+    # --observe on tap + --compact
+    at, fields = _build_action(_parse(["tap", "dev-1", "10", "20", "--snapshot-id", "s1", "--observe", "--compact"]))
+    assert at == "ui.tap"
+    assert fields["observeAfter"] is True
+    assert fields["pruned"] is True
+
+    # input --clear --submit --observe
+    at, fields = _build_action(_parse(["input", "dev-1", "手机", "--clear", "--submit", "--observe", "--snapshot-id", "s1"]))
+    assert at == "ui.input"
+    assert fields["clear"] is True
+    assert fields["submit"] is True
+    assert fields["observeAfter"] is True
+
+    # key name & keyCode
+    at, fields = _build_action(_parse(["key", "dev-1", "enter", "--observe"]))
+    assert at == "ui.key"
+    assert fields["key"] == "enter"
+    assert fields["observeAfter"] is True
+    at, fields = _build_action(_parse(["key", "dev-1", "66"]))
+    assert fields["keyCode"] == 66
+
+    # wait-for & scroll-to
+    at, fields = _build_action(_parse(["wait-for", "dev-1", "--match-text", "账单", "--wait-ms", "6000"]))
+    assert at == "ui.wait_for"
+    assert fields["matchText"] == "账单"
+    assert fields["timeoutMs"] == 6000
+    assert fields["observeAfter"] is True
+
+    at, fields = _build_action(_parse(["scroll-to", "dev-1", "--match-text", "关于本机", "--direction", "up", "--max-swipes", "4"]))
+    assert at == "ui.scroll_to"
+    assert fields["direction"] == "up"
+    assert fields["maxSwipes"] == 4
+
+    # observe --crop --max-dim --quality --compact
+    at, fields = _build_action(_parse(["observe", "dev-1", "--crop", "10,20,300,400", "--max-dim", "960", "--quality", "80", "--compact"]))
+    assert at == "ui.observe"
+    assert fields["pruned"] is True
+    assert fields["crop"] == {"x1": 10, "y1": 20, "x2": 300, "y2": 400}
+    assert fields["maxDimension"] == 960
+    assert fields["quality"] == 80
+
+
+def test_tap_id_double_tap_and_app_alias(tmp_path, monkeypatch, capsys):
+    state_file = tmp_path / "loop_state.json"
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(state_file))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+
+    # Chinese App alias resolution
+    at, fields = _build_action(_parse(["launch", "dev-1", "闲鱼"]))
+    assert at == "app.launch"
+    assert fields["packageName"] == "com.taobao.idlefish"
+
+    at, fields = _build_action(_parse(["launch", "dev-1", "NekoBox"]))
+    assert fields["packageName"] == "moe.nb4a"
+
+    # double-tap
+    at, fields = _build_action(_parse(["double-tap", "dev-1", "500", "800", "--snapshot-id", "s2", "--observe"]))
+    assert at == "ui.double_tap"
+    assert fields["x"] == 500
+    assert fields["y"] == 800
+    assert fields["observeAfter"] is True
+
+    # observe caches elements & snapshotId -> tap-id resolves directly
+    monkeypatch.setattr(
+        mobile_operator,
+        "request_json",
+        lambda *a, **k: (
+            200,
+            {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-cached-9",
+                    "package": "com.taobao.idlefish",
+                    "nodes": [{"text": "搜索"}],
+                    "elements": [{"id": 7, "cx": 333, "cy": 444, "label": "搜索"}],
+                },
+            },
+        ),
+    )
+    assert mobile_operator.dispatch(_parse(["observe", "dev-1", "--no-screenshot"])) == 0
+    capsys.readouterr()
+
+    at, fields = _build_action(_parse(["tap-id", "dev-1", "7", "--observe"]))
+    assert at == "ui.tap"
+    assert fields["snapshotId"] == "snap-cached-9"
+    assert fields["x"] == 333.0
+    assert fields["y"] == 444.0
+    assert fields["observeAfter"] is True
+
+
+def test_handoff_wait_auto_resumes_and_vision_fallback_saves_file(tmp_path, monkeypatch, capsys):
+    import base64
+    import json
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(tmp_path / "loop_state.json"))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
+
+    calls = []
+
+    def fake_request(method, path, body=None, **kwargs):
+        act = body["action"]
+        calls.append(act["type"])
+        if act["type"] == "app.handoff_to_main":
+            assert act["reason"] == "请完成滑块"
+            return 200, {"status": "ok", "result": {"changed": True, "takeoverId": "tk-abc123", "displaySlot": "cloud"}}
+        if act["type"] == "device.status":
+            return 200, {"status": "ok", "result": {"background": {"lastReturnedTakeoverId": "tk-abc123"}}}
+        if act["type"] == "ui.observe":
+            return 200, {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-after-tk",
+                    "package": "com.ct.client",
+                    "nodes": [{"text": "本月账单 88.00 元"}],
+                    "visionFallback": True,
+                    "screenshot": {"base64": base64.b64encode(b"fakejpg").decode("ascii")},
+                },
+            }
+        raise AssertionError(f"unexpected action: {act}")
+
+    monkeypatch.setattr(mobile_operator, "request_json", fake_request)
+    rc = mobile_operator.dispatch(
+        _parse(["--slot", "cloud", "handoff-to-main", "dev-1", "--wait", "--reason", "请完成滑块", "--compact"])
+    )
+    assert rc == 0
+    assert calls == ["app.handoff_to_main", "device.status", "ui.observe"]
+    out = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert out["takeoverReturned"] is True
+    assert out["snapshotId"] == "snap-after-tk"
+    assert "screenshot" not in out
+    assert out["screenshotPath"].endswith("mobile-use-vision-cloud.jpg")
+    assert "visionHint" in out
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

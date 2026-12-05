@@ -25,4 +25,6 @@ interface IFlyShell {
     void setAudioMuteEnabled(boolean enabled) = 19;
     void restoreAllMutedAudio() = 20;
     int openUrl(int displayId, String url, String packageName) = 21;
+    boolean injectKey(int displayId, int keyCode) = 22;
+    boolean injectDoubleTap(int displayId, float x, float y) = 23;
 }

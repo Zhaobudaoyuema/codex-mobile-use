@@ -48,6 +48,64 @@ LOOP_STATE_PATH = Path(
 _STAGNANT_THRESHOLD = 2
 _VAR_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_.-]+)\}\}")
 
+_APP_ALIASES = {
+    "微信": "com.tencent.mm",
+    "wechat": "com.tencent.mm",
+    "支付宝": "com.eg.android.AlipayGphone",
+    "alipay": "com.eg.android.AlipayGphone",
+    "淘宝": "com.taobao.taobao",
+    "taobao": "com.taobao.taobao",
+    "闲鱼": "com.taobao.idlefish",
+    "xianyu": "com.taobao.idlefish",
+    "京东": "com.jingdong.app.mall",
+    "jd": "com.jingdong.app.mall",
+    "拼多多": "com.xunmeng.pinduoduo",
+    "pdd": "com.xunmeng.pinduoduo",
+    "美团": "com.sankuai.meituan",
+    "饿了么": "me.ele",
+    "抖音": "com.ss.android.ugc.aweme",
+    "douyin": "com.ss.android.ugc.aweme",
+    "小红书": "com.xingin.xhs",
+    "xhs": "com.xingin.xhs",
+    "b站": "tv.danmaku.bili",
+    "哔哩哔哩": "tv.danmaku.bili",
+    "bilibili": "tv.danmaku.bili",
+    "高德": "com.autonavi.minimap",
+    "高德地图": "com.autonavi.minimap",
+    "百度地图": "com.baidu.BaiduMap",
+    "12306": "com.MobileTicket",
+    "铁路12306": "com.MobileTicket",
+    "去哪儿": "com.Qunar",
+    "携程": "ctrip.android.view",
+    "滴滴": "com.sdu.didi.psnger",
+    "神州租车": "com.szzc",
+    "中国移动": "com.greenpoint.android.mc10086.activity",
+    "移动": "com.greenpoint.android.mc10086.activity",
+    "中国联通": "com.sinovatech.unicom.ui",
+    "中国电信": "com.ct.client",
+    "网易云音乐": "com.netease.cloudmusic",
+    "qq音乐": "com.tencent.qqmusic",
+    "qq": "com.tencent.mobileqq",
+    "飞书": "com.ss.android.lark",
+    "钉钉": "com.alibaba.android.rimet",
+    "微博": "com.sina.weibo",
+    "知乎": "com.zhihu.android",
+    "nekobox": "moe.nb4a",
+    "设置": "com.android.settings",
+    "settings": "com.android.settings",
+    "chrome": "com.android.chrome",
+}
+
+
+def resolve_package_name(name):
+    """Resolve Chinese/common App aliases to Android package names; pass full package names through."""
+    if not name:
+        return name
+    raw = name.strip()
+    if "." in raw:
+        return raw
+    return _APP_ALIASES.get(raw.lower(), raw)
+
 
 def _load_user_config():
     """Read the local operator endpoint/token without changing process-wide environment."""
@@ -137,25 +195,19 @@ def dispatch(args):
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
     action.update(action_fields)
-    priv_key = operator_private_key()
-    if priv_key:
-        action = _sign_action(args.target_id, action, priv_key)
-    status, body = request_json(
-        "POST",
-        "/api/mobile/dispatch",
-        {"target_id": args.target_id, "action": action},
-        timeout=args.timeout + 10,
-        token=operator_token(),
-    )
+    status, body = _dispatch_raw(args.target_id, action, timeout=args.timeout + 10)
+    if args.command_name == "handoff-to-main" and status == 200 and getattr(args, "wait", False):
+        status, body = _wait_for_takeover_return(args, session_id, body)
     if args.command_name == "observe" and getattr(args, "som", None):
         body = _render_som_overlay(body, args.som)
-    if args.command_name in {"observe", "batch", "shortcut-run"}:
+    body = _save_vision_fallback_screenshot(args, body)
+    if args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
         body = _apply_loop_guard(args, body)
     elif args.command_name == "release-display" and status == 200:
         _reset_loop_state(args.target_id, _resolve_slot(args))
-    if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url"}:
+    if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
         body = _attach_app_tips(args, body)
-    if args.command_name in {"observe", "batch", "shortcut-run"} and (getattr(args, "compact", False) or getattr(args, "match", None)):
+    if (args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False)) and (getattr(args, "compact", False) or getattr(args, "match", None)):
         body = _compact_observation(body, getattr(args, "match", None))
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
@@ -163,6 +215,115 @@ def dispatch(args):
     if args.command_name == "clipboard-clear":
         return 0 if status == 200 and body.get("result", {}).get("changed") is True else 1
     return 0 if status == 200 else 1
+
+
+def _dispatch_raw(target_id, action, timeout=20):
+    priv_key = operator_private_key()
+    signed = _sign_action(target_id, action, priv_key) if priv_key else action
+    return request_json(
+        "POST",
+        "/api/mobile/dispatch",
+        {"target_id": target_id, "action": signed},
+        timeout=timeout,
+        token=operator_token(),
+    )
+
+
+def _save_vision_fallback_screenshot(args, body):
+    """When device auto-captured a fallback screenshot for a sparse tree, save it to disk for VLM inspection."""
+    if not isinstance(body, dict):
+        return body
+    result = body.get("result")
+    if not isinstance(result, dict) or not result.get("visionFallback"):
+        return body
+    sc = result.get("screenshot")
+    b64 = sc.get("base64") if isinstance(sc, dict) else None
+    if not b64:
+        return body
+    try:
+        import base64
+        slot_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", _resolve_slot(args))
+        out_path = Path(f"/tmp/mobile-use-vision-{slot_slug}.jpg")
+        out_path.write_bytes(base64.b64decode(b64))
+        result["screenshotPath"] = str(out_path)
+        result["visionHint"] = (
+            f"当前页面节点树稀疏（可能是小程序/Flutter/自绘页），已自动截取视觉图保存到 {out_path}，请直接看图定位。"
+        )
+        result.pop("screenshot", None)
+    except Exception as exc:
+        result["visionError"] = str(exc)
+    return body
+
+
+def _wait_for_takeover_return(args, session_id, handoff_body):
+    """Stay in-turn polling until user taps '交还后台' on phone, then auto-observe the returned page."""
+    result = handoff_body.get("result") if isinstance(handoff_body, dict) else None
+    takeover_id = result.get("takeoverId") if isinstance(result, dict) else None
+    if not takeover_id:
+        return 200, handoff_body
+
+    slot = _resolve_slot(args)
+    wait_timeout = max(10, int(getattr(args, "wait_timeout", 180)))
+    started = time.time()
+    deadline = started + wait_timeout
+    returned = False
+
+    while time.time() < deadline:
+        time.sleep(2.0)
+        st_action = {
+            "type": "device.status",
+            "actionId": f"act-{uuid.uuid4().hex[:12]}",
+            "sessionId": session_id,
+            "timeout": 10,
+        }
+        if slot != "default":
+            st_action["displaySlot"] = slot
+        st_code, st_body = _dispatch_raw(args.target_id, st_action, timeout=15)
+        bg = (st_body.get("result") or {}).get("background") if st_code == 200 and isinstance(st_body, dict) else None
+        if isinstance(bg, dict) and bg.get("lastReturnedTakeoverId") == takeover_id:
+            returned = True
+            break
+
+    waited_sec = round(time.time() - started, 1)
+    if not returned:
+        return 200, {
+            "status": "ok",
+            "result": {
+                "takeoverReturned": False,
+                "takeoverId": takeover_id,
+                "displaySlot": slot,
+                "timedOut": True,
+                "waitedSec": waited_sec,
+                "message": "等待用户交还超时；请确认用户已在手机点「交还后台」，随后直接执行 observe 续跑（勿重新 launch）。",
+            },
+        }
+
+    obs_action = {
+        "type": "ui.observe",
+        "actionId": f"act-{uuid.uuid4().hex[:12]}",
+        "sessionId": session_id,
+        "timeout": 15,
+        "display": "background",
+        "includeScreenshot": False,
+        "pruned": True,
+    }
+    if slot != "default":
+        obs_action["displaySlot"] = slot
+    obs_code, obs_body = _dispatch_raw(args.target_id, obs_action, timeout=25)
+    if obs_code == 200 and isinstance(obs_body, dict) and isinstance(obs_body.get("result"), dict):
+        obs_body["result"]["takeoverReturned"] = True
+        obs_body["result"]["takeoverId"] = takeover_id
+        obs_body["result"]["waitedSec"] = waited_sec
+        return obs_code, obs_body
+    return 200, {
+        "status": "ok",
+        "result": {
+            "takeoverReturned": True,
+            "takeoverId": takeover_id,
+            "displaySlot": slot,
+            "waitedSec": waited_sec,
+        },
+    }
 
 
 def _safe_clipboard_response(body):
@@ -298,7 +459,8 @@ def _render_som_overlay(body, output_path):
 
 
 _DISPLAY_SCOPED_COMMANDS = {
-    "observe", "launch", "open-url", "tap", "swipe", "long-press", "input", "back", "batch", "shortcut-run",
+    "observe", "launch", "open-url", "tap", "tap-id", "double-tap", "swipe", "long-press", "input", "back", "key",
+    "wait-for", "scroll-to", "batch", "shortcut-run",
     "home", "recents", "notifications", "quick-settings",
     "clipboard-set", "clipboard-clear",
 }
@@ -413,10 +575,22 @@ def _apply_loop_guard(args, body):
         changed = None
         streak = 0
 
+    cached_elements = {}
+    raw_elements = result.get("elements") or result.get("somElements")
+    if isinstance(raw_elements, list):
+        for el in raw_elements:
+            if isinstance(el, dict) and "id" in el:
+                cx = el.get("cx") if "cx" in el else el.get("x")
+                cy = el.get("cy") if "cy" in el else el.get("y")
+                if cx is not None and cy is not None:
+                    cached_elements[str(el["id"])] = {"x": cx, "y": cy, "label": el.get("label", "")}
+
     state[slot_key] = {
         "lastUiHash": ui_hash,
         "unchangedStreak": streak,
         "lastPackage": pkg,
+        "lastSnapshotId": result.get("snapshotId") or (prev.get("lastSnapshotId") if prev else None),
+        "lastElements": cached_elements or (prev.get("lastElements", {}) if prev else {}),
         "updatedAt": int(time.time()),
     }
     try:
@@ -560,6 +734,10 @@ def _build_action(args):
     slot = getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT")
     if slot:
         fields["displaySlot"] = slot
+    if getattr(args, "observe", False):
+        fields["observeAfter"] = True
+        if getattr(args, "compact", False):
+            fields["pruned"] = True
     if args.command_name in _DISPLAY_SCOPED_COMMANDS:
         if getattr(args, "foreground", False):
             fields["display"] = "foreground"
@@ -573,22 +751,36 @@ def _build_action_fields(args):
     if args.command_name == "device-status":
         return "device.status", {"timeout": args.timeout}
     if args.command_name == "observe":
-        return "ui.observe", {"timeout": args.timeout, "includeScreenshot": not args.no_screenshot}
+        fields = {"timeout": args.timeout, "includeScreenshot": not args.no_screenshot}
+        if getattr(args, "pruned", False) or (getattr(args, "compact", False) and not getattr(args, "som", None)):
+            fields["pruned"] = True
+        if getattr(args, "crop", None):
+            parts = [int(p.strip()) for p in args.crop.split(",")]
+            if len(parts) != 4:
+                raise SystemExit("--crop must be x1,y1,x2,y2")
+            fields["crop"] = {"x1": parts[0], "y1": parts[1], "x2": parts[2], "y2": parts[3]}
+        if getattr(args, "max_dim", None) is not None:
+            fields["maxDimension"] = args.max_dim
+        if getattr(args, "quality", None) is not None:
+            fields["quality"] = args.quality
+        return "ui.observe", fields
     if args.command_name == "apps":
         return "device.apps", {"timeout": args.timeout}
     if args.command_name == "launch":
-        return "app.launch", {"timeout": args.timeout, "packageName": args.package_name}
+        return "app.launch", {"timeout": args.timeout, "packageName": resolve_package_name(args.package_name)}
     if args.command_name == "open-url":
         fields = {"timeout": args.timeout, "url": args.url}
         if args.package_name:
-            fields["packageName"] = args.package_name
+            fields["packageName"] = resolve_package_name(args.package_name)
         return "app.open_url", fields
     if args.command_name == "take-from-main":
         return "app.take_from_main", {"timeout": args.timeout}
     if args.command_name == "handoff-to-main":
         fields = {"timeout": args.timeout}
         if args.package_name:
-            fields["packageName"] = args.package_name
+            fields["packageName"] = resolve_package_name(args.package_name)
+        if getattr(args, "reason", None):
+            fields["reason"] = args.reason
         return "app.handoff_to_main", fields
     if args.command_name == "release-display":
         return "display.release", {"timeout": args.timeout}
@@ -604,6 +796,29 @@ def _build_action_fields(args):
         return "ui.quick_settings", {"timeout": args.timeout}
     if args.command_name == "tap":
         return "ui.tap", {
+            "timeout": args.timeout,
+            "snapshotId": args.snapshot_id,
+            "x": args.x,
+            "y": args.y,
+        }
+    if args.command_name == "tap-id":
+        slot_key = f"{args.target_id}:{_resolve_slot(args)}"
+        slot_state = _load_json_file(_loop_state_file(), {}).get(slot_key, {})
+        elements = slot_state.get("lastElements") if isinstance(slot_state, dict) else None
+        el = elements.get(str(args.element_id)) if isinstance(elements, dict) else None
+        if not el:
+            raise SystemExit(f"element id {args.element_id} not found in cached observation for {slot_key}; run observe first")
+        snap = args.snapshot_id or slot_state.get("lastSnapshotId")
+        if not snap:
+            raise SystemExit("no cached snapshotId; pass --snapshot-id or run observe first")
+        return "ui.tap", {
+            "timeout": args.timeout,
+            "snapshotId": snap,
+            "x": float(el["x"]),
+            "y": float(el["y"]),
+        }
+    if args.command_name == "double-tap":
+        return "ui.double_tap", {
             "timeout": args.timeout,
             "snapshotId": args.snapshot_id,
             "x": args.x,
@@ -632,11 +847,46 @@ def _build_action_fields(args):
     if args.command_name == "clipboard-clear":
         return "ui.clipboard_clear", {"timeout": args.timeout}
     if args.command_name == "input":
-        return "ui.input", {
+        fields = {
             "timeout": args.timeout,
             "snapshotId": args.snapshot_id,
             "text": args.text,
         }
+        if getattr(args, "clear", False):
+            fields["clear"] = True
+        if getattr(args, "submit", False):
+            fields["submit"] = True
+        return "ui.input", fields
+    if args.command_name == "key":
+        fields = {"timeout": args.timeout}
+        if args.key.isdigit():
+            fields["keyCode"] = int(args.key)
+        else:
+            fields["key"] = args.key
+        return "ui.key", fields
+    if args.command_name == "wait-for":
+        fields = {"timeout": args.timeout, "timeoutMs": args.wait_ms, "observeAfter": not args.no_observe}
+        if args.match_text:
+            fields["matchText"] = args.match_text
+        if args.match_desc:
+            fields["matchDesc"] = args.match_desc
+        if args.match_view_id:
+            fields["matchViewId"] = args.match_view_id
+        return "ui.wait_for", fields
+    if args.command_name == "scroll-to":
+        fields = {
+            "timeout": args.timeout,
+            "direction": args.direction,
+            "maxSwipes": args.max_swipes,
+            "observeAfter": not args.no_observe,
+        }
+        if args.match_text:
+            fields["matchText"] = args.match_text
+        if args.match_desc:
+            fields["matchDesc"] = args.match_desc
+        if args.match_view_id:
+            fields["matchViewId"] = args.match_view_id
+        return "ui.scroll_to", fields
     if args.command_name == "batch":
         steps = json.loads(args.steps)
         fields = {
@@ -691,13 +941,22 @@ def build_parser():
         p.add_argument("--background", action="store_true", help="target background virtual display (default in v0.9.0)")
         p.add_argument("--foreground", action="store_true", help="explicitly target foreground display (rejected on headless v0.9.0)")
 
+    def add_observe_after_flags(p):
+        p.add_argument("--observe", action="store_true", help="wait for UI change on device and return fresh pruned nodes + snapshotId in one round-trip")
+        p.add_argument("--compact", action="store_true", help="flatten nodes when --observe is enabled")
+        p.add_argument("--match", default=None, help="filter nodes by regex when --observe is enabled")
+
     observe = sub.add_parser("observe", help="dump sanitized node tree + screenshot from background virtual display")
     observe.add_argument("target_id")
     observe.add_argument("--timeout", type=float, default=15)
     observe.add_argument("--no-screenshot", action="store_true", help="return node tree only")
     observe.add_argument("--compact", action="store_true", help="flatten useful nodes and omit screenshot data")
+    observe.add_argument("--pruned", action="store_true", help="prune empty container nodes directly on device")
     observe.add_argument("--match", default=None, help="compact nodes matching this case-insensitive regex")
     observe.add_argument("--som", default=None, help="save Set-of-Marks numbered screenshot to this path and return somElements map")
+    observe.add_argument("--crop", default=None, help="crop screenshot on device: x1,y1,x2,y2 (keeps native high-res)")
+    observe.add_argument("--max-dim", type=int, default=None, help="max screenshot longest edge in pixels (default 1280)")
+    observe.add_argument("--quality", type=int, default=None, help="JPEG quality 30-95 (default 72 full, 85 crop)")
     add_display_flags(observe)
 
     apps = sub.add_parser("apps", help="list installed and launchable apps")
@@ -708,6 +967,7 @@ def build_parser():
     launch.add_argument("target_id")
     launch.add_argument("package_name")
     launch.add_argument("--timeout", type=float, default=10)
+    add_observe_after_flags(launch)
     add_display_flags(launch)
 
     open_url = sub.add_parser("open-url", help="open a URL or app DeepLink scheme directly on the background virtual display")
@@ -715,6 +975,7 @@ def build_parser():
     open_url.add_argument("url")
     open_url.add_argument("--package-name", default=None, help="optional target package name")
     open_url.add_argument("--timeout", type=float, default=10)
+    add_observe_after_flags(open_url)
     add_display_flags(open_url)
 
     take = sub.add_parser("take-from-main", help="move user's topmost main-screen app into the background virtual display")
@@ -724,6 +985,11 @@ def build_parser():
     handoff = sub.add_parser("handoff-to-main", help="move background virtual display app back to the main screen for user takeover")
     handoff.add_argument("target_id")
     handoff.add_argument("package_name", nargs="?", default=None)
+    handoff.add_argument("--reason", default=None, help="short message shown in the phone's high-priority takeover alert")
+    handoff.add_argument("--wait", action="store_true", help="keep command running until user taps '交还后台' on phone, then auto-observe and resume")
+    handoff.add_argument("--wait-timeout", type=int, default=180, help="max seconds to wait for user return when --wait is set (default 180)")
+    handoff.add_argument("--compact", action="store_true", help="compact the auto-observed page after return")
+    handoff.add_argument("--match", default=None, help="regex filter for auto-observed page after return")
     handoff.add_argument("--timeout", type=float, default=10)
 
     release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
@@ -734,7 +1000,40 @@ def build_parser():
     back.add_argument("target_id")
     back.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(back)
+    add_observe_after_flags(back)
     add_display_flags(back)
+
+    key_cmd = sub.add_parser("key", help="send key event (enter/delete/tab/escape/search or integer keyCode) to background display")
+    key_cmd.add_argument("target_id")
+    key_cmd.add_argument("key", help="key name (enter, delete, tab, escape, search) or integer keyCode")
+    key_cmd.add_argument("--timeout", type=float, default=10)
+    add_observe_after_flags(key_cmd)
+    add_display_flags(key_cmd)
+
+    wait_for = sub.add_parser("wait-for", help="poll on device until a matching node appears")
+    wait_for.add_argument("target_id")
+    wait_for.add_argument("--match-text", default=None)
+    wait_for.add_argument("--match-desc", default=None)
+    wait_for.add_argument("--match-view-id", default=None)
+    wait_for.add_argument("--wait-ms", type=int, default=5000, help="device-side polling timeout in ms (200-15000)")
+    wait_for.add_argument("--timeout", type=float, default=20)
+    wait_for.add_argument("--no-observe", action="store_true")
+    wait_for.add_argument("--compact", action="store_true")
+    wait_for.add_argument("--match", default=None)
+    add_display_flags(wait_for)
+
+    scroll_to = sub.add_parser("scroll-to", help="scroll on device until a matching node appears or list ends")
+    scroll_to.add_argument("target_id")
+    scroll_to.add_argument("--match-text", default=None)
+    scroll_to.add_argument("--match-desc", default=None)
+    scroll_to.add_argument("--match-view-id", default=None)
+    scroll_to.add_argument("--direction", choices=["down", "up", "left", "right"], default="down")
+    scroll_to.add_argument("--max-swipes", type=int, default=6)
+    scroll_to.add_argument("--timeout", type=float, default=30)
+    scroll_to.add_argument("--no-observe", action="store_true")
+    scroll_to.add_argument("--compact", action="store_true")
+    scroll_to.add_argument("--match", default=None)
+    add_display_flags(scroll_to)
 
     for name, help_text in (
         ("home", "go to Home"),
@@ -753,7 +1052,25 @@ def build_parser():
     tap.add_argument("y", type=float)
     tap.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(tap)
+    add_observe_after_flags(tap)
     add_display_flags(tap)
+
+    tap_id = sub.add_parser("tap-id", help="tap a numbered interactive element from the last observe/som cache")
+    tap_id.add_argument("target_id")
+    tap_id.add_argument("element_id", type=int)
+    tap_id.add_argument("--timeout", type=float, default=10)
+    add_snapshot_flag(tap_id)
+    add_observe_after_flags(tap_id)
+    add_display_flags(tap_id)
+
+    double_tap = sub.add_parser("double-tap", help="double-tap coordinates on background virtual display")
+    double_tap.add_argument("target_id")
+    double_tap.add_argument("x", type=float)
+    double_tap.add_argument("y", type=float)
+    double_tap.add_argument("--timeout", type=float, default=10)
+    add_snapshot_flag(double_tap)
+    add_observe_after_flags(double_tap)
+    add_display_flags(double_tap)
 
     swipe = sub.add_parser("swipe", help="swipe from (startX,startY) to (endX,endY)")
     swipe.add_argument("target_id")
@@ -764,6 +1081,7 @@ def build_parser():
     swipe.add_argument("--duration-ms", type=int, default=300)
     swipe.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(swipe)
+    add_observe_after_flags(swipe)
     add_display_flags(swipe)
 
     long_press = sub.add_parser("long-press", help="long press coordinates on background virtual display")
@@ -773,6 +1091,7 @@ def build_parser():
     long_press.add_argument("--duration-ms", type=int, default=800)
     long_press.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(long_press)
+    add_observe_after_flags(long_press)
     add_display_flags(long_press)
 
     clipboard_set = sub.add_parser("clipboard-set", help="copy temporary text to the phone clipboard (unsupported on background display)")
@@ -789,8 +1108,11 @@ def build_parser():
     inp = sub.add_parser("input", help="input text into focused background node (text is never logged)")
     inp.add_argument("target_id")
     inp.add_argument("text")
+    inp.add_argument("--clear", action="store_true", help="clear existing text before typing")
+    inp.add_argument("--submit", action="store_true", help="press Enter after typing")
     inp.add_argument("--timeout", type=float, default=10)
     add_snapshot_flag(inp)
+    add_observe_after_flags(inp)
     add_display_flags(inp)
 
     batch = sub.add_parser("batch", help="execute a local sequence of background UI steps in one round-trip")
@@ -863,7 +1185,7 @@ def main():
         return tip_delete(args)
     if args.command_name in {
         "device-status", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
-        "observe", "tap", "swipe", "long-press", "input", "batch", "shortcut-run",
+        "observe", "tap", "tap-id", "double-tap", "swipe", "long-press", "input", "key", "wait-for", "scroll-to", "batch", "shortcut-run",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",
     }:

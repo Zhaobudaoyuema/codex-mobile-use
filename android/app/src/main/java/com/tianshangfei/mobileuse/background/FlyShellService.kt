@@ -235,17 +235,19 @@ class FlyShellService(
         BackgroundPolicy.MAIN_UNKNOWN
     }
 
-    override fun injectBack(displayId: Int): Boolean {
-        if (!ownDisplay(displayId)) return false
+    override fun injectBack(displayId: Int): Boolean = injectKey(displayId, KeyEvent.KEYCODE_BACK)
+
+    override fun injectKey(displayId: Int, keyCode: Int): Boolean {
+        if (!ownDisplay(displayId) || keyCode <= 0) return false
         val now = SystemClock.uptimeMillis()
-        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0).apply {
+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0).apply {
             source = InputDevice.SOURCE_KEYBOARD
         }
-        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0).apply {
+        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0).apply {
             source = InputDevice.SOURCE_KEYBOARD
         }
         val ok = injectEvent(down, displayId) && injectEvent(up, displayId)
-        return ok || runCommandSuccess("input", "-d", displayId.toString(), "keyevent", KeyEvent.KEYCODE_BACK.toString())
+        return ok || runCommandSuccess("input", "-d", displayId.toString(), "keyevent", keyCode.toString())
     }
 
     override fun injectTap(displayId: Int, x: Float, y: Float): Boolean {
@@ -264,6 +266,14 @@ class FlyShellService(
             okUp
         }
         return ok || runCommandSuccess("input", "-d", displayId.toString(), "tap", x.toInt().toString(), y.toInt().toString())
+    }
+
+    override fun injectDoubleTap(displayId: Int, x: Float, y: Float): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val first = injectTap(displayId, x, y)
+        if (!first) return false
+        SystemClock.sleep(60L)
+        return injectTap(displayId, x, y)
     }
 
     override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean {
@@ -446,11 +456,38 @@ class FlyShellService(
         // 移回主屏前先还原声音，确保用户拿到 App 时声音正常。
         if (!pkg.isNullOrBlank()) audioMute.unmutePackage(pkg)
         val moved = moveTaskToDisplay(taskId, Display.DEFAULT_DISPLAY)
-        // HyperOS/Android 16 仅 moveRootTaskToDisplay 可能导致主屏底部手势栏未重绑；补一次主屏拉起恢复正常导航手势。
+        if (moved) {
+            // 仅把原 taskId 置顶并重绑主屏焦点/手势栏，绝不再发 ACTION_MAIN 启动入口，避免 singleTask 应用（如中国电信）重置回首页。
+            focusTaskOnMainDisplay(taskId)
+            return START_OK
+        }
         if (!pkg.isNullOrBlank()) {
             bringPackageToMainFront(pkg)
+            return START_OK
         }
-        return if (moved || !pkg.isNullOrBlank()) START_OK else START_ERROR
+        return START_ERROR
+    }
+
+    private fun focusTaskOnMainDisplay(taskId: Int) {
+        runCatching {
+            val setFocus = taskManager.javaClass.methods.firstOrNull {
+                it.name == "setFocusedRootTask" && it.parameterTypes.size == 1
+            }
+            setFocus?.invoke(taskManager, taskId)
+        }
+        val movedToFront = runCatching {
+            val m = taskManager.javaClass.methods.firstOrNull {
+                it.name == "moveTaskToFront" && it.parameterTypes.size == 5
+            } ?: return@runCatching false
+            m.invoke(taskManager, null, "com.android.shell", taskId, 0, null)
+            true
+        }.getOrDefault(false)
+        if (!movedToFront) {
+            runCatching {
+                val am = context.getSystemService(android.app.ActivityManager::class.java)
+                am?.moveTaskToFront(taskId, 0)
+            }
+        }
     }
 
     private fun bringPackageToMainFront(packageName: String) {

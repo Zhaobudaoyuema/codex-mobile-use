@@ -49,7 +49,7 @@ object ActionValidator {
                     ErrorCode.INVALID_ACTION
                 } else null
             }
-            ActionType.UI_TAP -> {
+            ActionType.UI_TAP, ActionType.UI_DOUBLE_TAP -> {
                 if (action.opt("x") !is Number || action.opt("y") !is Number) ErrorCode.INVALID_ACTION else null
             }
             ActionType.UI_LONG_PRESS -> {
@@ -71,6 +71,17 @@ object ActionValidator {
             ActionType.UI_BATCH -> {
                 val steps = action.optJSONArray("steps")
                 if (steps == null || steps.length() !in 1..8) ErrorCode.INVALID_ACTION else null
+            }
+            ActionType.UI_KEY -> {
+                val keyCode = action.optInt("keyCode", -1)
+                val key = action.optString("key", "")
+                if (keyCode <= 0 && key.isBlank()) ErrorCode.INVALID_ACTION else null
+            }
+            ActionType.UI_WAIT_FOR, ActionType.UI_SCROLL_TO -> {
+                val hasMatcher = action.optString("matchText", "").isNotBlank() ||
+                    action.optString("matchDesc", "").isNotBlank() ||
+                    action.optString("matchViewId", "").isNotBlank()
+                if (!hasMatcher) ErrorCode.INVALID_ACTION else null
             }
             else -> null
         }

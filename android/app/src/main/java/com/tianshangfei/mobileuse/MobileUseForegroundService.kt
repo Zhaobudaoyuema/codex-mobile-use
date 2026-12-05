@@ -86,6 +86,8 @@ class MobileUseForegroundService : Service() {
 
         private const val CHANNEL_ID = "tianshangfei_runtime"
         private const val NOTIFICATION_ID = 9001
+        private const val TAKEOVER_CHANNEL_ID = "tianshangfei_takeover"
+        private const val TAKEOVER_NOTIFICATION_ID = 9002
         private const val IDLE_CHECK_INTERVAL_MS = 15_000L
         private const val HEARTBEAT_ALARM_MS = 45_000L
         private val BACKGROUND = ExecutionTarget(DisplayMode.BACKGROUND)
@@ -145,6 +147,18 @@ class MobileUseForegroundService : Service() {
 
     @Volatile
     private var lastDisplayActivityMs: Long = 0L
+
+    @Volatile
+    private var lastTakeoverSlotKey: String = ExecutionTarget.DEFAULT_SLOT
+
+    @Volatile
+    private var activeTakeoverId: String? = null
+
+    @Volatile
+    private var lastReturnedTakeoverId: String? = null
+
+    @Volatile
+    private var lastReturnedTakeoverSlot: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -318,6 +332,8 @@ class MobileUseForegroundService : Service() {
                         )
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
                         ActionType.UI_BATCH -> handleBackgroundBatch(action, target.slot)
+                        ActionType.UI_WAIT_FOR -> handleBackgroundWaitFor(action, target.slot)
+                        ActionType.UI_SCROLL_TO -> handleBackgroundScrollTo(action, target.slot)
                         else -> handleBackgroundMutating(action, type, target.slot)
                     }
                 }
@@ -368,6 +384,9 @@ class MobileUseForegroundService : Service() {
             .put("keepAliveEnabled", keepAliveEnabled())
             .put("allowWhileLocked", allowWhileLockedEnabled())
             .put("idleTeardownMs", IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS)
+            .put("activeTakeoverId", activeTakeoverId ?: JSONObject.NULL)
+            .put("lastReturnedTakeoverId", lastReturnedTakeoverId ?: JSONObject.NULL)
+            .put("lastReturnedTakeoverSlot", lastReturnedTakeoverSlot ?: JSONObject.NULL)
         return okResult().put(
             "result",
             JSONObject()
@@ -514,15 +533,17 @@ class MobileUseForegroundService : Service() {
                     backgroundDisplay.focusSlot(slot.key)
                     showPreviewIfEnabled("后台运行：$packageName")
                     updateNotification()
-                    okResult().put(
-                        "result",
-                        JSONObject()
-                            .put("changed", true)
-                            .put("packageName", packageName)
-                            .put("display", DisplayMode.BACKGROUND.wireValue)
-                            .put("displaySlot", slot.key)
-                            .put("displayId", displayId),
-                    )
+                    val baseRes = JSONObject()
+                        .put("changed", true)
+                        .put("packageName", packageName)
+                        .put("display", DisplayMode.BACKGROUND.wireValue)
+                        .put("displaySlot", slot.key)
+                        .put("displayId", displayId)
+                    if (action.optBoolean("observeAfter", false)) {
+                        waitForBackgroundUiChange(displayId, null, action.optLong("waitForChangeMs", 1800L).coerceIn(0L, 5000L))
+                        mergeObserveAfterLocked(action, slot, baseRes)
+                    }
+                    okResult().put("result", baseRes)
                 }
                 FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
                     action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
@@ -585,16 +606,18 @@ class MobileUseForegroundService : Service() {
                     backgroundDisplay.focusSlot(slot.key)
                     showPreviewIfEnabled("直达：${livePkg ?: url.substringBefore("://")}")
                     updateNotification()
-                    okResult().put(
-                        "result",
-                        JSONObject()
-                            .put("changed", true)
-                            .put("url", url)
-                            .put("packageName", livePkg ?: JSONObject.NULL)
-                            .put("display", DisplayMode.BACKGROUND.wireValue)
-                            .put("displaySlot", slot.key)
-                            .put("displayId", displayId),
-                    )
+                    val baseRes = JSONObject()
+                        .put("changed", true)
+                        .put("url", url)
+                        .put("packageName", livePkg ?: JSONObject.NULL)
+                        .put("display", DisplayMode.BACKGROUND.wireValue)
+                        .put("displaySlot", slot.key)
+                        .put("displayId", displayId)
+                    if (action.optBoolean("observeAfter", false)) {
+                        waitForBackgroundUiChange(displayId, null, action.optLong("waitForChangeMs", 1500L).coerceIn(0L, 5000L))
+                        mergeObserveAfterLocked(action, slot, baseRes)
+                    }
+                    okResult().put("result", baseRes)
                 }
                 FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
                     action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
@@ -662,10 +685,25 @@ class MobileUseForegroundService : Service() {
             val packageName = action.optString("packageName", "").ifBlank { currentPackageOn(displayId) ?: "" }
             val code = runCatching { shell.handoffToMainScreen(displayId, packageName) }.getOrDefault(FlyShellService.START_ERROR)
             return if (code == FlyShellService.START_OK) {
+                val takeoverId = "tk-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
+                val reason = action.optString("reason", "").trim()
+                lastTakeoverSlotKey = slot.key
+                activeTakeoverId = takeoverId
                 snapshots.clear(slotTarget(slot.key))
                 touchSlotActivity(slot)
+                if (::previewController.isInitialized && floatingPreviewEnabled()) {
+                    previewController.showTakeoverPill(packageName.ifBlank { "后台应用" })
+                }
+                postTakeoverNotification(packageName, reason)
                 updateNotification()
-                okResult().put("result", JSONObject().put("changed", true).put("packageName", packageName).put("displaySlot", slot.key))
+                okResult().put(
+                    "result",
+                    JSONObject()
+                        .put("changed", true)
+                        .put("packageName", packageName)
+                        .put("displaySlot", slot.key)
+                        .put("takeoverId", takeoverId),
+                )
             } else {
                 errorResult(action, ErrorCode.EXEC_FAILED, "failed to move background app to main display")
             }
@@ -731,6 +769,13 @@ class MobileUseForegroundService : Service() {
             return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "background display changed during observation; retry")
         }
 
+        val rawNodes = treeObj?.optJSONArray("nodes") ?: JSONArray()
+        val prunedMode = action.optBoolean("pruned", false)
+        val prunedNodes = pruneUiNodes(rawNodes)
+        val outNodes = if (prunedMode) prunedNodes else rawNodes
+        val elements = extractInteractiveElements(rawNodes)
+        val sparseTree = prunedNodes.length() < 4 && elements.length() < 2
+
         val rotation = runCatching { shell.getDisplayRotation(displayId) }.getOrDefault(DisplayOrientationPolicy.ROTATION_0)
         val snapshotId = "snap-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
         val result = JSONObject()
@@ -742,17 +787,24 @@ class MobileUseForegroundService : Service() {
             .put("displayWidth", slot.display.width)
             .put("displayHeight", slot.display.height)
             .put("rotation", rotation)
-            .put("nodes", treeObj?.optJSONArray("nodes") ?: JSONArray())
+            .put("nodes", outNodes)
+            .put("elements", elements)
+            .put("pruned", prunedMode)
             .put("nodeCount", treeObj?.optInt("nodeCount", 0) ?: 0)
             .put("truncated", treeObj?.optBoolean("truncated", false) ?: false)
             .put("treeAvailable", treeObj != null)
 
         val includeScreenshot = action.optBoolean("includeScreenshot", true)
-        if (includeScreenshot) {
+        val autoVisionFallback = !includeScreenshot && action.optBoolean("autoVisionFallback", true) && sparseTree
+        if (includeScreenshot || autoVisionFallback) {
+            val cropObj = action.optJSONObject("crop")
+            val maxDim = action.optInt("maxDimension", if (cropObj != null) 0 else 1280)
+            val quality = action.optInt("quality", if (cropObj != null) 85 else 72).coerceIn(30, 95)
             when (val shot = slot.display.capture(rotation)) {
                 is CaptureResult.Success -> {
                     try {
-                        result.put("screenshot", encodeScreenshot(shot.bitmap))
+                        result.put("screenshot", encodeScreenshot(shot.bitmap, cropObj, maxDim, quality))
+                        if (autoVisionFallback) result.put("visionFallback", true)
                     } finally {
                         shot.bitmap.recycle()
                     }
@@ -826,9 +878,45 @@ class MobileUseForegroundService : Service() {
                             }
                         }
                     }
+                    ActionType.UI_DOUBLE_TAP -> {
+                        val x = step.optDouble("x", -1.0).toFloat()
+                        val y = step.optDouble("y", -1.0).toFloat()
+                        x >= 0f && y >= 0f && executor.doubleTap(x, y) is ExecuteResult.Completed
+                    }
                     ActionType.UI_INPUT -> {
+                        val clear = step.optBoolean("clear", false)
                         val text = step.optString("text", "")
-                        executor.inputText(text) != InputResult.Rejected
+                        val submit = step.optBoolean("submit", false)
+                        val clearOk = !clear || executor.inputText("") != InputResult.Rejected
+                        val inputOk = clearOk && ((clear && text.isEmpty()) || executor.inputText(text) != InputResult.Rejected)
+                        if (inputOk && submit) executor.key(MutatingActionHandler.KEYCODE_ENTER) is ExecuteResult.Completed
+                        else inputOk
+                    }
+                    ActionType.UI_KEY -> {
+                        val code = MutatingActionHandler.resolveKeyCode(step)
+                        code > 0 && executor.key(code) is ExecuteResult.Completed
+                    }
+                    ActionType.UI_WAIT_FOR -> {
+                        val waitMs = step.optLong("timeoutMs", 4000L).coerceIn(200L, 15000L)
+                        findNodeCenterWithWait(
+                            displayId = slot.display.displayId,
+                            matchText = step.optString("matchText", ""),
+                            matchDesc = step.optString("matchDesc", ""),
+                            matchViewId = step.optString("matchViewId", ""),
+                            timeoutMs = waitMs,
+                        ) != null
+                    }
+                    ActionType.UI_SCROLL_TO -> {
+                        val foundPt = scrollToNodeLocked(
+                            slot = slot,
+                            executor = executor,
+                            matchText = step.optString("matchText", ""),
+                            matchDesc = step.optString("matchDesc", ""),
+                            matchViewId = step.optString("matchViewId", ""),
+                            direction = step.optString("direction", "down"),
+                            maxSwipes = step.optInt("maxSwipes", 6).coerceIn(1, 12),
+                        ).first
+                        foundPt != null
                     }
                     ActionType.UI_SWIPE -> {
                         executor.swipe(
@@ -973,6 +1061,127 @@ class MobileUseForegroundService : Service() {
         return null
     }
 
+    private fun handleBackgroundWaitFor(
+        action: JSONObject,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
+        val slot = backgroundDisplay.getSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
+        slot.lock.lock()
+        try {
+            val displayId = slot.display.displayId ?: -1
+            backgroundRejection(action, ActionType.UI_WAIT_FOR, requireDisplay = true, displayIdOverride = displayId)
+                ?.let { return it }
+            touchSlotActivity(slot)
+            val startedAt = System.currentTimeMillis()
+            val timeoutMs = action.optLong("timeoutMs", 5000L).coerceIn(200L, 15000L)
+            val pt = findNodeCenterWithWait(
+                displayId = displayId,
+                matchText = action.optString("matchText", ""),
+                matchDesc = action.optString("matchDesc", ""),
+                matchViewId = action.optString("matchViewId", ""),
+                timeoutMs = timeoutMs,
+            )
+            val res = JSONObject()
+                .put("found", pt != null)
+                .put("elapsedMs", System.currentTimeMillis() - startedAt)
+                .put("displaySlot", slot.key)
+            if (pt != null) {
+                res.put("x", pt.first.toInt()).put("y", pt.second.toInt())
+            }
+            if (action.optBoolean("observeAfter", true)) {
+                mergeObserveAfterLocked(action, slot, res)
+            }
+            return okResult().put("result", res)
+        } finally {
+            slot.lock.unlock()
+        }
+    }
+
+    private fun handleBackgroundScrollTo(
+        action: JSONObject,
+        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+    ): JSONObject {
+        val slot = backgroundDisplay.getSlot(slotKey)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
+        slot.lock.lock()
+        try {
+            val displayId = slot.display.displayId ?: -1
+            backgroundRejection(action, ActionType.UI_SCROLL_TO, requireDisplay = true, displayIdOverride = displayId)
+                ?.let { return it }
+            touchSlotActivity(slot)
+            val startedAt = System.currentTimeMillis()
+            val maxSwipes = action.optInt("maxSwipes", 6).coerceIn(1, 12)
+            val direction = action.optString("direction", "down").lowercase()
+            val (pt, swipes, reachedEnd) = scrollToNodeLocked(
+                slot = slot,
+                executor = slotExecutor(slot),
+                matchText = action.optString("matchText", ""),
+                matchDesc = action.optString("matchDesc", ""),
+                matchViewId = action.optString("matchViewId", ""),
+                direction = direction,
+                maxSwipes = maxSwipes,
+            )
+            val res = JSONObject()
+                .put("found", pt != null)
+                .put("swipes", swipes)
+                .put("reachedEnd", reachedEnd)
+                .put("elapsedMs", System.currentTimeMillis() - startedAt)
+                .put("displaySlot", slot.key)
+            if (pt != null) {
+                res.put("x", pt.first.toInt()).put("y", pt.second.toInt())
+            }
+            if (action.optBoolean("observeAfter", true)) {
+                mergeObserveAfterLocked(action, slot, res)
+            }
+            return okResult().put("result", res)
+        } finally {
+            slot.lock.unlock()
+        }
+    }
+
+    private fun scrollToNodeLocked(
+        slot: BackgroundDisplayPool.Slot,
+        executor: ActionExecutor,
+        matchText: String,
+        matchDesc: String,
+        matchViewId: String,
+        direction: String,
+        maxSwipes: Int,
+    ): Triple<Pair<Float, Float>?, Int, Boolean> {
+        val displayId = slot.display.displayId ?: return Triple(null, 0, false)
+        findNodeCenterOnce(displayId, matchText, matchDesc, matchViewId)?.let {
+            return Triple(it, 0, false)
+        }
+        val w = slot.display.width.takeIf { it > 0 } ?: 1080
+        val h = slot.display.height.takeIf { it > 0 } ?: 2400
+        val (sx, sy, ex, ey) = when (direction) {
+            "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f)
+            "left" -> listOf(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f)
+            "right" -> listOf(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f)
+            else -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f)
+        }
+        var swipes = 0
+        var reachedEnd = false
+        for (i in 0 until maxSwipes) {
+            val beforeSig = backgroundTreeSignature(displayId)
+            val ok = executor.swipe(sx, sy, ex, ey, 350L) is ExecuteResult.Completed
+            if (!ok) break
+            swipes += 1
+            touchSlotActivity(slot)
+            waitForBackgroundUiChange(displayId, beforeSig, 900L)
+            findNodeCenterOnce(displayId, matchText, matchDesc, matchViewId)?.let {
+                return Triple(it, swipes, false)
+            }
+            val afterSig = backgroundTreeSignature(displayId)
+            if (beforeSig != null && afterSig == beforeSig) {
+                reachedEnd = true
+                break
+            }
+        }
+        return Triple(null, swipes, reachedEnd)
+    }
+
     private fun handleBackgroundMutating(
         action: JSONObject,
         type: String,
@@ -987,10 +1196,139 @@ class MobileUseForegroundService : Service() {
             backgroundRejection(action, type, requireDisplay = true, targetPackage = pkg, displayIdOverride = displayId)
                 ?.let { return it }
             touchSlotActivity(slot)
-            return slotMutating(slot).handle(action, type)
+            val observeAfter = action.optBoolean("observeAfter", false)
+            val beforeSig = if (observeAfter) backgroundTreeSignature(displayId) else null
+            val response = slotMutating(slot).handle(action, type)
+            if (observeAfter && response.optString("status") == ErrorCode.OK) {
+                val waitMs = action.optLong("waitForChangeMs", 1000L).coerceIn(0L, 5000L)
+                if (waitMs > 0L) waitForBackgroundUiChange(displayId, beforeSig, waitMs)
+                val baseRes = response.optJSONObject("result") ?: JSONObject().also { response.put("result", it) }
+                mergeObserveAfterLocked(action, slot, baseRes)
+            }
+            return response
         } finally {
             slot.lock.unlock()
         }
+    }
+
+    private fun mergeObserveAfterLocked(
+        action: JSONObject,
+        slot: BackgroundDisplayPool.Slot,
+        targetResult: JSONObject,
+    ) {
+        if (slot.display.displayId == null) return
+        val obsAction = JSONObject()
+            .put("type", ActionType.UI_OBSERVE)
+            .put("actionId", "${action.optString("actionId")}-obs")
+            .put("sessionId", action.optString("sessionId"))
+            .put("displaySlot", slot.key)
+            .put("timeout", 10)
+            .put("includeScreenshot", false)
+            .put("pruned", action.optBoolean("pruned", true))
+        val obsObj = handleBackgroundObserveLocked(obsAction, slot)
+        val obsRes = obsObj.optJSONObject("result") ?: return
+        val keys = obsRes.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (!targetResult.has(k)) {
+                targetResult.put(k, obsRes.get(k))
+            }
+        }
+    }
+
+    private fun pruneUiNodes(nodes: JSONArray): JSONArray {
+        val out = JSONArray()
+        fun walk(arr: JSONArray) {
+            for (i in 0 until arr.length()) {
+                val node = arr.optJSONObject(i) ?: continue
+                val text = node.optString("text", "")
+                val desc = node.optString("contentDescription", "")
+                val hint = node.optString("hint", "")
+                val viewId = node.optString("viewId", "")
+                val useful = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || viewId.isNotEmpty() ||
+                    node.optBoolean("clickable", false) ||
+                    node.optBoolean("editable", false) ||
+                    node.optBoolean("scrollable", false) ||
+                    node.optBoolean("checkable", false)
+                if (useful) {
+                    val copy = JSONObject()
+                    if (text.isNotEmpty()) copy.put("text", text)
+                    if (desc.isNotEmpty()) copy.put("contentDescription", desc)
+                    if (hint.isNotEmpty()) copy.put("hint", hint)
+                    if (viewId.isNotEmpty()) copy.put("viewId", viewId)
+                    val cls = node.optString("className", "")
+                    if (cls.isNotEmpty()) copy.put("className", cls.substringAfterLast('.'))
+                    node.optJSONObject("bounds")?.let { b ->
+                        copy.put("bounds", b)
+                        val x1 = b.optInt("x1", 0); val y1 = b.optInt("y1", 0)
+                        val x2 = b.optInt("x2", 0); val y2 = b.optInt("y2", 0)
+                        if (x2 > x1 && y2 > y1) {
+                            copy.put("cx", (x1 + x2) / 2).put("cy", (y1 + y2) / 2)
+                        }
+                    }
+                    if (node.optBoolean("clickable", false)) copy.put("clickable", true)
+                    if (node.optBoolean("editable", false)) copy.put("editable", true)
+                    if (node.optBoolean("scrollable", false)) copy.put("scrollable", true)
+                    if (node.optBoolean("checkable", false)) {
+                        copy.put("checkable", true)
+                        copy.put("checked", node.optBoolean("checked", false))
+                    }
+                    if (node.optBoolean("selected", false)) copy.put("selected", true)
+                    if (node.optBoolean("focused", false)) copy.put("focused", true)
+                    out.put(copy)
+                }
+                node.optJSONArray("children")?.let { walk(it) }
+            }
+        }
+        walk(nodes)
+        return out
+    }
+
+    private fun extractInteractiveElements(nodes: JSONArray): JSONArray {
+        val out = JSONArray()
+        val seen = HashSet<Long>()
+        fun walk(arr: JSONArray) {
+            for (i in 0 until arr.length()) {
+                if (out.length() >= 80) return
+                val node = arr.optJSONObject(i) ?: continue
+                val interactive = node.optBoolean("clickable", false) ||
+                    node.optBoolean("editable", false) ||
+                    node.optBoolean("checkable", false)
+                if (interactive) {
+                    val b = node.optJSONObject("bounds")
+                    if (b != null) {
+                        val x1 = b.optInt("x1", 0); val y1 = b.optInt("y1", 0)
+                        val x2 = b.optInt("x2", 0); val y2 = b.optInt("y2", 0)
+                        if (x2 > x1 + 8 && y2 > y1 + 8) {
+                            val cx = (x1 + x2) / 2
+                            val cy = (y1 + y2) / 2
+                            val bucket = ((cx / 16).toLong() shl 32) or ((cy / 16).toLong() and 0xFFFFFFFFL)
+                            if (seen.add(bucket)) {
+                                val label = node.optString("text", "").ifBlank {
+                                    node.optString("contentDescription", "").ifBlank {
+                                        node.optString("hint", "").ifBlank {
+                                            node.optString("viewId", "").substringAfterLast('/')
+                                        }
+                                    }
+                                }.take(48)
+                                val el = JSONObject()
+                                    .put("id", out.length() + 1)
+                                    .put("cx", cx)
+                                    .put("cy", cy)
+                                if (label.isNotEmpty()) el.put("label", label)
+                                if (node.optBoolean("editable", false)) el.put("editable", true)
+                                if (node.optBoolean("checkable", false)) el.put("checked", node.optBoolean("checked", false))
+                                if (node.optBoolean("selected", false)) el.put("selected", true)
+                                out.put(el)
+                            }
+                        }
+                    }
+                }
+                node.optJSONArray("children")?.let { walk(it) }
+            }
+        }
+        walk(nodes)
+        return out
     }
 
     private fun backgroundRejection(
@@ -1091,6 +1429,7 @@ class MobileUseForegroundService : Service() {
         val slot = backgroundDisplay.getSlot(slotKey)
         val id = slot?.display?.displayId ?: backgroundDisplay.displayId ?: return
         val pkg = currentPackageOn(id)
+        lastTakeoverSlotKey = slotKey
         runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, pkg) }
         if (::backgroundDisplay.isInitialized) backgroundDisplay.releaseSlot(slotKey)
         snapshots.clear(slotTarget(slotKey))
@@ -1106,7 +1445,8 @@ class MobileUseForegroundService : Service() {
             if (::previewController.isInitialized) previewController.hide()
             return
         }
-        val slot = backgroundDisplay.getOrCreateSlot(ExecutionTarget.DEFAULT_SLOT)
+        val targetSlotKey = lastTakeoverSlotKey.ifBlank { ExecutionTarget.DEFAULT_SLOT }
+        val slot = backgroundDisplay.getOrCreateSlot(targetSlotKey)
         val displayId = slot?.let { runCatching { it.display.ensureDisplay() }.getOrNull() }
         if (slot == null || displayId == null) {
             if (::previewController.isInitialized) previewController.hide()
@@ -1120,9 +1460,17 @@ class MobileUseForegroundService : Service() {
             snapshots.clear(slotTarget(slot.key))
             touchSlotActivity(slot)
             backgroundDisplay.focusSlot(slot.key)
+            val returnedId = activeTakeoverId
+            if (returnedId != null) {
+                lastReturnedTakeoverId = returnedId
+                lastReturnedTakeoverSlot = slot.key
+                activeTakeoverId = null
+            }
+            cancelTakeoverNotification()
             showPreviewIfEnabled(pkg.ifBlank { "后台虚拟屏" })
             updateNotification()
         } else {
+            cancelTakeoverNotification()
             backgroundDisplay.releaseSlot(slot.key)
             if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
                 previewController.hide()
@@ -1171,15 +1519,56 @@ class MobileUseForegroundService : Service() {
         true
     }
 
-    private fun encodeScreenshot(bitmap: Bitmap): JSONObject {
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        return JSONObject()
-            .put("mimeType", "image/jpeg")
-            .put("base64", b64)
-            .put("width", bitmap.width)
-            .put("height", bitmap.height)
+    private fun encodeScreenshot(
+        bitmap: Bitmap,
+        crop: JSONObject? = null,
+        maxDimension: Int = 1280,
+        quality: Int = 72,
+    ): JSONObject {
+        var working = bitmap
+        var ownsWorking = false
+        var cropBounds: JSONObject? = null
+        try {
+            if (crop != null) {
+                val x1 = crop.optInt("x1", 0).coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
+                val y1 = crop.optInt("y1", 0).coerceIn(0, (bitmap.height - 1).coerceAtLeast(0))
+                val x2 = crop.optInt("x2", bitmap.width).coerceIn(x1 + 1, bitmap.width)
+                val y2 = crop.optInt("y2", bitmap.height).coerceIn(y1 + 1, bitmap.height)
+                if (x2 > x1 && y2 > y1) {
+                    working = Bitmap.createBitmap(bitmap, x1, y1, x2 - x1, y2 - y1)
+                    ownsWorking = true
+                    cropBounds = JSONObject().put("x1", x1).put("y1", y1).put("x2", x2).put("y2", y2)
+                }
+            }
+            if (maxDimension > 0) {
+                val longest = maxOf(working.width, working.height)
+                if (longest > maxDimension) {
+                    val scale = maxDimension.toFloat() / longest.toFloat()
+                    val nw = (working.width * scale).toInt().coerceAtLeast(1)
+                    val nh = (working.height * scale).toInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(working, nw, nh, true)
+                    if (ownsWorking && working !== bitmap) working.recycle()
+                    working = scaled
+                    ownsWorking = true
+                }
+            }
+            val out = ByteArrayOutputStream()
+            working.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            val obj = JSONObject()
+                .put("mimeType", "image/jpeg")
+                .put("base64", b64)
+                .put("width", working.width)
+                .put("height", working.height)
+            if (cropBounds != null) {
+                obj.put("cropped", true).put("cropBounds", cropBounds)
+            }
+            return obj
+        } finally {
+            if (ownsWorking && working !== bitmap) {
+                working.recycle()
+            }
+        }
     }
 
     private fun putScreenshotFailure(result: JSONObject, reason: String) {
@@ -1206,6 +1595,43 @@ class MobileUseForegroundService : Service() {
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
+        val takeoverChannel = NotificationChannel(
+            TAKEOVER_CHANNEL_ID,
+            "天上飞人工接管提醒",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "当 AI 遇到滑块、验证码、登录或支付需要你接管时发出高优提醒"
+            enableVibration(true)
+            setShowBadge(true)
+        }
+        nm.createNotificationChannel(takeoverChannel)
+    }
+
+    private fun postTakeoverNotification(packageName: String, reason: String) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            val title = if (packageName.isNotBlank()) "需要你接管：$packageName" else "需要你人工接管"
+            val text = if (reason.isNotBlank()) {
+                "$reason（完成后点悬浮条「交还后台」，AI 自动继续）"
+            } else {
+                "请完成验证或确认操作，完成后点悬浮条「交还后台」，AI 将自动继续"
+            }
+            val n = Notification.Builder(this, TAKEOVER_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_fly)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .build()
+            nm.notify(TAKEOVER_NOTIFICATION_ID, n)
+        }
+    }
+
+    private fun cancelTakeoverNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(TAKEOVER_NOTIFICATION_ID)
+        }
     }
 
     private fun startAsForeground() {

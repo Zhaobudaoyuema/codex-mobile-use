@@ -22,6 +22,11 @@ class ActionExecutor(
         else ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "display-scoped tap injection failed")
     }
 
+    override fun doubleTap(x: Float, y: Float): ExecuteResult = runOnShell { shell, displayId ->
+        if (shell.injectDoubleTap(displayId, x, y)) ExecuteResult.Completed(changed = true)
+        else ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "display-scoped double_tap injection failed")
+    }
+
     override fun longPress(x: Float, y: Float, durationMs: Long): ExecuteResult = runOnShell { shell, displayId ->
         if (shell.injectLongPress(displayId, x, y, durationMs)) ExecuteResult.Completed(changed = true)
         else ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "display-scoped long press injection failed")
@@ -51,6 +56,11 @@ class ActionExecutor(
     override fun back(): ExecuteResult = runOnShell { shell, displayId ->
         if (shell.injectBack(displayId)) ExecuteResult.Completed(changed = true)
         else ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "display-scoped BACK injection failed")
+    }
+
+    override fun key(keyCode: Int): ExecuteResult = runOnShell { shell, displayId ->
+        if (shell.injectKey(displayId, keyCode)) ExecuteResult.Completed(changed = true)
+        else ExecuteResult.Failed(ErrorCode.EXEC_FAILED, "display-scoped key injection failed: $keyCode")
     }
 
     override fun clipboardSet(text: String): ExecuteResult = unsupportedGlobal("clipboard")

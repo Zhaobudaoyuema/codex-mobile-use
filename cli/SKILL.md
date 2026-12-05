@@ -34,13 +34,14 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 对页面相关任务持续使用这一循环：
 
 1. 多 AI 并行时传入 `--slot <name>`（或在 `operator.env` 设置 `MOBILE_USE_SLOT`，最多 3 块并发虚拟屏互不干扰）。
-2. 用 `launch <device_id> <package_name>` 或 `open-url <device_id> <url>`（DeepLink 直达）在后台虚拟屏启动目标页；对于固定多步流程优先用 `batch <device_id> --steps '[...]' --compact` 一次下发连续执行，减少往返。
-3. `observe <device_id> --no-screenshot --compact` 获取脱敏节点（含 `checked/selected/focused` 控件状态）、`snapshotId` 与结构指纹 `uiHash`；已知目标时加 `--match '<关键词|viewId片段>'`。节点不足或需视觉定位时用 `observe <device_id> --som /tmp/som.jpg` 生成 Set-of-Marks 编号框截图。
+2. 用 `launch <device_id> <package_name> --observe --compact` 或 `open-url <device_id> <url> --observe --compact`（DeepLink 直达）一步启动并直接带回最新节点与 `snapshotId`；普通单步动作（`tap`/`input`/`swipe`/`back`/`key`）均可加 `--observe` 把“动作 + 观察”压成 1 次往返；固定多步流程优先用 `batch` 或 `shortcut-run`。
+3. `observe <device_id> --no-screenshot --compact` 会自动开启手机端节点树剪枝（`pruned=true`），并附带已预计算中心点的 `elements` 列表、`snapshotId` 与结构指纹 `uiHash`；若遇到微信小程序/Flutter/自绘页等节点树稀疏页面，设备会自动回退截取视觉图并保存到 `screenshotPath`（`visionFallback=true`），直接读图定位即可。找页面下方元素直接用 `scroll-to <device_id> --match-text '关键词'`，等慢页面加载用 `wait-for <device_id> --match-text '关键词'`；需要高清局部细节时用 `observe <device_id> --crop x1,y1,x2,y2` 或 `--som /tmp/som.jpg`。
+4. **键盘增强**：搜索和填表直接用 `input <device_id> "关键词" --clear --submit --observe --snapshot-id <snap>`（一步清空、输入、回车提交并带回新页面）；独立按键用 `key <device_id> enter|delete|tab|escape`。
 4. **状态核验与死循环熔断**：每次 `observe` / `batch` / `shortcut-run` 自动返回 `uiHash`、`screenChanged`、`unchangedStreak`。一旦出现 `stagnantWarning`（同一槽位连续 ≥2 次页面无变化），禁止原样重试，必须切换策略（`back`、改用 `observe --som`、换入口或 `handoff-to-main`）。
 5. **Shortcut 宏与 Tips 记忆**：高频固定路径用 `shortcut-save` 沉淀成带 `{{var}}` 占位符的宏，后续用 `shortcut-run` 一键跑完；踩过的 App 坑用 `tip-add <pkg> "<经验>"` 记录，之后操作该 App 时返回结果会自动附带 `appTips`。
 6. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
 7. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
-8. 遇到登录密码、短信验证码、图形验证、人脸/指纹、扫码或支付时，执行 `handoff-to-main <device_id>` 把 App 移回主屏请用户接管。
+8. **人工接管与自动续跑（禁止直接结束对话）**：遇到登录密码、短信验证码、滑块/图形验证、人脸/指纹、扫码或支付时，**必须执行** `handoff-to-main <device_id> --wait --reason "<请用户完成的具体操作>" --compact`（同时保持当前会话等待，**不要直接结束回复让用户重新发消息**）。手机会发出高优弹窗提醒并保留原页面栈；用户操作完点「交还后台」后，命令会自动把原槽位最新页面返回给你，直接接着往下执行，**禁止再次调用 `launch`**。
 9. 任务完成后调用 `release-display <device_id>` 及时销毁当前槽位后台虚拟屏并还原静音（同时重置该槽位的死循环计数；即使未显式调用，空闲 3 分钟也会自动销毁）。
 
 页面变化后不得复用旧坐标或旧 `snapshotId`。收到 `stale_ref` 时重新观察，不要原样重试。同一页面连续两次观察无实质变化时不要空观察，应基于已有依据走下一步，或说明缺失节点请用户接管。默认使用 `--no-screenshot`，仅在节点不足时带截图观察一次。
@@ -54,24 +55,31 @@ python3 <skill目录>/mobile_operator.py list
 python3 <skill目录>/mobile_operator.py status <device_id>
 python3 <skill目录>/mobile_operator.py device-status <device_id>
 python3 <skill目录>/mobile_operator.py apps <device_id> --timeout 30
-python3 <skill目录>/mobile_operator.py launch <device_id> <package_name>
-python3 <skill目录>/mobile_operator.py open-url <device_id> "<scheme://...>"
+python3 <skill目录>/mobile_operator.py launch <device_id> <package_name|中文App名> --observe --compact
+python3 <skill目录>/mobile_operator.py open-url <device_id> "<scheme://...>" --observe --compact
 python3 <skill目录>/mobile_operator.py take-from-main <device_id>
 python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --compact
 python3 <skill目录>/mobile_operator.py observe <device_id> --no-screenshot --match '搜索|日期|city|date'
 python3 <skill目录>/mobile_operator.py observe <device_id> --som /tmp/som.jpg
+python3 <skill目录>/mobile_operator.py observe <device_id> --crop 0,400,1080,1200
+python3 <skill目录>/mobile_operator.py wait-for <device_id> --match-text '账单' --wait-ms 6000 --compact
+python3 <skill目录>/mobile_operator.py scroll-to <device_id> --match-text '关于本机' --direction down --max-swipes 6 --compact
+python3 <skill目录>/mobile_operator.py input <device_id> "关键词" --clear --submit --observe --snapshot-id <snap>
+python3 <skill目录>/mobile_operator.py key <device_id> enter --observe
 python3 <skill目录>/mobile_operator.py batch <device_id> --steps '[...]' --compact
 python3 <skill目录>/mobile_operator.py shortcut-save <name> --steps '[...]' --package-name <pkg> --description "<说明>"
 python3 <skill目录>/mobile_operator.py shortcut-run <device_id> <name> --var key=value --compact
 python3 <skill目录>/mobile_operator.py shortcut-list [--package-name <pkg>]
 python3 <skill目录>/mobile_operator.py tip-add <package_name> "<避坑经验>"
 python3 <skill目录>/mobile_operator.py tip-list [package_name]
-python3 <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap>
+python3 <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap> --observe
+python3 <skill目录>/mobile_operator.py tap-id <device_id> <element_id> --observe
+python3 <skill目录>/mobile_operator.py double-tap <device_id> <x> <y> --snapshot-id <snap> --observe
 python3 <skill目录>/mobile_operator.py swipe <device_id> <sx> <sy> <ex> <ey> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py long-press <device_id> <x> <y> --duration-ms 800 --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py input <device_id> "文本" --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py back <device_id> --snapshot-id <snap>
-python3 <skill目录>/mobile_operator.py handoff-to-main <device_id>
+python3 <skill目录>/mobile_operator.py handoff-to-main <device_id> --wait --reason "请完成登录/滑块验证" --compact
 python3 <skill目录>/mobile_operator.py release-display <device_id>
 ```
 

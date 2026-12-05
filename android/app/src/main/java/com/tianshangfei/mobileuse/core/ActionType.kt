@@ -14,6 +14,7 @@ object ActionType {
     const val DISPLAY_RELEASE = "display.release"
     const val UI_OBSERVE = "ui.observe"
     const val UI_TAP = "ui.tap"
+    const val UI_DOUBLE_TAP = "ui.double_tap"
     const val UI_SWIPE = "ui.swipe"
     const val UI_INPUT = "ui.input"
     const val UI_CLIPBOARD_SET = "ui.clipboard_set"
@@ -25,15 +26,18 @@ object ActionType {
     const val UI_NOTIFICATIONS = "ui.notifications"
     const val UI_QUICK_SETTINGS = "ui.quick_settings"
     const val UI_BATCH = "ui.batch"
+    const val UI_KEY = "ui.key"
+    const val UI_WAIT_FOR = "ui.wait_for"
+    const val UI_SCROLL_TO = "ui.scroll_to"
 
     val ALL = setOf(
         DEVICE_STATUS, DEVICE_APPS, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
-        DISPLAY_RELEASE, UI_OBSERVE, UI_TAP, UI_SWIPE, UI_INPUT,
+        DISPLAY_RELEASE, UI_OBSERVE, UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT,
         UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
         UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
-        UI_BATCH,
+        UI_BATCH, UI_KEY, UI_WAIT_FOR, UI_SCROLL_TO,
     )
-    val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK)
+    val REQUIRES_SNAPSHOT = setOf(UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT, UI_LONG_PRESS, UI_BACK)
 
     fun requiresSnapshot(type: String): Boolean = type in REQUIRES_SNAPSHOT
 }

@@ -13,3 +13,9 @@
 完整 Apache License 2.0 文本见 [`licenses/Mika-Apache-2.0.txt`](licenses/Mika-Apache-2.0.txt)。未复制 Mika 的 Agent、模型、MCP、浏览器、沙箱、远程解锁、剪贴板或任意 shell 命令实现。
 
 JVM 假 TLS 测试另使用 `org.conscrypt:conscrypt-openjdk-uber:2.7.0`（Conscrypt，Apache License 2.0），仅为 `testImplementation`，不进入正式 APK。
+
+## Agent-VScreen
+
+- Source: https://github.com/kilolonion/agent-vscreen
+- License: MIT License
+- Usage: Floating virtual-display overlay visual design (edge-to-edge rounded card, turning rainbow glowing border, translucent top pills/round icon buttons, bottom stop pill, and half-capsule edge DockTab).

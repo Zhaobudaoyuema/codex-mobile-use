@@ -62,9 +62,26 @@ class V090PoliciesTest {
 
     @Test
     fun idleTeardownAndReviveRespectExplicitShutdownAndTimeout() {
+        assertEquals(180_000L, IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS)
         assertFalse(IdleDisplayPolicy.shouldTeardown(false, 0L, 500_000L))
         assertFalse(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 200_000L))
-        assertTrue(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 700_000L))
+        assertTrue(IdleDisplayPolicy.shouldTeardown(true, 100_000L, 280_000L))
+
+        assertTrue(IdleDisplayPolicy.shouldHoldWakeLock(true, isPaused = false, lastActivityAtMs = 10_000L, nowMs = 50_000L))
+        assertFalse(IdleDisplayPolicy.shouldHoldWakeLock(true, isPaused = false, lastActivityAtMs = 10_000L, nowMs = 70_000L))
+        assertFalse(IdleDisplayPolicy.shouldHoldWakeLock(true, isPaused = true, lastActivityAtMs = 10_000L, nowMs = 20_000L))
+        assertFalse(IdleDisplayPolicy.shouldHoldWakeLock(false, isPaused = false, lastActivityAtMs = 10_000L, nowMs = 20_000L))
+
+        val k90 = VirtualDisplaySizing.compute(1156, 2510, 480)
+        assertTrue(k90.width <= VirtualDisplaySizing.MAX_VIRTUAL_WIDTH)
+        assertEquals(0, k90.width % 2)
+        assertEquals(0, k90.height % 2)
+        assertTrue(k90.dpi in 280..360)
+
+        val small = VirtualDisplaySizing.compute(720, 1600, 320)
+        assertEquals(720, small.width)
+        assertEquals(1600, small.height)
+        assertEquals(320, small.dpi)
 
         assertTrue(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = false, keepAliveEnabled = true, attemptsUsed = 0))
         assertFalse(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = true, keepAliveEnabled = true, attemptsUsed = 0))

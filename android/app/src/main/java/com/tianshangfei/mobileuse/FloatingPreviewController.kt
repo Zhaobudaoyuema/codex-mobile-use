@@ -1,10 +1,9 @@
 /*
  * 极简悬浮画中画（PiP）视觉与交互设计改编自开源项目 Mika (https://github.com/wangzan101/Mika, Apache License 2.0)。
  * 特点：
- * - 收起态（96dp）：纯画面 + 细翡翠绿状态边框，画面上零文字零按钮遮挡，默认安静停靠右下角。
- * - 展开态（206dp）：轻点小窗平滑放大，仅此时显示左上角「× 关闭后台屏」与右上角「⤢ 主屏接管」，
- *   保证切到主屏幕或任意 App 时随时可一键退出。
- * - 四角磁吸：拖动 1:1 跟手，松手按速度预测落点平滑吸附到屏幕四个安全角。
+ * - 收起态（96dp）：单屏时零文字零按钮遮挡；多屏并发时仅右上角极简数字角标（如 1/2）。
+ * - 展开态（206dp）：轻点小窗平滑放大，支持单屏关闭、多屏切屏（1/2 ⇄）与切主屏接管。
+ * - 低功耗预览：收起态 2 FPS / 240px 缩图，展开态 ~6.7 FPS / 540px 缩图，锁屏或静置 15 秒自动定格零刷帧。
  * - 始终带 FLAG_NOT_FOCUSABLE，绝不抢占用户主屏焦点与输入法。
  */
 package com.tianshangfei.mobileuse
@@ -19,9 +18,12 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -37,6 +39,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
+import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -44,10 +47,13 @@ class FloatingPreviewController(
     context: Context,
     private val onHandoffToMain: () -> Unit,
     private val onReturnToBackground: () -> Unit,
-    private val onStopBackground: () -> Unit,
+    private val onCloseCurrentDisplay: () -> Unit,
+    private val onCycleDisplay: () -> Unit = {},
+    private val onRequestFrameRefresh: () -> Unit = {},
 ) : BackgroundDisplayController.PreviewSink {
     private val app = context.applicationContext
     private val wm = app.getSystemService(WindowManager::class.java)
+    private val pm = app.getSystemService(PowerManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private enum class Corner { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT }
@@ -55,8 +61,10 @@ class FloatingPreviewController(
     private var rootFrame: FrameLayout? = null
     private var innerCard: FrameLayout? = null
     private var previewImage: ImageView? = null
+    private var collapsedMultiBadge: TextView? = null
     private var expandedOverlay: FrameLayout? = null
     private var labelView: TextView? = null
+    private var switchScreenBtn: TextView? = null
     private var takeoverPill: LinearLayout? = null
     private var takeoverActionView: TextView? = null
     private var takeoverRequestAction: (() -> Unit)? = null
@@ -74,11 +82,36 @@ class FloatingPreviewController(
     @Volatile
     private var takeoverMode: Boolean = false
 
+    @Volatile
+    private var hasRenderedFrame: Boolean = false
+
+    @Volatile
+    private var lastActivityUptimeMs: Long = SystemClock.uptimeMillis()
+
     private var corner: Corner = Corner.BOTTOM_RIGHT
     private var currentLabel: String = "后台运行"
+    private var currentSlotIndex: Int = 1
+    private var currentActiveCount: Int = 1
     private var screenAspect: Float = 2.0f
 
-    override fun isPreviewActive(): Boolean = shown && !takeoverMode
+    /** 有新动作执行、切屏或用户交互时唤醒预览刷帧，防止 15 秒静置定格挡住新画面。 */
+    fun notifyActivity(resetRendered: Boolean = false) {
+        lastActivityUptimeMs = SystemClock.uptimeMillis()
+        if (resetRendered) hasRenderedFrame = false
+    }
+
+    override fun isPreviewActive(): Boolean {
+        if (!shown || takeoverMode) return false
+        if (pm != null && !pm.isInteractive) return false
+        if (hasRenderedFrame && (SystemClock.uptimeMillis() - lastActivityUptimeMs) > IdleDisplayPolicy.PREVIEW_IDLE_FREEZE_MS) {
+            return false
+        }
+        return true
+    }
+
+    override fun previewTargetWidthPx(): Int = if (expanded) EXPANDED_PREVIEW_WIDTH_PX else COLLAPSED_PREVIEW_WIDTH_PX
+
+    override fun previewIntervalMs(): Long = if (expanded) EXPANDED_PREVIEW_INTERVAL_MS else COLLAPSED_PREVIEW_INTERVAL_MS
 
     override fun onPreviewFrame(bitmap: Bitmap) {
         mainHandler.post {
@@ -88,13 +121,17 @@ class FloatingPreviewController(
             }
             val old = currentBitmap
             currentBitmap = bitmap
+            hasRenderedFrame = true
             previewImage?.setImageBitmap(bitmap)
             old?.recycle()
         }
     }
 
-    fun show(label: String) {
+    fun show(label: String, slotIndex: Int = 1, activeCount: Int = 1) {
         currentLabel = resolveDisplayLabel(label)
+        currentSlotIndex = slotIndex.coerceAtLeast(1)
+        currentActiveCount = activeCount.coerceAtLeast(1)
+        notifyActivity(resetRendered = false)
         mainHandler.post {
             if (!Settings.canDrawOverlays(app)) return@post
             if (rootFrame == null) {
@@ -102,11 +139,11 @@ class FloatingPreviewController(
             } else if (takeoverMode) {
                 exitTakeoverUiToPip()
             }
-            labelView?.text = currentLabel
+            refreshMultiSlotChromeLocked()
         }
     }
 
-    /** 待用户同意接管态：不打断主屏，仅在右上角浮出紧凑提醒胶囊「⚡ 接管 · App名」，用户点了才打开原地接管窗。 */
+    /** 待用户同意接管态：不打断主屏，仅在右上角浮出紧凑提醒胶囊「⚡ 去验证 · App名」。 */
     fun showTakeoverRequestPill(label: String, onOpenTakeover: () -> Unit) {
         currentLabel = resolveDisplayLabel(label)
         takeoverRequestAction = onOpenTakeover
@@ -119,7 +156,7 @@ class FloatingPreviewController(
         }
     }
 
-    /** 主屏接管态：仅在用户主动选择「移至主屏」兜底后显示「● 交还后台 | ×」。 */
+    /** 主屏接管态：用户主动点击验证后显示「✓ 交还 AI | ×」。 */
     fun showTakeoverPill(label: String) {
         currentLabel = resolveDisplayLabel(label)
         takeoverRequestAction = null
@@ -132,10 +169,12 @@ class FloatingPreviewController(
         }
     }
 
-    fun updateStatus(label: String) {
+    fun updateStatus(label: String, slotIndex: Int = currentSlotIndex, activeCount: Int = currentActiveCount) {
         currentLabel = resolveDisplayLabel(label)
+        currentSlotIndex = slotIndex.coerceAtLeast(1)
+        currentActiveCount = activeCount.coerceAtLeast(1)
         mainHandler.post {
-            labelView?.text = currentLabel
+            refreshMultiSlotChromeLocked()
         }
     }
 
@@ -144,6 +183,7 @@ class FloatingPreviewController(
             shown = false
             expanded = false
             takeoverMode = false
+            hasRenderedFrame = false
             sizeAnimator?.cancel()
             sizeAnimator = null
             moveAnimator?.cancel()
@@ -152,8 +192,10 @@ class FloatingPreviewController(
             rootFrame = null
             innerCard = null
             previewImage = null
+            collapsedMultiBadge = null
             expandedOverlay = null
             labelView = null
+            switchScreenBtn = null
             takeoverPill = null
             takeoverActionView = null
             takeoverRequestAction = null
@@ -161,6 +203,16 @@ class FloatingPreviewController(
             currentBitmap?.recycle()
             currentBitmap = null
         }
+    }
+
+    private fun refreshMultiSlotChromeLocked() {
+        val multi = currentActiveCount > 1
+        labelView?.text = if (multi) "$currentSlotIndex/$currentActiveCount $currentLabel ⇄" else currentLabel
+        collapsedMultiBadge?.apply {
+            text = "$currentSlotIndex/$currentActiveCount"
+            visibility = if (multi && !expanded && !takeoverMode) View.VISIBLE else View.GONE
+        }
+        switchScreenBtn?.visibility = if (multi) View.VISIBLE else View.GONE
     }
 
     private fun resolveDisplayLabel(raw: String): String {
@@ -226,7 +278,6 @@ class FloatingPreviewController(
         val outerRadius = dpf(16f)
         val innerRadius = dpf(13f)
 
-        // 外框：Mika 极简细翡翠绿状态边框 + 柔和阴影
         val root = FrameLayout(app).apply {
             layoutParams = FrameLayout.LayoutParams(initW, initH)
             setPadding(borderInset, borderInset, borderInset, borderInset)
@@ -252,7 +303,6 @@ class FloatingPreviewController(
             }
         }
 
-        // 整屏完整画面（FIT_CENTER 不裁切底部）
         val image = ImageView(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -263,7 +313,30 @@ class FloatingPreviewController(
         previewImage = image
         inner.addView(image)
 
-        // 仅在展开态显示的极简叠层控件（收起态 0 遮挡）
+        // 收起态极简多屏角标（仅多屏并行时显示 1/2，单屏时隐藏保持零遮挡）
+        val multiBadge = TextView(app).apply {
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            background = GradientDrawable().apply {
+                setColor(0xD9141413.toInt())
+                cornerRadius = dpf(9f)
+                setStroke(dp(1f).coerceAtLeast(1), COLOR_ACCENT_RED)
+            }
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END,
+            ).apply {
+                setMargins(0, dp(5f), dp(5f), 0)
+            }
+            visibility = View.GONE
+        }
+        collapsedMultiBadge = multiBadge
+        inner.addView(multiBadge)
+
+        // 仅在展开态显示的极简叠层控件
         val overlay = FrameLayout(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -272,7 +345,6 @@ class FloatingPreviewController(
             visibility = View.GONE
         }
 
-        // 顶部柔和渐变遮罩
         val topScrim = View(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -286,20 +358,19 @@ class FloatingPreviewController(
         }
         overlay.addView(topScrim)
 
-        // 左上角：× 直接关闭后台虚拟屏并退出小窗
+        // 左上角：× 关闭当前这一块后台虚拟屏（多屏时自动切到剩余活跃屏）
         val closeBtn = RoundActionButton(app, RoundActionButton.Glyph.CLOSE, COLOR_CLOSE_BG).apply {
             layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.TOP or Gravity.START).apply {
                 setMargins(dp(8f), dp(8f), 0, 0)
             }
-            contentDescription = "关闭后台虚拟屏"
+            contentDescription = "关闭当前后台屏"
             setOnClickListener {
-                hide()
-                onStopBackground()
+                onCloseCurrentDisplay()
             }
         }
         overlay.addView(closeBtn)
 
-        // 右上角：仅展示只读应用名状态标签（彻底移除易误触的 ⤢ 图标，点击收起回小屏）
+        // 右上角：应用名标签（单屏点击收起；多屏点击直接切换下一块屏）
         val topLabelChip = LinearLayout(app).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -315,7 +386,14 @@ class FloatingPreviewController(
             ).apply {
                 setMargins(0, dp(9f), dp(8f), 0)
             }
-            setOnClickListener { setExpanded(false) }
+            setOnClickListener {
+                if (currentActiveCount > 1) {
+                    notifyActivity(resetRendered = true)
+                    onCycleDisplay()
+                } else {
+                    setExpanded(false)
+                }
+            }
         }
         val dot = View(app).apply {
             layoutParams = LinearLayout.LayoutParams(dp(6f), dp(6f))
@@ -330,7 +408,7 @@ class FloatingPreviewController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(104f)
+            maxWidth = dp(126f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -343,7 +421,7 @@ class FloatingPreviewController(
         topLabelChip.addView(label)
         overlay.addView(topLabelChip)
 
-        // 底部柔和渐变 + 明确文字操作栏：「收起」与「切主屏」物理分离、语义清晰，杜绝误触
+        // 底部柔和渐变 + 明确文字操作栏：「收起」|（「切屏」多屏时显示）|「切主屏」
         val bottomScrim = View(app).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -371,41 +449,66 @@ class FloatingPreviewController(
         val collapseBtn = TextView(app).apply {
             text = "收起"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             background = GradientDrawable().apply {
                 setColor(COLOR_CHIP_BG)
                 cornerRadius = dpf(13f)
             }
-            setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
             setOnClickListener { setExpanded(false) }
         }
+        val switchBtn = TextView(app).apply {
+            text = "切屏"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                setColor(0xD9E53935.toInt())
+                cornerRadius = dpf(13f)
+            }
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            contentDescription = "切换预览另一块后台虚拟屏"
+            visibility = View.GONE
+            setOnClickListener {
+                notifyActivity(resetRendered = true)
+                onCycleDisplay()
+            }
+        }
+        switchScreenBtn = switchBtn
         val handoffBtn = TextView(app).apply {
             text = "切主屏"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable().apply {
                 setColor(0xD910B981.toInt())
                 cornerRadius = dpf(13f)
             }
-            setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
             contentDescription = "切到主屏接管"
             setOnClickListener { onHandoffToMain() }
         }
         bottomRow.addView(collapseBtn)
         bottomRow.addView(
+            switchBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(6f) },
+        )
+        bottomRow.addView(
             handoffBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(8f) },
+            ).apply { marginStart = dp(6f) },
         )
         overlay.addView(bottomRow)
 
         inner.addView(overlay)
         root.addView(inner)
 
-        // 主屏接管态浮标：「🟢 交还后台 | ×」（平时 GONE，接管后可随时交回后台或直接关闭）
+        // 主屏接管态浮标
         val pill = LinearLayout(app).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -425,7 +528,7 @@ class FloatingPreviewController(
             text = "● 交还后台"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
             setOnClickListener {
                 val req = takeoverRequestAction
                 if (req != null) req() else onReturnToBackground()
@@ -469,6 +572,7 @@ class FloatingPreviewController(
             layoutParams = params
             shown = true
             expanded = false
+            refreshMultiSlotChromeLocked()
         }
     }
 
@@ -477,10 +581,12 @@ class FloatingPreviewController(
         val root = rootFrame ?: return
         takeoverMode = true
         expanded = false
+        hasRenderedFrame = false
         sizeAnimator?.cancel()
         moveAnimator?.cancel()
         innerCard?.visibility = View.GONE
         expandedOverlay?.visibility = View.GONE
+        collapsedMultiBadge?.visibility = View.GONE
         previewImage?.setImageDrawable(null)
         currentBitmap?.recycle()
         currentBitmap = null
@@ -511,6 +617,7 @@ class FloatingPreviewController(
         val root = rootFrame ?: return
         takeoverMode = false
         expanded = false
+        notifyActivity(resetRendered = true)
         takeoverPill?.visibility = View.GONE
         val borderInset = dp(3f)
         root.setPadding(borderInset, borderInset, borderInset, borderInset)
@@ -521,6 +628,7 @@ class FloatingPreviewController(
         }
         innerCard?.visibility = View.VISIBLE
         expandedOverlay?.visibility = View.GONE
+        refreshMultiSlotChromeLocked()
         val (w, h) = targetSize(isExpanded = false)
         val (tx, ty) = cornerPosition(corner, w, h)
         params.width = w
@@ -528,6 +636,7 @@ class FloatingPreviewController(
         params.x = tx
         params.y = ty
         runCatching { wm.updateViewLayout(root, params) }
+        onRequestFrameRefresh()
     }
 
     private fun setExpanded(targetExpanded: Boolean) {
@@ -536,6 +645,11 @@ class FloatingPreviewController(
         val root = rootFrame ?: return
         expanded = targetExpanded
         expandedOverlay?.visibility = if (targetExpanded) View.VISIBLE else View.GONE
+        refreshMultiSlotChromeLocked()
+        if (targetExpanded) {
+            notifyActivity(resetRendered = false)
+            onRequestFrameRefresh()
+        }
 
         sizeAnimator?.cancel()
         moveAnimator?.cancel()
@@ -568,7 +682,6 @@ class FloatingPreviewController(
         val screenW = app.resources.displayMetrics.widthPixels
         val screenH = app.resources.displayMetrics.heightPixels
 
-        // 结合松手速度预测 0.14 秒后的中心落点（参考 Mika PipPhysics）
         val projectedCx = params.x + params.width / 2f + vx * 0.14f
         val projectedCy = params.y + params.height / 2f + vy * 0.14f
         val right = projectedCx >= screenW / 2f
@@ -660,7 +773,6 @@ class FloatingPreviewController(
         }
     }
 
-    /** 极简半透明圆形图标按钮（× 关闭后台屏 / ⤢ 主屏接管）。 */
     private class RoundActionButton(
         context: Context,
         private val glyph: Glyph,
@@ -711,9 +823,14 @@ class FloatingPreviewController(
     private companion object {
         const val COLLAPSED_WIDTH_DP = 96f
         const val EXPANDED_WIDTH_DP = 206f
+        const val COLLAPSED_PREVIEW_WIDTH_PX = 240
+        const val EXPANDED_PREVIEW_WIDTH_PX = 540
+        const val COLLAPSED_PREVIEW_INTERVAL_MS = 500L // 收起态 2 FPS
+        const val EXPANDED_PREVIEW_INTERVAL_MS = 150L  // 展开态 ~6.7 FPS
         const val COLOR_FRAME_BG = 0xFF0E121A.toInt()
         const val COLOR_SCREEN_BG = 0xFF0B0E14.toInt()
         const val COLOR_ACTIVE_BORDER = 0xFF34D399.toInt()
+        const val COLOR_ACCENT_RED = 0xFFE53935.toInt()
         const val COLOR_CHIP_BG = 0xB312141C.toInt()
         const val COLOR_CLOSE_BG = 0xCCEF4444.toInt()
 

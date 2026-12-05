@@ -188,8 +188,14 @@ class MobileUseForegroundService : Service() {
             onReturnToBackground = {
                 Thread { runCatching { returnFromTakeoverToBackgroundFromUi() } }.start()
             },
-            onStopBackground = {
-                Thread { runCatching { releaseVirtualDisplay("已手动停止后台屏") } }.start()
+            onCloseCurrentDisplay = {
+                Thread { runCatching { closeFocusedSlotFromUi() } }.start()
+            },
+            onCycleDisplay = {
+                Thread { runCatching { cyclePreviewSlotFromUi() } }.start()
+            },
+            onRequestFrameRefresh = {
+                runCatching { backgroundDisplay.requestFocusedPreviewRefresh() }
             },
         )
         backgroundDisplay.previewSink = previewController
@@ -585,9 +591,7 @@ class MobileUseForegroundService : Service() {
                     slot.lock.unlock()
                 }
             }
-            if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
-                previewController.hide()
-            }
+            syncPreviewUi()
             syncActiveTaskWakeLock()
             updateNotification()
         }
@@ -1538,31 +1542,39 @@ class MobileUseForegroundService : Service() {
             for (slotKey in released) {
                 snapshots.clear(slotTarget(slotKey))
             }
-            if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
-                previewController.hide()
-            }
-            syncActiveTaskWakeLock()
+            syncPreviewUi()
             updateNotification(if (backgroundDisplay.activeCount() == 0) "空闲超时已自动销毁后台屏" else null)
         }
+        // 即使尚未达到 3 分钟销毁线，超过 60 秒无动作也会及时释放 WakeLock，避免空闲期持续耗电发热。
+        syncActiveTaskWakeLock()
     }
 
     private fun touchSlotActivity(slot: BackgroundDisplayPool.Slot) {
         val now = SystemClock.elapsedRealtime()
         slot.lastActivityMs = now
         lastDisplayActivityMs = now
+        if (slot.key == backgroundDisplay.focusedSlotKey && ::previewController.isInitialized) {
+            previewController.notifyActivity()
+        }
         syncActiveTaskWakeLock()
     }
 
     @Synchronized
     private fun syncActiveTaskWakeLock() {
         val hasActive = ::backgroundDisplay.isInitialized && backgroundDisplay.activeCount() > 0
-        if (hasActive && !isPaused()) {
+        val shouldHold = IdleDisplayPolicy.shouldHoldWakeLock(
+            hasActiveDisplay = hasActive,
+            isPaused = isPaused(),
+            lastActivityAtMs = lastDisplayActivityMs,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+        if (shouldHold) {
             val wl = activeTaskWakeLock ?: runCatching {
                 getSystemService(PowerManager::class.java)
                     ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tianshangfei:active-task")
                     ?.apply { setReferenceCounted(false) }
             }.getOrNull()?.also { activeTaskWakeLock = it }
-            runCatching { wl?.acquire(10 * 60 * 1000L) }
+            runCatching { wl?.acquire(IdleDisplayPolicy.ACTIVE_WAKELOCK_WINDOW_MS) }
         } else {
             releaseActiveTaskWakeLock()
         }
@@ -1583,12 +1595,42 @@ class MobileUseForegroundService : Service() {
 
     private fun currentBackgroundPackage(): String? = currentPackageOn(backgroundDisplay.displayId)
 
-    private fun showPreviewIfEnabled(label: String) {
-        if (floatingPreviewEnabled() && backgroundDisplay.displayId != null) {
-            val count = backgroundDisplay.activeCount()
-            val title = if (count > 1) "$label ($count 屏)" else label
-            previewController.show(title)
+    private fun showPreviewIfEnabled(fallbackLabel: String) {
+        if (!floatingPreviewEnabled() || !::previewController.isInitialized) return
+        val info = backgroundDisplay.focusedSlotInfo() ?: return
+        val livePkg = currentPackageOn(info.displayId) ?: info.lastPackage
+        val label = livePkg?.takeIf { it.isNotBlank() } ?: fallbackLabel
+        previewController.show(label, info.index, info.activeCount)
+    }
+
+    private fun syncPreviewUi() {
+        if (!::previewController.isInitialized) return
+        val info = backgroundDisplay.focusedSlotInfo()
+        if (info == null || !floatingPreviewEnabled()) {
+            previewController.hide()
+            return
         }
+        val livePkg = currentPackageOn(info.displayId) ?: info.lastPackage ?: "后台虚拟屏"
+        previewController.show(livePkg, info.index, info.activeCount)
+        backgroundDisplay.requestFocusedPreviewRefresh()
+    }
+
+    private fun cyclePreviewSlotFromUi() {
+        backgroundDisplay.cycleFocusedSlot() ?: return
+        syncPreviewUi()
+    }
+
+    private fun closeFocusedSlotFromUi() {
+        val info = backgroundDisplay.focusedSlotInfo()
+        if (info == null || info.activeCount <= 1) {
+            releaseVirtualDisplay("已手动停止后台屏")
+            return
+        }
+        backgroundDisplay.releaseSlot(info.slotKey)
+        snapshots.clear(slotTarget(info.slotKey))
+        syncPreviewUi()
+        syncActiveTaskWakeLock()
+        updateNotification()
     }
 
     private fun handoffCurrentToMainFromUi() {

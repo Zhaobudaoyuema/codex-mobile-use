@@ -13,7 +13,7 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 运行本目录的 `mobile_operator.py`，通过 Relay 向 Android 执行器「天上飞」（包名 `com.tianshangfei.mobileuse`）下发单步动作。不要手写 Relay 请求，也不要把手机端当成任务规划器；计划和执行进度只保留在当前 Agent 会话中。
 
-**v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；支持多轮对话热切复用已有 App 页面，空闲 10 分钟自动销毁虚拟屏并还原静音。
+**v0.9.0+ 架构变更**：已彻底移除无障碍服务（`AccessibilityService`）与短信同步（`RECEIVE_SMS`），不再依赖高危系统权限。**所有 UI 操作默认都在独立后台虚拟屏（uid 2000 shell helper）中执行，不抢占用户主屏**；支持多轮对话热切复用已有 App 页面，空闲 3 分钟自动销毁虚拟屏并还原静音。
 
 **在线同步（多电脑零维护）**：执行 `list` / `device-status` 时 CLI 会自动从云端 Relay 静默检查并热更新本目录的 `SKILL.md`、`mobile_operator.py` 和 `references/*`（绝不动本地 `operator.env`）；也可随时手动运行 `python3 <skill目录>/mobile_operator.py self-update
 python3 <skill目录>/mobile_operator.py auth-status
@@ -57,7 +57,9 @@ python3 <skill目录>/mobile_operator.py --slot <槽位> auth-login --code <1小
 6. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
 7. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
 8. **征求同意型主屏接管与自动续跑（绝不主动打断主屏、绝不结束对话）**：遇到登录密码、短信验证码、滑块/图形验证、人脸/指纹、扫码或支付时，**必须执行** `handoff-to-main <device_id> --wait --reason "<请用户完成的具体操作>" --compact`（保持当前命令等待，**不要直接结束回复让用户重新发消息**）。手机不会未经允许强抢主屏，而是弹提醒通知与极简悬浮标「⚡ 去验证」；用户方便时点击才会切到真实主屏操作（零 `FLAG_SECURE` 黑屏、原生键盘与短信填充），验证完点「✓ 交还 AI」后命令会自动把原槽位最新页面返回给你，直接接着往下执行，**禁止再次调用 `launch`**。
-9. **多轮对话保活，不要轻易拆屏**：探索、选品、点外卖、比价、等用户拍板等**多轮协作场景**，汇报完阶段结果后**不要调用 `release-display`**，保留当前后台虚拟屏与 App 页面热待命（10 分钟无操作会自动回收），这样用户下一句让下单/继续时可以直接无缝接着点；仅在任务彻底完结且明确无需后续操作时才调用 `release-display <device_id>`。
+9. **用完即释放，仅明确多轮决策时暂留**：
+   - **一次性任务**（查账单、改 App/系统设置、发完消息、查看某条信息等，做完即结束）：确认结果后**必须立即调用 `release-display <device_id>`** 销毁后台虚拟屏，帮手机省电降温；
+   - **仅在明确等待用户拍板的多轮协作**（选品、点外卖挑菜、比价，明确知道用户下一句会继续点当前页）才暂留虚拟屏（15 秒自动冻结预览刷帧、60 秒释放 WakeLock、空闲 3 分钟自动回收）。
 
 页面变化后不得复用旧坐标或旧 `snapshotId`。收到 `stale_ref` 时重新观察，不要原样重试。同一页面连续两次观察无实质变化时不要空观察，应基于已有依据走下一步，或说明缺失节点请用户接管。默认使用 `--no-screenshot`，仅在节点不足时带截图观察一次。
 

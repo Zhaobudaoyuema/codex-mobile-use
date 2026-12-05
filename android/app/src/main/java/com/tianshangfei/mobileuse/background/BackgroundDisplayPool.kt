@@ -89,6 +89,41 @@ class BackgroundDisplayPool(
         }
     }
 
+    /** 当前聚焦槽位信息：(1-based 序号, 活跃总数, slotKey, lastPackage)，无活跃屏返回 null。 */
+    data class FocusedSlotInfo(
+        val index: Int,
+        val activeCount: Int,
+        val slotKey: String,
+        val displayId: Int,
+        val lastPackage: String?,
+    )
+
+    fun focusedSlotInfo(): FocusedSlotInfo? = synchronized(poolLock) {
+        val active = slots.values.filter { it.display.displayId != null }
+        if (active.isEmpty()) return@synchronized null
+        val idx = active.indexOfFirst { it.key == focusedSlotKey }.let { if (it >= 0) it else 0 }
+        val chosen = active[idx]
+        if (focusedSlotKey != chosen.key) {
+            focusedSlotKey = chosen.key
+            syncPreviewSinkLocked()
+        }
+        FocusedSlotInfo(
+            index = idx + 1,
+            activeCount = active.size,
+            slotKey = chosen.key,
+            displayId = chosen.display.displayId ?: return@synchronized null,
+            lastPackage = chosen.lastPackage,
+        )
+    }
+
+    fun requestFocusedPreviewRefresh() {
+        val display = synchronized(poolLock) {
+            val focused = focusedSlotKey?.let { slots[it] }
+            (focused ?: slots.values.firstOrNull { it.display.displayId != null })?.display
+        }
+        display?.requestPreviewRefresh()
+    }
+
     /** 切换到下一块活跃虚拟屏预览，返回 (当前序号1-based, 活跃总数, slotKey)。 */
     fun cycleFocusedSlot(): Triple<Int, Int, String>? = synchronized(poolLock) {
         val active = slots.values.filter { it.display.displayId != null }
@@ -97,6 +132,7 @@ class BackgroundDisplayPool(
         val nextIdx = (curIdx + 1) % active.size
         focusedSlotKey = active[nextIdx].key
         syncPreviewSinkLocked()
+        active[nextIdx].display.requestPreviewRefresh()
         Triple(nextIdx + 1, active.size, active[nextIdx].key)
     }
 
@@ -170,7 +206,12 @@ class BackgroundDisplayPool(
         val sink = previewSink
         val targetKey = focusedSlotKey
         for ((key, slot) in slots) {
-            slot.display.previewSink = if (key == targetKey) sink else null
+            val nextSink = if (key == targetKey) sink else null
+            val switchedOn = slot.display.previewSink !== nextSink && nextSink != null
+            slot.display.previewSink = nextSink
+            if (switchedOn) {
+                slot.display.requestPreviewRefresh()
+            }
         }
     }
 

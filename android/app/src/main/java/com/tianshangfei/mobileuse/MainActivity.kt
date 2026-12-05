@@ -183,10 +183,12 @@ class MainActivity : Activity() {
         val previewSwitch = findViewById<Switch>(R.id.switch_floating_preview)
         val muteSwitch = findViewById<Switch>(R.id.switch_audio_mute)
         val keepAliveSwitch = findViewById<Switch>(R.id.switch_keep_alive)
+        val allowLockedSwitch = findViewById<Switch>(R.id.switch_allow_while_locked)
 
         previewSwitch.isChecked = prefs.getBoolean(MobileUseForegroundService.KEY_FLOATING_PREVIEW, true)
         muteSwitch.isChecked = prefs.getBoolean(MobileUseForegroundService.KEY_AUDIO_MUTE, true)
         keepAliveSwitch.isChecked = prefs.getBoolean(MobileUseForegroundService.KEY_KEEP_ALIVE, true)
+        allowLockedSwitch.isChecked = prefs.getBoolean(MobileUseForegroundService.KEY_ALLOW_WHILE_LOCKED, true)
 
         previewSwitch.setOnCheckedChangeListener { _, checked ->
             if (checked && !Settings.canDrawOverlays(this)) {
@@ -208,6 +210,11 @@ class MainActivity : Activity() {
             val svc = MobileUseForegroundService.instance
             if (svc != null) svc.setKeepAliveEnabled(checked)
             else prefs.edit().putBoolean(MobileUseForegroundService.KEY_KEEP_ALIVE, checked).commit()
+        }
+        allowLockedSwitch.setOnCheckedChangeListener { _, checked ->
+            val svc = MobileUseForegroundService.instance
+            if (svc != null) svc.setAllowWhileLockedEnabled(checked)
+            else prefs.edit().putBoolean(MobileUseForegroundService.KEY_ALLOW_WHILE_LOCKED, checked).commit()
         }
 
         val updateStatus = findViewById<TextView>(R.id.update_status)

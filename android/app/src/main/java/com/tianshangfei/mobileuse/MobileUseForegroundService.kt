@@ -71,6 +71,7 @@ class MobileUseForegroundService : Service() {
         const val KEY_FLOATING_PREVIEW = "floating_preview_enabled"
         const val KEY_AUDIO_MUTE = "background_audio_mute"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
+        const val KEY_ALLOW_WHILE_LOCKED = "allow_while_locked"
         private const val KEY_BUILTIN_RELAY_URL = "builtin_relay_url"
         val DEFAULT_RELAY_URL: String = BuildConfig.DEFAULT_RELAY_URL
         val DEVICE_SECRET: String = BuildConfig.DEVICE_SECRET
@@ -114,6 +115,7 @@ class MobileUseForegroundService : Service() {
     private lateinit var previewController: FloatingPreviewController
     private lateinit var relay: RelayClient
     private val actionPool = Executors.newFixedThreadPool(4)
+    private var activeTaskWakeLock: PowerManager.WakeLock? = null
 
     private val snapshots = SnapshotStore()
     private val envelopeVerifier = com.tianshangfei.mobileuse.core.ActionEnvelopeVerifier()
@@ -226,6 +228,7 @@ class MobileUseForegroundService : Service() {
         mainHandler.removeCallbacks(idleWatchRunnable)
         cancelHeartbeatAlarm()
         unregisterNetworkWatch()
+        releaseActiveTaskWakeLock()
         runCatching { actionPool.shutdownNow() }
         WirelessAdbManager.get(this).cancelConnect()
         if (::previewController.isInitialized) previewController.hide()
@@ -357,6 +360,7 @@ class MobileUseForegroundService : Service() {
             .put("audioMuteEnabled", audioMuteEnabled())
             .put("floatingPreviewEnabled", floatingPreviewEnabled())
             .put("keepAliveEnabled", keepAliveEnabled())
+            .put("allowWhileLocked", allowWhileLockedEnabled())
             .put("idleTeardownMs", IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS)
         return okResult().put(
             "result",
@@ -401,6 +405,7 @@ class MobileUseForegroundService : Service() {
             if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
                 previewController.hide()
             }
+            syncActiveTaskWakeLock()
             updateNotification()
         }
         return okResult().put("result", JSONObject().put("changed", hadDisplay).put("released", true).put("displaySlot", slotKey))
@@ -934,7 +939,7 @@ class MobileUseForegroundService : Service() {
             helperReady = helperHub.ready,
             displayId = displayIdOverride ?: backgroundDisplay.displayId,
             sdkInt = Build.VERSION.SDK_INT,
-            keyguardLocked = isKeyguardLocked(),
+            keyguardLocked = !allowWhileLockedEnabled() && isKeyguardLocked(),
             paused = isPaused(),
             targetPackage = targetPackage,
             mainVisibility = mainVisibility,
@@ -955,6 +960,7 @@ class MobileUseForegroundService : Service() {
             if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
                 previewController.hide()
             }
+            syncActiveTaskWakeLock()
             updateNotification(if (backgroundDisplay.activeCount() == 0) "空闲超时已自动销毁后台屏" else null)
         }
     }
@@ -963,6 +969,30 @@ class MobileUseForegroundService : Service() {
         val now = SystemClock.elapsedRealtime()
         slot.lastActivityMs = now
         lastDisplayActivityMs = now
+        syncActiveTaskWakeLock()
+    }
+
+    @Synchronized
+    private fun syncActiveTaskWakeLock() {
+        val hasActive = ::backgroundDisplay.isInitialized && backgroundDisplay.activeCount() > 0
+        if (hasActive && !isPaused()) {
+            val wl = activeTaskWakeLock ?: runCatching {
+                getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tianshangfei:active-task")
+                    ?.apply { setReferenceCounted(false) }
+            }.getOrNull()?.also { activeTaskWakeLock = it }
+            runCatching { wl?.acquire(10 * 60 * 1000L) }
+        } else {
+            releaseActiveTaskWakeLock()
+        }
+    }
+
+    @Synchronized
+    private fun releaseActiveTaskWakeLock() {
+        runCatching {
+            if (activeTaskWakeLock?.isHeld == true) activeTaskWakeLock?.release()
+        }
+        activeTaskWakeLock = null
     }
 
     private fun currentPackageOn(displayId: Int?): String? {
@@ -1029,6 +1059,7 @@ class MobileUseForegroundService : Service() {
         if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
         if (::previewController.isInitialized) previewController.hide()
         snapshots.clear(BACKGROUND)
+        releaseActiveTaskWakeLock()
         updateNotification(reason.ifBlank { null })
     }
 
@@ -1214,6 +1245,11 @@ class MobileUseForegroundService : Service() {
     fun floatingPreviewEnabled(): Boolean = prefs.getBoolean(KEY_FLOATING_PREVIEW, true)
     fun audioMuteEnabled(): Boolean = prefs.getBoolean(KEY_AUDIO_MUTE, true)
     fun keepAliveEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
+    fun allowWhileLockedEnabled(): Boolean = prefs.getBoolean(KEY_ALLOW_WHILE_LOCKED, true)
+
+    fun setAllowWhileLockedEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ALLOW_WHILE_LOCKED, enabled).commit()
+    }
 
     fun setRelayEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).commit()

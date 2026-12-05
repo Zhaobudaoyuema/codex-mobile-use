@@ -276,6 +276,16 @@
                 android:text="防误划后台保活"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp" />
+
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_allow_while_locked"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="锁屏/黑屏时继续运行任务"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
         <!-- 折叠区 2：更多设置与保活 -->

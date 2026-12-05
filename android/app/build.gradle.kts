@@ -29,8 +29,8 @@ android {
         applicationId = "com.tianshangfei.mobileuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 53
-        versionName = "0.13.0"
+        versionCode = 54
+        versionName = "0.13.1"
 
         buildConfigField("String", "DEFAULT_RELAY_URL", "\"${privateSetting("MOBILE_USE_RELAY_URL")}\"")
         buildConfigField("String", "DEFAULT_UPDATE_URL", "\"${privateSetting("MOBILE_USE_UPDATE_URL")}\"")

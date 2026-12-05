@@ -9,8 +9,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.View
-import android.view.WindowInsetsController
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -36,11 +34,6 @@ class AuthorizedClientsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = 0xFFF5F6F8.toInt()
-        window.insetsController?.setSystemBarsAppearance(
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
-        )
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -106,6 +99,15 @@ class AuthorizedClientsActivity : Activity() {
     }
 
     private fun render() {
+        try {
+            renderInternal()
+        } catch (t: Throwable) {
+            contentContainer.removeAllViews()
+            contentContainer.addView(makeHintText("页面渲染异常：${t.javaClass.simpleName}: ${t.message}"))
+        }
+    }
+
+    private fun renderInternal() {
         contentContainer.removeAllViews()
         val svc = MobileUseForegroundService.instance
         if (svc == null) {

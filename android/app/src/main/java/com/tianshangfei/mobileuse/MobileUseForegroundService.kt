@@ -1,5 +1,6 @@
 package com.tianshangfei.mobileuse
 
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,10 +13,13 @@ import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
@@ -75,10 +79,12 @@ class MobileUseForegroundService : Service() {
         const val ACTION_STEP_ASIDE = "com.tianshangfei.mobileuse.ACTION_STEP_ASIDE"
         const val ACTION_RESUME = "com.tianshangfei.mobileuse.ACTION_RESUME"
         const val ACTION_RELEASE_DISPLAY = "com.tianshangfei.mobileuse.ACTION_RELEASE_DISPLAY"
+        const val ACTION_HEARTBEAT = "com.tianshangfei.mobileuse.ACTION_HEARTBEAT"
 
         private const val CHANNEL_ID = "tianshangfei_runtime"
         private const val NOTIFICATION_ID = 9001
         private const val IDLE_CHECK_INTERVAL_MS = 15_000L
+        private const val HEARTBEAT_ALARM_MS = 45_000L
         private val BACKGROUND = ExecutionTarget(DisplayMode.BACKGROUND)
 
         @Synchronized
@@ -110,6 +116,16 @@ class MobileUseForegroundService : Service() {
 
     private val snapshots = SnapshotStore()
     private val envelopeVerifier = com.tianshangfei.mobileuse.core.ActionEnvelopeVerifier()
+    private var networkCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                if (::relay.isInitialized && !isPaused() && relayEnabled()) {
+                    relay.onNetworkAvailable()
+                }
+            }
+        }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val idleWatchRunnable = object : Runnable {
         override fun run() {
@@ -174,7 +190,9 @@ class MobileUseForegroundService : Service() {
         if (!isPaused() && relayEnabled()) {
             relay.connect()
             WirelessAdbManager.get(this).onSettingsChanged()
+            scheduleHeartbeatAlarm()
         }
+        registerNetworkWatch()
         if (keepAliveEnabled()) {
             KeepAliveJobService.schedule(this)
         }
@@ -217,6 +235,8 @@ class MobileUseForegroundService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(idleWatchRunnable)
+        cancelHeartbeatAlarm()
+        unregisterNetworkWatch()
         WirelessAdbManager.get(this).cancelConnect()
         if (::previewController.isInitialized) previewController.hide()
         if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
@@ -1088,5 +1108,64 @@ class MobileUseForegroundService : Service() {
     fun reauthorizeRelay() = relay.reauthorize()
     fun ensureRelayConnected() {
         if (::relay.isInitialized) relay.ensureConnected()
+    }
+
+    fun onHeartbeatAlarm() {
+        if (isPaused() || !relayEnabled()) {
+            cancelHeartbeatAlarm()
+            return
+        }
+        val wl = runCatching {
+            getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tianshangfei:heartbeat")
+                ?.apply { acquire(3_000L) }
+        }.getOrNull()
+        try {
+            if (::relay.isInitialized) relay.onHeartbeatAlarm()
+        } finally {
+            runCatching { if (wl?.isHeld == true) wl.release() }
+            scheduleHeartbeatAlarm()
+        }
+    }
+
+    private fun heartbeatPendingIntent(): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        9201,
+        Intent(this, KeepAliveReceiver::class.java).setAction(ACTION_HEARTBEAT),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun scheduleHeartbeatAlarm() {
+        if (isPaused() || !relayEnabled()) return
+        runCatching {
+            val am = getSystemService(AlarmManager::class.java) ?: return
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + HEARTBEAT_ALARM_MS,
+                heartbeatPendingIntent(),
+            )
+        }
+    }
+
+    private fun cancelHeartbeatAlarm() {
+        runCatching {
+            getSystemService(AlarmManager::class.java)?.cancel(heartbeatPendingIntent())
+        }
+    }
+
+    private fun registerNetworkWatch() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkWatch() {
+        if (!networkCallbackRegistered) return
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
+        }
+        networkCallbackRegistered = false
     }
 }

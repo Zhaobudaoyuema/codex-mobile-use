@@ -90,6 +90,47 @@ class RelayClient(
         ws = client.newWebSocket(requestBuilder.build(), listener)
     }
 
+    /** 网络切换或 Doze 唤醒时调用：清理死连接并立刻重建。 */
+    fun onNetworkAvailable() {
+        if (!service.relayEnabled() || service.isPaused()) return
+        val now = System.currentTimeMillis()
+        if (connectionState == ConnectionState.CONNECTED && ws != null && (now - lastPongAtMs < 40_000L)) {
+            ws?.send(JSONObject().put("type", "ping").put("ts", now).toString())
+            return
+        }
+        handler.removeCallbacks(reconnectRunnable)
+        handler.removeCallbacks(heartbeatRunnable)
+        reconnectScheduled = false
+        val old = ws
+        ws = null
+        old?.cancel()
+        client.connectionPool.evictAll()
+        reconnectAttempts = 0
+        connect()
+    }
+
+    /** 定时后台保活探活（由 AlarmManager 在息屏/后台可靠触发）。 */
+    fun onHeartbeatAlarm() {
+        if (!service.relayEnabled() || service.isPaused()) return
+        val now = System.currentTimeMillis()
+        val socket = ws
+        if (connectionState == ConnectionState.CONNECTED && socket != null) {
+            if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
+                ws = null
+                connectionState = ConnectionState.CONNECTING
+                service.onConnectionStateChanged()
+                socket.cancel()
+                client.connectionPool.evictAll()
+                reconnectAttempts = 0
+                connect()
+            } else {
+                socket.send(JSONObject().put("type", "ping").put("ts", now).toString())
+            }
+        } else {
+            ensureConnected()
+        }
+    }
+
     /** 回到前台或网络切换时调用：如果未连上或卡在旧的“连接中”，立刻打断重连。 */
     fun ensureConnected() {
         if (!service.relayEnabled() || service.isPaused()) return
@@ -203,6 +244,10 @@ class RelayClient(
                 val obj = JSONObject(text)
                 when (obj.optString("type")) {
                     "pong" -> return
+                    "ping" -> {
+                        send(JSONObject().put("type", "pong"))
+                        return
+                    }
                     "registered" -> service.onRegistered(obj.optString("device_key", ""))
                     "action" -> {
                         val requestId = obj.optString("request_id", "")

@@ -73,6 +73,19 @@ class KeepAliveReceiver : BroadcastReceiver() {
             MobileUseForegroundService.ACTION_RELEASE_DISPLAY -> {
                 MobileUseForegroundService.instance?.releaseVirtualDisplay("用户已销毁后台屏")
             }
+            MobileUseForegroundService.ACTION_HEARTBEAT -> {
+                val svc = MobileUseForegroundService.instance
+                if (svc != null) {
+                    svc.onHeartbeatAlarm()
+                } else {
+                    val prefs = context.getSharedPreferences(MobileUseForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+                    if (!prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false) &&
+                        prefs.getBoolean(MobileUseForegroundService.KEY_RELAY_ENABLED, true)
+                    ) {
+                        MobileUseForegroundService.startService(context, MobileUseForegroundService.ACTION_REVIVE)
+                    }
+                }
+            }
             Intent.ACTION_BOOT_COMPLETED -> {
                 val prefs = context.getSharedPreferences(MobileUseForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
                 val paused = prefs.getBoolean(MobileUseForegroundService.KEY_PAUSED, false)

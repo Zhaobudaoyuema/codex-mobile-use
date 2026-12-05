@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -176,6 +177,15 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
             "expires_at": session.expires_at,
         }
     )
+    async def _server_ping_loop() -> None:
+        try:
+            while True:
+                await asyncio.sleep(25.0)
+                await ws.send_json({"type": "ping"})
+        except Exception:
+            pass
+
+    ping_task = asyncio.create_task(_server_ping_loop())
     try:
         while True:
             raw = await ws.receive_text()
@@ -187,9 +197,12 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
                 if msg.get("type") == "ping":
                     await ws.send_json({"type": "pong", "ts": msg.get("ts")})
                     continue
+                if msg.get("type") == "pong":
+                    continue
                 msg["target_id"] = target_id
                 await relay.handle_message(msg)
     except WebSocketDisconnect:
         pass
     finally:
+        ping_task.cancel()
         await relay.detach(ws)

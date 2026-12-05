@@ -51,6 +51,20 @@ class FlyShellService(
         Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
     }
 
+    init {
+        Thread { exemptAppFromFreezer() }.start()
+    }
+
+    /** 利用 uid 2000 shell 权限将天上飞加入系统 Doze/后台冻结白名单，避免 HyperOS 后台 60 秒冻结导致 WebSocket 长连断开。 */
+    private fun exemptAppFromFreezer() {
+        val pkg = "com.tianshangfei.mobileuse"
+        runCatching { runCommandSuccess("cmd", "deviceidle", "whitelist", "+$pkg") }
+        runCatching { runCommandSuccess("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow") }
+        runCatching { runCommandSuccess("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow") }
+        runCatching { runCommandSuccess("cmd", "appops", "set", pkg, "WAKE_LOCK", "allow") }
+        runCatching { runCommandSuccess("am", "set-standby-bucket", pkg, "active") }
+    }
+
     @Volatile
     var explicitShutdown: Boolean = false
         private set
@@ -634,7 +648,7 @@ class FlyShellService(
         private const val PER_USER_RANGE = 100_000
         private const val MAX_TASKS = 100
         private const val START_COMMAND_TIMEOUT_SECONDS = 10L
-        private const val ROUTE_VERIFY_ATTEMPTS = 20
+        private const val ROUTE_VERIFY_ATTEMPTS = 45
         private const val ROUTE_VERIFY_INTERVAL_MS = 100L
         private const val TAP_DURATION_MS = 45L
         private const val SWIPE_STEP_MS = 14L

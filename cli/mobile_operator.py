@@ -1072,6 +1072,13 @@ def _build_action_fields(args):
     """根据子命令返回 (action_type, fields)。input 的 text 不入日志。"""
     if args.command_name == "device-status":
         return "device.status", {"timeout": args.timeout}
+    if args.command_name == "diag":
+        return "device.diagnostics", {
+            "timeout": args.timeout,
+            "samples": args.samples,
+            "events": args.events,
+            "includeSystem": not args.no_system,
+        }
     if args.command_name == "observe":
         fields = {"timeout": args.timeout, "includeScreenshot": not args.no_screenshot}
         if getattr(args, "pruned", False) or (getattr(args, "compact", False) and not getattr(args, "som", None)):
@@ -1263,6 +1270,13 @@ def build_parser():
     executor_status = sub.add_parser("device-status", help="query live executor and background-display status")
     executor_status.add_argument("target_id")
     executor_status.add_argument("--timeout", type=float, default=10)
+
+    diag = sub.add_parser("diag", help="collect live thermal/CPU/WakeLock/top diagnostics and recent 30s timeline")
+    diag.add_argument("target_id")
+    diag.add_argument("--samples", type=int, default=60, help="number of recent 30s timeline samples (max 120)")
+    diag.add_argument("--events", type=int, default=60, help="number of recent lifecycle events (max 80)")
+    diag.add_argument("--no-system", action="store_true", help="skip uid-2000 top/dumpsys system snapshot")
+    diag.add_argument("--timeout", type=float, default=15)
 
     def add_snapshot_flag(p):
         p.add_argument("--snapshot-id", default=None, help="snapshotId from last observe (required for act actions)")
@@ -1520,7 +1534,7 @@ def main():
     if args.command_name == "tip-delete":
         return tip_delete(args)
     if args.command_name in {
-        "device-status", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
+        "device-status", "diag", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
         "observe", "tap", "tap-id", "double-tap", "swipe", "long-press", "input", "key", "wait-for", "scroll-to", "batch", "shortcut-run",
         "clipboard-set", "clipboard-clear", "back",
         "home", "recents", "notifications", "quick-settings",

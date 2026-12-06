@@ -29,7 +29,11 @@ import android.view.Surface
 import com.tianshangfei.mobileuse.core.BackgroundPolicy
 import com.tianshangfei.mobileuse.core.DisplayOrientationPolicy
 import com.tianshangfei.mobileuse.core.LaunchRoutePolicy
+import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.core.TrustedVirtualDisplayFlags
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.system.exitProcess
@@ -737,6 +741,117 @@ class FlyShellService(
         val rectMethod = compat.javaClass.methods.firstOrNull { it.name == "getTopActivityLetterboxBounds" }
         rectMethod?.invoke(compat) as? Rect
     }.getOrNull()
+
+    override fun collectDiagnostics(): String {
+        val root = JSONObject()
+        root.put("helperPid", Process.myPid())
+        root.put("helperCpuMs", Process.getElapsedCpuTime())
+        root.put("helperTopThreads", ThermalDiagnostics.collectSelfTopThreads(10))
+
+        val dispArr = JSONArray()
+        val ids = synchronized(displays) { displays.keys.toList() }
+        for (id in ids) {
+            val d = JSONObject().put("displayId", id)
+            runCatching {
+                val pkgs = tasksOn(id).mapNotNull { taskPackageName(it) }.distinct()
+                d.put("packages", JSONArray(pkgs))
+            }
+            dispArr.put(d)
+        }
+        root.put("virtualDisplays", dispArr)
+
+        // 1. 整机 CPU 占用前 15 进程（固定只读命令，3 秒超时，严格截断）
+        val topOut = runCommandOutput(3L, "top", "-b", "-n", "1", "-m", "15")
+            .ifBlank { runCommandOutput(3L, "top", "-b", "-n", "1") }
+        val topLines = topOut.lines()
+            .map { it.trimEnd() }
+            .filter { it.isNotBlank() }
+            .take(26)
+        root.put("top", JSONArray(topLines))
+
+        // 2. 活跃 WakeLocks 摘要（只提取 Wake Locks 段，最多 25 行）
+        val powerOut = runCommandOutput(3L, "dumpsys", "power")
+        val wakeLocks = extractSectionLines(powerOut, "Wake Locks:", maxLines = 25)
+        root.put("wakeLocks", JSONArray(wakeLocks))
+
+        // 3. 系统温控与热点传感器摘要（优先 dumpsys thermalservice，辅助读取 /sys/class/thermal）
+        val thermalOut = runCommandOutput(3L, "dumpsys", "thermalservice")
+        val thermalLines = thermalOut.lines()
+            .map { it.trim() }
+            .filter {
+                it.contains("Temperature{") ||
+                    it.startsWith("CurrentStatus:") ||
+                    it.startsWith("Thermal Status:") ||
+                    it.contains("mType=3") || // SKIN
+                    it.contains("mType=2") || // BATTERY
+                    it.contains("mType=0") || // CPU
+                    it.contains("mType=1")    // GPU
+            }
+            .take(24)
+        root.put("thermalService", JSONArray(thermalLines))
+
+        val sysThermal = JSONArray()
+        runCatching {
+            val dir = File("/sys/class/thermal")
+            dir.listFiles()?.filter { it.name.startsWith("thermal_zone") }?.sortedBy { it.name }?.forEach { zone ->
+                if (sysThermal.length() >= 16) return@forEach
+                val type = runCatching { File(zone, "type").readText().trim() }.getOrDefault("")
+                val rawTemp = runCatching { File(zone, "temp").readText().trim().toLongOrNull() }.getOrNull() ?: return@forEach
+                val tempC = if (rawTemp > 1000L) rawTemp / 1000.0 else rawTemp.toDouble()
+                if (tempC in 10.0..120.0 && (type.contains("cpu", true) || type.contains("gpu", true) ||
+                        type.contains("skin", true) || type.contains("batt", true) ||
+                        type.contains("soc", true) || type.contains("quiet", true))
+                ) {
+                    sysThermal.put(JSONObject().put("zone", type).put("tempC", (tempC * 10).toInt() / 10.0))
+                }
+            }
+        }
+        if (sysThermal.length() > 0) root.put("thermalZones", sysThermal)
+
+        return root.toString()
+    }
+
+    private fun extractSectionLines(raw: String, headerPrefix: String, maxLines: Int): List<String> {
+        val result = mutableListOf<String>()
+        var inSection = false
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (!inSection) {
+                if (trimmed.startsWith(headerPrefix)) {
+                    inSection = true
+                    result.add(trimmed)
+                }
+            } else {
+                if (trimmed.isEmpty() || (!line.startsWith(" ") && !line.startsWith("\t"))) {
+                    break
+                }
+                result.add(trimmed)
+                if (result.size >= maxLines) break
+            }
+        }
+        return result
+    }
+
+    private fun runCommandOutput(timeoutSec: Long, vararg args: String): String = runCatching {
+        val process = ProcessBuilder(*args).redirectErrorStream(true).start()
+        val buf = StringBuilder()
+        val readerThread = Thread {
+            runCatching {
+                process.inputStream.bufferedReader().use { br ->
+                    val chunk = CharArray(2048)
+                    while (buf.length < 24_000) {
+                        val n = br.read(chunk)
+                        if (n <= 0) break
+                        buf.append(chunk, 0, n)
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+        if (!finished) process.destroyForcibly()
+        readerThread.join(500L)
+        buf.toString()
+    }.getOrDefault("")
 
     private fun runCommandSuccess(vararg args: String): Boolean = runCatching {
         val process = ProcessBuilder(*args).redirectErrorStream(true).start()

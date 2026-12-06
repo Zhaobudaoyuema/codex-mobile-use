@@ -29,4 +29,5 @@ interface IFlyShell {
     boolean injectDoubleTap(int displayId, float x, float y) = 23;
     boolean injectTouchEvent(int displayId, int action, float x, float y, long downTime) = 24;
     String packagesOnDisplay(int displayId) = 25;
+    String collectDiagnostics() = 26;
 }

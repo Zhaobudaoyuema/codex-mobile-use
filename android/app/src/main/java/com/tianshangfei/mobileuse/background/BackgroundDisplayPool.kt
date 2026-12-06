@@ -2,6 +2,7 @@ package com.tianshangfei.mobileuse.background
 
 import android.content.Context
 import android.os.SystemClock
+import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -17,6 +18,7 @@ class BackgroundDisplayPool(
     context: Context,
     private val hub: BackgroundHelperHub,
     val maxDisplays: Int = MAX_DISPLAYS,
+    private val diagnostics: ThermalDiagnostics? = null,
 ) {
     class Slot(
         val key: String,
@@ -74,7 +76,7 @@ class BackgroundDisplayPool(
         }
         val active = slots.values.count { it.display.displayId != null }
         if (active >= maxDisplays) return@synchronized null
-        val controller = BackgroundDisplayController(app, hub)
+        val controller = BackgroundDisplayController(app, hub, diagnostics)
         val slot = Slot(slotKey, controller)
         slots[slotKey] = slot
         focusedSlotKey = slotKey

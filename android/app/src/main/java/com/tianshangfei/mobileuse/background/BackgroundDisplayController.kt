@@ -12,6 +12,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.WindowManager
 import com.tianshangfei.mobileuse.core.DisplayOrientationPolicy
+import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.core.VirtualDisplaySizing
 import kotlin.math.roundToInt
 
@@ -31,6 +32,7 @@ sealed class CaptureResult {
 class BackgroundDisplayController(
     context: Context,
     private val hub: BackgroundHelperHub,
+    private val diagnostics: ThermalDiagnostics? = null,
 ) {
     private val app = context.applicationContext
     private val lock = Any()
@@ -110,7 +112,10 @@ class BackgroundDisplayController(
         lastProcessedAt = 0L
         lastPreviewAt = 0L
         processScheduled = false
-        newReader.setOnImageAvailableListener({ scheduleFrame() }, newHandler)
+        newReader.setOnImageAvailableListener({
+            diagnostics?.frameCallbacks?.incrementAndGet()
+            scheduleFrame()
+        }, newHandler)
         id
     }
 
@@ -122,6 +127,7 @@ class BackgroundDisplayController(
 
     fun capture(surfaceRotation: Int = DisplayOrientationPolicy.ROTATION_0): CaptureResult = synchronized(lock) {
         if (displayId == null) return CaptureResult.Failed
+        diagnostics?.captureCalls?.incrementAndGet()
         // 按需冲刷最新一帧并拷贝到 frame，平时未截图时零 CPU 拷贝。
         drainLatestImageLocked()
         materializePendingImageLocked()
@@ -200,6 +206,7 @@ class BackgroundDisplayController(
         val previewActive = sink != null && sink.isPreviewActive()
         synchronized(lock) {
             if (displayId == null || reader == null) return
+            diagnostics?.frameDrains?.incrementAndGet()
             drainLatestImageLocked()
             if (previewActive && sink != null) {
                 val now = SystemClock.uptimeMillis()
@@ -215,6 +222,7 @@ class BackgroundDisplayController(
             }
         }
         previewCopy?.let { bmp ->
+            diagnostics?.previewFrames?.incrementAndGet()
             runCatching { sink?.onPreviewFrame(bmp) }.onFailure { bmp.recycle() }
         }
     }
@@ -246,6 +254,7 @@ class BackgroundDisplayController(
             }
             plane.buffer.rewind()
             target.copyPixelsFromBuffer(plane.buffer)
+            diagnostics?.frameCopies?.incrementAndGet()
             hasFrame = true
             true
         } catch (_: Throwable) {

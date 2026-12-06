@@ -88,4 +88,63 @@ class V090PoliciesTest {
         assertFalse(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = false, keepAliveEnabled = false, attemptsUsed = 0))
         assertFalse(IdleDisplayPolicy.shouldReviveApp(explicitShutdown = false, keepAliveEnabled = true, attemptsUsed = 3))
     }
+
+    @Test
+    fun thermalDiagnosticsComputesDeltasAndParsesProcStat() {
+        val diag = ThermalDiagnostics(maxSamples = 2, maxEvents = 2)
+        diag.frameCallbacks.addAndGet(10)
+        diag.frameCopies.addAndGet(2)
+        val first = diag.recordSample(
+            ThermalDiagnostics.SampleInput(
+                tsMs = 1000L, uptimeMs = 10_000L, appCpuMs = 500L,
+                batteryTempC = 34.5, batteryLevel = 80, batteryCharging = false,
+                thermalStatus = 0, screenOn = true, activeDisplays = 1,
+                displayPackages = "com.sankuai.meituan", wakeLockHeld = true,
+                relayConnected = true, helperReady = true,
+            ),
+        )
+        assertEquals(0L, first.getLong("wallDeltaMs"))
+        assertEquals(34.5, first.getDouble("tempC"), 0.01)
+
+        diag.frameCallbacks.addAndGet(45)
+        diag.frameCopies.addAndGet(3)
+        val second = diag.recordSample(
+            ThermalDiagnostics.SampleInput(
+                tsMs = 31_000L, uptimeMs = 40_000L, appCpuMs = 2000L,
+                batteryTempC = 36.2, batteryLevel = 79, batteryCharging = false,
+                thermalStatus = 1, screenOn = true, activeDisplays = 1,
+                displayPackages = "com.sankuai.meituan", wakeLockHeld = true,
+                relayConnected = true, helperReady = true,
+            ),
+        )
+        assertEquals(30_000L, second.getLong("wallDeltaMs"))
+        assertEquals(1500L, second.getLong("appCpuDeltaMs"))
+        assertEquals(5.0, second.getDouble("appCpuPct"), 0.01)
+        assertEquals(45L, second.getLong("dFrameCb"))
+        assertEquals(3L, second.getLong("dFrameCopy"))
+
+        // Ring buffer caps at maxSamples=2
+        diag.recordSample(
+            ThermalDiagnostics.SampleInput(
+                tsMs = 61_000L, uptimeMs = 70_000L, appCpuMs = 2300L,
+                batteryTempC = 36.0, batteryLevel = 79, batteryCharging = false,
+                thermalStatus = 1, screenOn = true, activeDisplays = 0,
+                displayPackages = "", wakeLockHeld = false,
+                relayConnected = true, helperReady = true,
+            ),
+        )
+        assertEquals(2, diag.exportSamples(10).length())
+
+        diag.recordEvent(1L, "e1")
+        diag.recordEvent(2L, "e2")
+        diag.recordEvent(3L, "e3")
+        assertEquals(2, diag.exportEvents(10).length())
+        assertEquals("e2", diag.exportEvents(10).getJSONObject(0).getString("kind"))
+
+        val parsed = ThermalDiagnostics.parseProcStatTicks(
+            "1234 (Binder:999 (1)) S 1 1 1 0 -1 4194304 100 0 0 0 120 35 0 0 20 0 1 0 100",
+        )
+        assertEquals("Binder:999 (1)", parsed?.first)
+        assertEquals(155L, parsed?.second)
+    }
 }

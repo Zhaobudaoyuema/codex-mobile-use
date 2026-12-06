@@ -9,17 +9,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
@@ -41,6 +44,7 @@ import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
 import com.tianshangfei.mobileuse.core.MutatingActionHandler
 import com.tianshangfei.mobileuse.core.PackageAllowlist
 import com.tianshangfei.mobileuse.core.SnapshotStore
+import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -118,6 +122,8 @@ class MobileUseForegroundService : Service() {
     private lateinit var prefs: SharedPreferences
     lateinit var clientsStore: AuthorizedClientsStore
         private set
+    val diagnostics = ThermalDiagnostics()
+    private var idleWatchTicks = 0L
     private lateinit var helperHub: BackgroundHelperHub
     private lateinit var backgroundDisplay: BackgroundDisplayPool
     private lateinit var previewController: FloatingPreviewController
@@ -179,7 +185,7 @@ class MobileUseForegroundService : Service() {
         ensureNotificationChannel()
 
         helperHub = BackgroundHelperHub.get(this)
-        backgroundDisplay = BackgroundDisplayPool(this, helperHub)
+        backgroundDisplay = BackgroundDisplayPool(this, helperHub, diagnostics = diagnostics)
         previewController = FloatingPreviewController(
             context = this,
             onHandoffToMain = {
@@ -200,6 +206,7 @@ class MobileUseForegroundService : Service() {
         )
         backgroundDisplay.previewSink = previewController
         helperHub.lossListener = {
+            diagnostics.recordEvent(System.currentTimeMillis(), "helper_lost")
             backgroundDisplay.onHelperLost()
             previewController.hide()
             snapshots.clear(BACKGROUND)
@@ -221,6 +228,8 @@ class MobileUseForegroundService : Service() {
             KeepAliveJobService.schedule(this)
         }
         mainHandler.postDelayed(idleWatchRunnable, IDLE_CHECK_INTERVAL_MS)
+        diagnostics.recordEvent(System.currentTimeMillis(), "service_start")
+        recordThermalSample()
         updateNotification()
     }
 
@@ -456,9 +465,11 @@ class MobileUseForegroundService : Service() {
         }
         val target = ExecutionTarget.from(action)
         val type = action.optString("type")
+        val startedMs = SystemClock.elapsedRealtime()
         val result = when (type) {
             ActionType.DEVICE_STATUS -> handleStatus(target.slot)
             ActionType.DEVICE_APPS -> handleApps()
+            ActionType.DEVICE_DIAGNOSTICS -> handleDeviceDiagnostics(action)
             ActionType.DISPLAY_RELEASE -> handleDisplayRelease(target.slot, action.optBoolean("all", false))
             ActionType.APP_TAKE_FROM_MAIN -> handleTakeFromMain(action, target.slot)
             ActionType.APP_HANDOFF_TO_MAIN -> handleHandoffToMain(action, target.slot)
@@ -485,6 +496,14 @@ class MobileUseForegroundService : Service() {
                         else -> handleBackgroundMutating(action, type, target.slot)
                     }
                 }
+            }
+        }
+        if (type != ActionType.DEVICE_DIAGNOSTICS) {
+            diagnostics.actionsExecuted.incrementAndGet()
+            if (type == ActionType.UI_OBSERVE) diagnostics.observeCalls.incrementAndGet()
+            val costMs = SystemClock.elapsedRealtime() - startedMs
+            if (costMs >= 1500L || type == ActionType.APP_LAUNCH || type == ActionType.DISPLAY_RELEASE) {
+                diagnostics.recordEvent(System.currentTimeMillis(), "action", "$type (${costMs}ms)")
             }
         }
         idempotency.put(actionId, result)
@@ -1533,12 +1552,88 @@ class MobileUseForegroundService : Service() {
         return errorResult(action, rejection.code, rejection.message)
     }
 
+    private fun handleDeviceDiagnostics(action: JSONObject): JSONObject {
+        val sampleLimit = action.optInt("samples", 60).coerceIn(1, 120)
+        val eventLimit = action.optInt("events", 60).coerceIn(1, 80)
+        val includeSystem = action.optBoolean("includeSystem", true)
+
+        val latest = readThermalSampleInput()
+        val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }.getOrDefault("")
+        val nowObj = JSONObject()
+            .put("ts", latest.tsMs)
+            .put("uptimeMs", latest.uptimeMs)
+            .put("appPid", Process.myPid())
+            .put("appCpuMs", latest.appCpuMs)
+            .put("versionName", versionName)
+            .put("activeDisplays", latest.activeDisplays)
+            .put("displayPackages", latest.displayPackages)
+            .put("wakeLockHeld", latest.wakeLockHeld)
+            .put("relayConnected", latest.relayConnected)
+            .put("helperReady", latest.helperReady)
+        if (latest.batteryTempC != null) nowObj.put("batteryTempC", latest.batteryTempC)
+        if (latest.batteryLevel != null) nowObj.put("batteryLevel", latest.batteryLevel)
+        if (latest.batteryCharging != null) nowObj.put("batteryCharging", latest.batteryCharging)
+        if (latest.thermalStatus != null) nowObj.put("thermalStatus", latest.thermalStatus)
+        if (latest.screenOn != null) nowObj.put("screenOn", latest.screenOn)
+
+        val payload = JSONObject()
+            .put("now", nowObj)
+            .put("totals", diagnostics.totalsJson())
+            .put("appTopThreads", ThermalDiagnostics.collectSelfTopThreads(12))
+            .put("timeline", diagnostics.exportSamples(sampleLimit))
+            .put("events", diagnostics.exportEvents(eventLimit))
+
+        if (includeSystem) {
+            val sysRaw = runCatching { helperHub.shellOrNull()?.collectDiagnostics() }.getOrNull()
+            if (!sysRaw.isNullOrBlank()) {
+                runCatching { payload.put("system", JSONObject(sysRaw)) }
+            }
+        }
+        return okResult().put("result", payload)
+    }
+
+    private fun readThermalSampleInput(): ThermalDiagnostics.SampleInput {
+        val batt = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+        val tempTenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+        val tempC = if (tempTenths != null && tempTenths != Int.MIN_VALUE) tempTenths / 10.0 else null
+        val level = batt?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)?.takeIf { it >= 0 }
+        val status = batt?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = status?.let {
+            it == BatteryManager.BATTERY_STATUS_CHARGING || it == BatteryManager.BATTERY_STATUS_FULL
+        }
+        val pm = getSystemService(PowerManager::class.java)
+        val thermalStatus = runCatching { pm?.currentThermalStatus }.getOrNull()
+        val screenOn = runCatching { pm?.isInteractive }.getOrNull()
+        val activeSlots = if (::backgroundDisplay.isInitialized) backgroundDisplay.activeSlots() else emptyList()
+        val pkgs = activeSlots.mapNotNull { it.lastPackage?.takeIf { p -> p.isNotBlank() } }.joinToString(",")
+        return ThermalDiagnostics.SampleInput(
+            tsMs = System.currentTimeMillis(),
+            uptimeMs = SystemClock.elapsedRealtime(),
+            appCpuMs = Process.getElapsedCpuTime(),
+            batteryTempC = tempC,
+            batteryLevel = level,
+            batteryCharging = charging,
+            thermalStatus = thermalStatus,
+            screenOn = screenOn,
+            activeDisplays = activeSlots.size,
+            displayPackages = pkgs,
+            wakeLockHeld = activeTaskWakeLock?.isHeld == true,
+            relayConnected = ::relay.isInitialized && relay.connected,
+            helperReady = ::helperHub.isInitialized && helperHub.ready,
+        )
+    }
+
+    private fun recordThermalSample() {
+        runCatching { diagnostics.recordSample(readThermalSampleInput()) }
+    }
+
     private fun checkIdleDisplayTeardown() {
         val released = backgroundDisplay.releaseIdleSlots(
             SystemClock.elapsedRealtime(),
             IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS,
         )
         if (released.isNotEmpty()) {
+            diagnostics.recordEvent(System.currentTimeMillis(), "idle_teardown", released.joinToString(","))
             for (slotKey in released) {
                 snapshots.clear(slotTarget(slotKey))
             }
@@ -1547,6 +1642,10 @@ class MobileUseForegroundService : Service() {
         }
         // 即使尚未达到 3 分钟销毁线，超过 60 秒无动作也会及时释放 WakeLock，避免空闲期持续耗电发热。
         syncActiveTaskWakeLock()
+        idleWatchTicks += 1L
+        if (idleWatchTicks % 2L == 0L) {
+            recordThermalSample()
+        }
     }
 
     private fun touchSlotActivity(slot: BackgroundDisplayPool.Slot) {
@@ -2095,6 +2194,7 @@ class MobileUseForegroundService : Service() {
     }
 
     fun onHeartbeatAlarm() {
+        diagnostics.heartbeatAlarms.incrementAndGet()
         if (isPaused() || !relayEnabled()) {
             cancelHeartbeatAlarm()
             return

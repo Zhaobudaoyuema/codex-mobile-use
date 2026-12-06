@@ -74,6 +74,7 @@ python3 <skill目录>/mobile_operator.py auth-status
 python3 <skill目录>/mobile_operator.py --slot <槽位> auth-login --code <1小时配对码> --name "<本机AI名称>"
 python3 <skill目录>/mobile_operator.py status <device_id>
 python3 <skill目录>/mobile_operator.py device-status <device_id>
+python3 <skill目录>/mobile_operator.py diag <device_id> [--samples 60] [--no-system]
 python3 <skill目录>/mobile_operator.py apps <device_id> --timeout 30
 python3 <skill目录>/mobile_operator.py launch <device_id> <package_name|中文App名> --observe --compact
 python3 <skill目录>/mobile_operator.py open-url <device_id> "<scheme://...>" --observe --compact

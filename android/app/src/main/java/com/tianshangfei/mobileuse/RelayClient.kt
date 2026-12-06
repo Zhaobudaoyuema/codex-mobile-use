@@ -88,6 +88,8 @@ class RelayClient(
             requestBuilder.header("X-Device-Secret", MobileUseForegroundService.DEVICE_SECRET)
         }
         ws = client.newWebSocket(requestBuilder.build(), listener)
+        service.diagnostics.relayReconnects.incrementAndGet()
+        service.diagnostics.recordEvent(System.currentTimeMillis(), "relay_connect")
     }
 
     /** 网络切换或 Doze 唤醒时调用：清理死连接并立刻重建。 */

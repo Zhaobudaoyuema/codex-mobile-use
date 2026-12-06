@@ -17,6 +17,7 @@ class ActionType:
 
     DEVICE_STATUS = "device.status"
     DEVICE_APPS = "device.apps"
+    DEVICE_DIAGNOSTICS = "device.diagnostics"
     APP_LAUNCH = "app.launch"
     APP_OPEN_URL = "app.open_url"
     APP_TAKE_FROM_MAIN = "app.take_from_main"
@@ -44,6 +45,7 @@ class ActionType:
         {
             DEVICE_STATUS,
             DEVICE_APPS,
+            DEVICE_DIAGNOSTICS,
             APP_LAUNCH,
             APP_OPEN_URL,
             APP_TAKE_FROM_MAIN,

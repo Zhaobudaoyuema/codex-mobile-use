@@ -369,6 +369,10 @@ class WirelessAdbManager private constructor(context: Context) {
                     return
                 }
                 val attempt = retryBudget.nextAttempt() ?: break
+                MobileUseForegroundService.instance?.diagnostics?.let { diag ->
+                    diag.adbConnectAttempts.incrementAndGet()
+                    diag.recordEvent(System.currentTimeMillis(), "adb_connect_attempt", "attempt=$attempt")
+                }
                 try {
                     connectAndLaunch(
                         token,

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="天上飞 codex-mobile-use — 纯后台虚拟屏 Android AI 执行器">
+  <defs>
+    <pattern id="grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#26262A" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Matte carbon canvas -->
+  <rect width="1200" height="340" rx="20" fill="#141416"/>
+  <rect width="1200" height="340" rx="20" fill="url(#grid-dark)" opacity="0.7"/>
+  <rect x="1" y="1" width="1198" height="338" rx="19" fill="none" stroke="#2A2A2E" stroke-width="1.5"/>
+
+  <!-- Left brand icon tile -->
+  <g transform="translate(88, 92)">
+    <rect width="156" height="156" rx="34" fill="#FFFFFF"/>
+    <g transform="translate(12, 12) scale(1.22)">
+      <path fill="#E53935" d="M18,52 C15,50.5 15.5,46 19,44.5 L83,21 C86.5,19.5 90,23 88.5,26.5 L65,90 C63.5,93.5 59,94 57,90.5 L45,67 L18,52 Z"/>
+      <path d="M46,45 L56,52 L46,59" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60,59 L70,59" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <!-- Right typography block -->
+  <g transform="translate(286, 98)">
+    <!-- Eyebrow -->
+    <text x="0" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="1.6" fill="#EF5350">&gt;_ BACKGROUND VIRTUAL DISPLAY EXECUTOR</text>
+
+    <!-- Title -->
+    <text x="0" y="70" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="48" font-weight="800" fill="#FAFAFA">天上飞</text>
+    <text x="164" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="24" font-weight="600" fill="#8E8E93">/ codex-mobile-use</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="110" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#B5B5BA">不抢主屏 · 零无障碍权限 · 一机一钥零信任的 Android 后台虚拟屏 AI 执行器</text>
+
+    <!-- Feature pills -->
+    <g transform="translate(0, 134)">
+      <rect x="0" y="0" width="154" height="34" rx="17" fill="#FAFAFA"/>
+      <text x="77" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#141413">3 块后台屏并发</text>
+
+      <rect x="166" y="0" width="174" height="34" rx="17" fill="#1E1E22" stroke="#323238" stroke-width="1.5"/>
+      <text x="253" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#F2F2F5">Ed25519 端到端签名</text>
+
+      <rect x="352" y="0" width="172" height="34" rx="17" fill="#1E1E22" stroke="#323238" stroke-width="1.5"/>
+      <text x="438" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#F2F2F5">原生金融安全护栏</text>
+
+      <rect x="536" y="0" width="154" height="34" rx="17" fill="#36181A" stroke="#6E282B" stroke-width="1.5"/>
+      <text x="613" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#FF8A80">免 Root · 零无障碍</text>
+    </g>
+  </g>
+</svg>

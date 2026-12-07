@@ -584,7 +584,7 @@ class AuthorizedClientsActivity : Activity() {
         } else {
             row.addView(
                 makeActionButton("移除此记录", colorControlSecondary, colorTextSecondary, heightDp = 42f) {
-                    svc.clientsStore.deleteClient(c.clientId)
+                    svc.deleteAuthorizedClient(c.clientId)
                 },
                 equalWeightParams(),
             )

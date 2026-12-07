@@ -321,7 +321,20 @@ class MobileUseForegroundService : Service() {
                     .put("expiresAtMs", activeExp),
             )
         }
+        // 同步手机本地已授权电脑公钥目录到 Relay（手机是唯一真源：Relay 重启/迁移后电脑可用 Ed25519 自愈续期）
+        syncClientDirectoryToRelay()
         updateNotification()
+    }
+
+    fun syncClientDirectoryToRelay() {
+        if (!::relay.isInitialized || !relay.connected) return
+        val arr = JSONArray()
+        clientsStore.listClients().forEach { arr.put(it.toJson()) }
+        relay.send(
+            JSONObject()
+                .put("type", "client_directory_sync")
+                .put("clients", arr),
+        )
     }
 
     fun generateAndPushPairingCode(): String? {
@@ -387,7 +400,13 @@ class MobileUseForegroundService : Service() {
                     .put("type", "client_revoke")
                     .put("clientId", clientId),
             )
+            syncClientDirectoryToRelay()
         }
+    }
+
+    fun deleteAuthorizedClient(clientId: String) {
+        clientsStore.deleteClient(clientId)
+        syncClientDirectoryToRelay()
     }
 
     fun setClientTrusted(clientId: String, trusted: Boolean) {
@@ -399,6 +418,7 @@ class MobileUseForegroundService : Service() {
                     .put("clientId", clientId)
                     .put("trusted", trusted),
             )
+            syncClientDirectoryToRelay()
         }
     }
 

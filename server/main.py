@@ -57,7 +57,7 @@ class ClientAuthRefreshIn(BaseModel):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="mobile-use relay",
-        version="0.13.0",
+        version="0.14.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -368,6 +368,11 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
                         str(msg.get("clientId") or ""),
                         bool(msg.get("trusted", False)),
                     )
+                    continue
+                if msg.get("type") == "client_directory_sync":
+                    raw_clients = msg.get("clients")
+                    if isinstance(raw_clients, list):
+                        ws.app.state.client_auth.sync_phone_directory(target_id, raw_clients)
                     continue
                 msg["target_id"] = target_id
                 await relay.handle_message(msg)

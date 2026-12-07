@@ -453,5 +453,48 @@ def test_handoff_wait_auto_resumes_and_vision_fallback_saves_file(tmp_path, monk
     assert "visionHint" in out
 
 
+def test_request_authed_json_retries_on_invalid_access_token_after_relay_restart(monkeypatch):
+    """When Relay restarts and clears old access tokens, CLI should force-refresh and retry transparently."""
+    seen_tokens = []
+    refresh_calls = []
+
+    monkeypatch.setattr(
+        mobile_operator,
+        "USER_CONFIG",
+        {
+            "MOBILE_USE_CLIENT_ID": "cli-muse-1",
+            "MOBILE_USE_OPERATOR_TOKEN": "mba_stale_token",
+            "MOBILE_USE_REFRESH_TOKEN": "mbr_keep_token",
+            "MOBILE_USE_OPERATOR_PRIVATE_KEY": "a" * 64,
+            "MOBILE_USE_ACCESS_EXPIRES_AT": str(int(mobile_operator.time.time()) + 3600),
+        },
+    )
+
+    def fake_refresh(force=False):
+        refresh_calls.append(force)
+        if force:
+            mobile_operator.USER_CONFIG["MOBILE_USE_OPERATOR_TOKEN"] = "mba_healed_token"
+            return True
+        return False
+
+    def fake_request(method, path, body=None, timeout=30, token=None):
+        seen_tokens.append((method, path, token))
+        if token == "mba_stale_token":
+            return 401, {"detail": {"code": "invalid_access_token", "message": "not recognized"}}
+        return 200, {"targets": [{"id": "dev-1"}]}
+
+    monkeypatch.setattr(mobile_operator, "_maybe_refresh_access_token", fake_refresh)
+    monkeypatch.setattr(mobile_operator, "request_json", fake_request)
+
+    status, body = mobile_operator._request_authed_json("GET", "/api/mobile/targets")
+    assert status == 200
+    assert body == {"targets": [{"id": "dev-1"}]}
+    assert True in refresh_calls
+    assert seen_tokens == [
+        ("GET", "/api/mobile/targets", "mba_stale_token"),
+        ("GET", "/api/mobile/targets", "mba_healed_token"),
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

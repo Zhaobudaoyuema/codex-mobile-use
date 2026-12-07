@@ -48,6 +48,7 @@ class ClientAuthStore:
         self._clients: dict[str, dict[str, Any]] = {}
         self._pairing_codes: dict[str, dict[str, Any]] = {}
         self._pending_requests: dict[str, dict[str, Any]] = {}
+        self._used_refresh_sigs: dict[str, float] = {}
         self._load()
 
     def _load(self) -> None:
@@ -237,19 +238,40 @@ class ClientAuthStore:
         now = int(time.time())
         if abs(now - ts) > 90:
             raise ClientAuthError(401, "timestamp_skew", "refresh timestamp skew exceeds 90s")
+        self._prune(now)
+        sig_norm = sig_hex.strip().lower()
+        replay_key = f"{client_id}:{ts}:{sig_norm}"
+        if replay_key in self._used_refresh_sigs:
+            raise ClientAuthError(401, "refresh_replay", "refresh proof already used")
+
         rec = self._clients.get(client_id)
-        if not rec or not secrets.compare_digest(rec.get("refresh_token", ""), refresh_token):
+        if not rec:
             raise ClientAuthError(401, "invalid_refresh_token", "refresh token invalid or revoked")
         self._check_client_active(rec, now)
 
+        stored_rtok = rec.get("refresh_token", "")
+        rehydrating = not stored_rtok
+        if rehydrating:
+            # Self-healing recovery from phone-synced authoritative pubkey directory:
+            # requires valid client-held mbr_ token + Ed25519 signature verified against phone pubkey.
+            if not refresh_token.startswith("mbr_") or len(refresh_token) < 16:
+                raise ClientAuthError(401, "invalid_refresh_token", "refresh token invalid or revoked")
+        elif not secrets.compare_digest(stored_rtok, refresh_token):
+            raise ClientAuthError(401, "invalid_refresh_token", "refresh token invalid or revoked")
+
         try:
             pub_bytes = bytes.fromhex(rec["pubkey"])
-            sig_bytes = bytes.fromhex(sig_hex.strip())
+            sig_bytes = bytes.fromhex(sig_norm)
         except ValueError as exc:
             raise ClientAuthError(401, "invalid_signature", "invalid refresh proof hex") from exc
         msg = f"refresh|{client_id}|{ts}|{refresh_token}".encode("utf-8")
         if not ed25519_verify(pub_bytes, msg, sig_bytes):
             raise ClientAuthError(401, "invalid_signature", "Ed25519 refresh proof verification failed")
+
+        self._used_refresh_sigs[replay_key] = float(now)
+        if rehydrating:
+            rec["refresh_token"] = refresh_token
+            rec.pop("synced_from_phone", None)
 
         new_access = f"mba_{secrets.token_urlsafe(32)}"
         new_exp = now + ACCESS_TTL_SEC
@@ -265,7 +287,129 @@ class ClientAuthStore:
             "access_token": new_access,
             "access_expires_at": new_exp,
             "trusted": bool(rec.get("trusted", False)),
+            "rehydrated": rehydrating,
         }
+
+    def sync_phone_directory(self, target_id: str, clients: list[dict[str, Any]]) -> dict[str, int]:
+        """Reconcile Relay client records from the phone's authoritative pubkey directory.
+
+        Phone is the root of trust: syncing public keys allows computers whose Relay state was lost
+        (e.g. after server restart/migration) to self-heal via Ed25519 proof without re-pairing,
+        while preserving instant revocation and trust state from the phone.
+        """
+        if not target_id or not isinstance(clients, list):
+            return {"restored": 0, "updated": 0, "revoked": 0}
+        now = int(time.time())
+        seen_ids: set[str] = set()
+        restored = 0
+        updated = 0
+        revoked_count = 0
+        changed = False
+
+        for item in clients:
+            if not isinstance(item, dict):
+                continue
+            client_id = str(item.get("clientId") or item.get("client_id") or "").strip()[:64]
+            pub = str(item.get("pubkeyHex") or item.get("pubkey") or "").strip().lower()
+            if not client_id or len(pub) != 64:
+                continue
+            try:
+                bytes.fromhex(pub)
+            except ValueError:
+                continue
+            seen_ids.add(client_id)
+
+            raw_created = item.get("createdAtMs")
+            if raw_created is not None:
+                created_sec = int(raw_created) // 1000
+            else:
+                created_sec = int(item.get("created_at") or now)
+            raw_last_active = item.get("lastActiveAtMs")
+            if raw_last_active is not None:
+                last_active_sec = int(raw_last_active) // 1000
+            else:
+                last_active_sec = int(item.get("last_active_at") or created_sec)
+            trusted = bool(item.get("trusted", False))
+            revoked = bool(item.get("revoked", False))
+
+            existing = self._clients.get(client_id)
+            if existing is not None:
+                if existing.get("target_id") != target_id:
+                    continue
+                rec_changed = False
+                if bool(existing.get("trusted", False)) != trusted:
+                    existing["trusted"] = trusted
+                    rec_changed = True
+                if revoked and not existing.get("revoked"):
+                    existing["revoked"] = True
+                    existing["access_token"] = ""
+                    existing["refresh_token"] = ""
+                    revoked_count += 1
+                    rec_changed = True
+                elif existing.get("pubkey") != pub:
+                    existing["pubkey"] = pub
+                    existing["access_token"] = ""
+                    existing["refresh_token"] = ""
+                    rec_changed = True
+                if last_active_sec > int(existing.get("last_active_at", 0)):
+                    existing["last_active_at"] = last_active_sec
+                    rec_changed = True
+                for src_k, dst_k, limit in (
+                    ("name", "name", 64),
+                    ("slot", "slot", 32),
+                    ("hostname", "hostname", 64),
+                    ("os", "os", 64),
+                    ("username", "username", 64),
+                    ("machineFingerprint", "machine_fingerprint", 32),
+                ):
+                    val = str(item.get(src_k) or "").strip()[:limit]
+                    if val and existing.get(dst_k) != val:
+                        existing[dst_k] = val
+                        rec_changed = True
+                if rec_changed:
+                    updated += 1
+                    changed = True
+            else:
+                if revoked:
+                    continue
+                self._clients[client_id] = {
+                    "client_id": client_id,
+                    "target_id": target_id,
+                    "name": str(item.get("name") or client_id).strip()[:64] or client_id,
+                    "slot": str(item.get("slot") or "default").strip()[:32] or "default",
+                    "pubkey": pub,
+                    "hostname": str(item.get("hostname") or "").strip()[:64],
+                    "os": str(item.get("os") or "").strip()[:64],
+                    "username": str(item.get("username") or "").strip()[:64],
+                    "machine_fingerprint": str(item.get("machineFingerprint") or "").strip()[:32],
+                    "registered_ip": str(item.get("registeredIp") or "").strip()[:64],
+                    "last_ip": str(item.get("lastIp") or item.get("registeredIp") or "").strip()[:64],
+                    "created_at": created_sec,
+                    "last_active_at": last_active_sec,
+                    "trusted": trusted,
+                    "revoked": False,
+                    "access_token": "",
+                    "access_expires_at": 0,
+                    "refresh_token": "",
+                    "synced_from_phone": True,
+                }
+                restored += 1
+                changed = True
+
+        # Revoke any stale records for this phone that were deleted from the phone's directory
+        for cid, rec in list(self._clients.items()):
+            if rec.get("target_id") != target_id or cid in seen_ids or rec.get("revoked"):
+                continue
+            if now - int(rec.get("created_at", 0)) > 60:
+                rec["revoked"] = True
+                rec["access_token"] = ""
+                rec["refresh_token"] = ""
+                revoked_count += 1
+                changed = True
+
+        if changed:
+            self._save()
+        return {"restored": restored, "updated": updated, "revoked": revoked_count}
 
     def revoke_client(self, target_id: str, client_id: str) -> bool:
         rec = self._clients.get(client_id)
@@ -299,3 +443,5 @@ class ClientAuthStore:
             self._pairing_codes.pop(k, None)
         for k in [k for k, v in self._pending_requests.items() if now > v.get("expires_at", 0)]:
             self._pending_requests.pop(k, None)
+        for k in [k for k, ts in self._used_refresh_sigs.items() if now - ts > 180]:
+            self._used_refresh_sigs.pop(k, None)

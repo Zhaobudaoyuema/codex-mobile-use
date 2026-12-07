@@ -273,20 +273,24 @@ def operator_client_id():
 
 
 def _maybe_refresh_access_token(force=False):
-    """Silently rotate 24h access token using refresh token + Ed25519 proof before expiry."""
+    """Silently rotate 24h access token using refresh token + Ed25519 proof before expiry.
+
+    If Relay state was rebuilt from the phone's authoritative pubkey directory,
+    proving possession of the Ed25519 private key self-heals the session without re-pairing.
+    """
     if os.environ.get("MOBILE_USE_OPERATOR_TOKEN"):
         return False
     cid = USER_CONFIG.get("MOBILE_USE_CLIENT_ID")
-    rtok = USER_CONFIG.get("MOBILE_USE_REFRESH_TOKEN")
     priv = USER_CONFIG.get("MOBILE_USE_OPERATOR_PRIVATE_KEY")
-    if not (cid and rtok and priv):
+    if not (cid and priv):
         return False
+    rtok = USER_CONFIG.get("MOBILE_USE_REFRESH_TOKEN") or f"mbr_{uuid.uuid4().hex}{uuid.uuid4().hex[:16]}"
     try:
         exp = int(USER_CONFIG.get("MOBILE_USE_ACCESS_EXPIRES_AT") or "0")
     except ValueError:
         exp = 0
     now = int(time.time())
-    if not force and exp > now + 600:
+    if not force and exp > now + 600 and USER_CONFIG.get("MOBILE_USE_OPERATOR_TOKEN"):
         return False
     try:
         ts, sig_hex = _sign_refresh_proof(cid, rtok, priv, now_sec=now)
@@ -299,12 +303,26 @@ def _maybe_refresh_access_token(force=False):
         if status == 200 and isinstance(body, dict) and body.get("access_token"):
             _save_user_config({
                 "MOBILE_USE_OPERATOR_TOKEN": body["access_token"],
+                "MOBILE_USE_REFRESH_TOKEN": rtok,
                 "MOBILE_USE_ACCESS_EXPIRES_AT": body.get("access_expires_at", now + 86400),
             })
             return True
     except Exception:
         pass
     return False
+
+
+_REFRESHABLE_AUTH_CODES = {"access_token_expired", "invalid_access_token"}
+
+
+def _request_authed_json(method, path, body=None, timeout=30):
+    status, resp_body = request_json(method, path, body=body, timeout=timeout, token=operator_token())
+    if status == 401 and isinstance(resp_body, dict):
+        detail = resp_body.get("detail")
+        code = detail.get("code") if isinstance(detail, dict) else detail
+        if code in _REFRESHABLE_AUTH_CODES and _maybe_refresh_access_token(force=True):
+            status, resp_body = request_json(method, path, body=body, timeout=timeout, token=operator_token())
+    return status, resp_body
 
 
 def auth_login(args):
@@ -430,9 +448,10 @@ def sync_skill_files(force=False, timeout=8):
         if now - int(st.get("lastCheckedAt", 0)) < _AUTO_SYNC_INTERVAL_SEC:
             return {"status": "skipped", "reason": "recent"}
 
-    code, manifest = request_json("GET", "/api/mobile/skill/manifest", timeout=timeout, token=tok)
+    code, manifest = _request_authed_json("GET", "/api/mobile/skill/manifest", timeout=timeout)
     if code != 200 or not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         return {"status": "error", "httpStatus": code}
+    tok = operator_token()
 
     skill_dir = Path(__file__).resolve().parent
     updated = []
@@ -474,7 +493,7 @@ def list_devices(args):
         sync_skill_files(force=False, timeout=4)
     except Exception:
         pass
-    status, body = request_json("GET", "/api/mobile/targets", token=operator_token())
+    status, body = _request_authed_json("GET", "/api/mobile/targets")
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
@@ -484,7 +503,7 @@ def device_status(args):
         sync_skill_files(force=False, timeout=4)
     except Exception:
         pass
-    status, body = request_json("GET", f"/api/mobile/targets/{quote(args.target_id)}", token=operator_token())
+    status, body = _request_authed_json("GET", f"/api/mobile/targets/{quote(args.target_id)}")
     print_json({"status": status, "body": body})
     return 0 if status == 200 else 1
 
@@ -532,25 +551,12 @@ def _dispatch_raw(target_id, action, timeout=20):
     priv_key = operator_private_key()
     cid = operator_client_id()
     signed = _sign_action(target_id, action, priv_key, client_id=cid) if priv_key else action
-    status, body = request_json(
+    return _request_authed_json(
         "POST",
         "/api/mobile/dispatch",
         {"target_id": target_id, "action": signed},
         timeout=timeout,
-        token=operator_token(),
     )
-    if status == 401 and isinstance(body, dict):
-        detail = body.get("detail")
-        code = detail.get("code") if isinstance(detail, dict) else detail
-        if code == "access_token_expired" and _maybe_refresh_access_token(force=True):
-            status, body = request_json(
-                "POST",
-                "/api/mobile/dispatch",
-                {"target_id": target_id, "action": signed},
-                timeout=timeout,
-                token=operator_token(),
-            )
-    return status, body
 
 
 def _save_vision_fallback_screenshot(args, body):

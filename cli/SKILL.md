@@ -53,7 +53,7 @@ python3 <skill目录>/mobile_operator.py --slot <槽位> auth-login --code <1小
 3. `observe <device_id> --no-screenshot --compact` 会自动开启手机端节点树剪枝（`pruned=true`），并附带已预计算中心点的 `elements` 列表、`snapshotId` 与结构指纹 `uiHash`；若遇到微信小程序/Flutter/自绘页等节点树稀疏页面，设备会自动回退截取视觉图并保存到 `screenshotPath`（`visionFallback=true`），直接读图定位即可。找页面下方元素直接用 `scroll-to <device_id> --match-text '关键词'`，等慢页面加载用 `wait-for <device_id> --match-text '关键词'`；需要高清局部细节时用 `observe <device_id> --crop x1,y1,x2,y2` 或 `--som /tmp/som.jpg`。
 4. **键盘增强**：搜索和填表直接用 `input <device_id> "关键词" --clear --submit --observe --snapshot-id <snap>`（一步清空、输入、回车提交并带回新页面）；独立按键用 `key <device_id> enter|delete|tab|escape`。
 4. **状态核验与死循环熔断**：每次 `observe` / `batch` / `shortcut-run` 自动返回 `uiHash`、`screenChanged`、`unchangedStreak`。一旦出现 `stagnantWarning`（同一槽位连续 ≥2 次页面无变化），禁止原样重试，必须切换策略（`back`、改用 `observe --som`、换入口或 `handoff-to-main`）。
-5. **Shortcut 宏与 Tips 记忆**：高频固定路径用 `shortcut-save` 沉淀成带 `{{var}}` 占位符的宏，后续用 `shortcut-run` 一键跑完；踩过的 App 坑用 `tip-add <pkg> "<经验>"` 记录，之后操作该 App 时返回结果会自动附带 `appTips`。
+5. **Shortcut 宏自动起草、熔断与 Tips 记忆**：高频固定路径用 `shortcut-save` 沉淀成带 `{{var}}` 占位符的宏；干净完成 ≥3 步并在 `release-display` 收尾时会自动提炼一份参数化草稿（`shortcut-drafts` / `shortcut-accept` / `shortcut-dismiss`）；若某条宏在最近 5 次可评价执行中失败 ≥3 次会自动熔断停用（需手动观察页面或 `shortcut-reset` 恢复）。踩过的 App 坑用 `tip-add <pkg> "<经验>"` 记录，之后操作该 App 时会自动附带 `appTips`。
 6. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
 7. 只执行一个不可逆动作；普通导航可用 `batch` 合并执行。
 8. **征求同意型主屏接管与自动续跑（绝不主动打断主屏、绝不结束对话）**：遇到登录密码、短信验证码、滑块/图形验证、人脸/指纹、扫码或支付时，**必须执行** `handoff-to-main <device_id> --wait --reason "<请用户完成的具体操作>" --compact`（保持当前命令等待，**不要直接结束回复让用户重新发消息**）。手机不会未经允许强抢主屏，而是弹提醒通知与极简悬浮标「⚡ 去验证」；用户方便时点击才会切到真实主屏操作（零 `FLAG_SECURE` 黑屏、原生键盘与短信填充），验证完点「✓ 交还 AI」后命令会自动把原槽位最新页面返回给你，直接接着往下执行，**禁止再次调用 `launch`**。
@@ -91,6 +91,9 @@ python3 <skill目录>/mobile_operator.py batch <device_id> --steps '[...]' --com
 python3 <skill目录>/mobile_operator.py shortcut-save <name> --steps '[...]' --package-name <pkg> --description "<说明>"
 python3 <skill目录>/mobile_operator.py shortcut-run <device_id> <name> --var key=value --compact
 python3 <skill目录>/mobile_operator.py shortcut-list [--package-name <pkg>]
+python3 <skill目录>/mobile_operator.py shortcut-drafts
+python3 <skill目录>/mobile_operator.py shortcut-accept <draft_id> --name <name>
+python3 <skill目录>/mobile_operator.py shortcut-reset <name>
 python3 <skill目录>/mobile_operator.py tip-add <package_name> "<避坑经验>"
 python3 <skill目录>/mobile_operator.py tip-list [package_name]
 python3 <skill目录>/mobile_operator.py tap <device_id> <x> <y> --snapshot-id <snap> --observe
@@ -125,6 +128,7 @@ python3 <skill目录>/mobile_operator.py release-display <device_id>
 | `target_offline` | 停止动作，让用户确认「天上飞」后台保活/电量策略（无限制）并恢复连接 |
 | `target_expired` | 让用户在 App 内重新授权连接 |
 | `not_allowed` | 检查执行器 allowlist；不要假定目标已执行 |
+| `safety_blocked` / `safety_denied` | 触发手机原生「安全护栏」（如不碰名单、系统设置保护，或用户在确认弹窗点拒绝/超时），严禁绕过重试，直接如实汇报给用户 |
 | `flag_secure` | 明确说明安全窗口不支持自动化，必要时 `handoff-to-main` 交由用户处理 |
 | `timeout` / `exec_failed` | 先观察实际页面；对不可逆动作禁止直接重试 |
 

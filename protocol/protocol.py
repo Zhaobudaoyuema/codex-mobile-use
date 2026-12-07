@@ -119,6 +119,8 @@ class ErrorCode:
     UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     DEVICE_LOCKED = "device_locked"
     PAUSED = "paused"
+    SAFETY_BLOCKED = "safety_blocked"
+    SAFETY_DENIED = "safety_denied"
 
 
 _ACTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")

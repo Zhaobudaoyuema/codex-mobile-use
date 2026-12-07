@@ -359,7 +359,54 @@ def test_tap_id_double_tap_and_app_alias(tmp_path, monkeypatch, capsys):
     assert fields["snapshotId"] == "snap-cached-9"
     assert fields["x"] == 333.0
     assert fields["y"] == 444.0
+    assert fields["targetLabel"] == "搜索"
     assert fields["observeAfter"] is True
+
+
+def test_shortcut_auto_draft_and_circuit_breaker(tmp_path, monkeypatch, capsys):
+    import json
+    pb = tmp_path / "playbooks.json"
+    st = tmp_path / "loop_state.json"
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(pb))
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(st))
+
+    ok_resp = lambda *a, **k: (200, {"status": "ok", "result": {"package": "com.sankuai.meituan", "changed": True}})
+    monkeypatch.setattr(mobile_operator, "request_json", ok_resp)
+
+    mobile_operator.dispatch(_parse(["launch", "dev-1", "美团"]))
+    mobile_operator.dispatch(_parse(["tap", "dev-1", "100", "200", "--snapshot-id", "s1"]))
+    mobile_operator.dispatch(_parse(["input", "dev-1", "奶茶", "--snapshot-id", "s2", "--submit"]))
+    mobile_operator.dispatch(_parse(["tap", "dev-1", "300", "400", "--snapshot-id", "s3"]))
+    capsys.readouterr()
+
+    mobile_operator.dispatch(_parse(["release-display", "dev-1"]))
+    rel_out = json.loads(capsys.readouterr().out)["body"]["result"]
+    draft = rel_out.get("draftCreated")
+    assert draft is not None
+    assert draft["stepCount"] == 3
+    assert draft["steps"][1]["text"] == "{{input_1}}"
+
+    assert mobile_operator.shortcut_accept(_parse(["shortcut-accept", draft["draftId"], "--name", "order-tea"])) == 0
+    capsys.readouterr()
+
+    fail_resp = lambda *a, **k: (200, {"status": "error", "error": {"code": "exec_failed", "message": "not found"}})
+    monkeypatch.setattr(mobile_operator, "request_json", fail_resp)
+    for _ in range(3):
+        capsys.readouterr()
+        mobile_operator.dispatch(_parse(["shortcut-run", "dev-1", "order-tea", "--var", "input_1=瑞幸"]))
+    last_out = json.loads(capsys.readouterr().out)["body"]
+    assert last_out["error"].get("shortcutTripped") is True
+
+    try:
+        _build_action(_parse(["shortcut-run", "dev-1", "order-tea", "--var", "input_1=瑞幸"]))
+        assert False, "expected SystemExit for tripped shortcut"
+    except SystemExit as exc:
+        assert "tripped/disabled" in str(exc)
+
+    assert mobile_operator.shortcut_reset(_parse(["shortcut-reset", "order-tea"])) == 0
+    capsys.readouterr()
+    at, _ = _build_action(_parse(["shortcut-run", "dev-1", "order-tea", "--var", "input_1=瑞幸"]))
+    assert at == "ui.batch"
 
 
 def test_handoff_wait_auto_resumes_and_vision_fallback_saves_file(tmp_path, monkeypatch, capsys):

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -467,7 +468,7 @@ class AuthorizedClientsActivity : Activity() {
                 else -> "已失效"
             }
             c.trusted -> "长期信任"
-            else -> "剩 ${ClientAuthPolicy.remainingDays(c, nowMs) ?: 0} 天"
+            else -> ClientAuthPolicy.formatRemaining(c, nowMs) ?: "有效"
         }
         val (pillBg, pillFg) = when {
             isDenied -> colorAccentSoft to colorAccentDark
@@ -540,8 +541,28 @@ class AuthorizedClientsActivity : Activity() {
         }
         card.addView(makeSpecRow("标识指纹", fpSummary, mono = true))
 
-        // 底部操作栏（左右等宽，避免挤压与彩虹色）
-        val row = makeActionRow(topMarginDp = 16f)
+        // 底部操作栏（查看操作记录 + 信任/吊销）
+        val auditCount = svc.auditStore.totalCount(c.clientId)
+        val auditBtn = makeActionButton(
+            if (auditCount > 0) "查看操作记录（$auditCount 条）" else "查看操作记录",
+            colorSurfaceSubtle,
+            colorTextPrimary,
+            heightDp = 38f,
+        ) {
+            startActivity(
+                Intent(this, AuditLogActivity::class.java)
+                    .putExtra(AuditLogActivity.EXTRA_CLIENT_ID, c.clientId)
+                    .putExtra(AuditLogActivity.EXTRA_CLIENT_NAME, c.name),
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38f),
+            ).apply { topMargin = dp(12f) }
+        }
+        card.addView(auditBtn)
+
+        val row = makeActionRow(topMarginDp = 10f)
         if (!c.revoked) {
             row.addView(
                 makeActionButton(

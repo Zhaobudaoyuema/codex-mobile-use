@@ -40,6 +40,18 @@
             android:name=".AuthorizedClientsActivity"
             android:exported="false"
             android:launchMode="singleTop" />
+        <activity
+            android:name=".SafetySettingsActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+        <activity
+            android:name=".AuditLogActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+        <activity
+            android:name=".SelfCheckActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
         <receiver android:name=".wireless.WirelessPairingReceiver" android:exported="false" />
 
         <service

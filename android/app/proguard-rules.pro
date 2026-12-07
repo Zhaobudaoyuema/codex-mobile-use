@@ -13,6 +13,9 @@
 # Android 四大组件与 Manifest 注册类
 -keep class com.tianshangfei.mobileuse.MainActivity { *; }
 -keep class com.tianshangfei.mobileuse.AuthorizedClientsActivity { *; }
+-keep class com.tianshangfei.mobileuse.SafetySettingsActivity { *; }
+-keep class com.tianshangfei.mobileuse.AuditLogActivity { *; }
+-keep class com.tianshangfei.mobileuse.SelfCheckActivity { *; }
 -keep class com.tianshangfei.mobileuse.MobileUseForegroundService { *; }
 -keep class com.tianshangfei.mobileuse.KeepAliveJobService { *; }
 -keep class com.tianshangfei.mobileuse.KeepAliveReceiver { *; }

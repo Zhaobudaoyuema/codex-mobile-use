@@ -4,8 +4,10 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +18,7 @@ import android.widget.Button
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.tianshangfei.mobileuse.core.BrandKeepAlivePolicy
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
 import com.tianshangfei.mobileuse.wireless.WirelessDebugActivity
 
@@ -33,7 +36,7 @@ class MainActivity : Activity() {
     private val refreshRunnable = object : Runnable {
         override fun run() {
             refresh()
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 2000L)
         }
     }
 
@@ -137,7 +140,21 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.row_authorized_clients).setOnClickListener {
             startActivity(Intent(this, AuthorizedClientsActivity::class.java))
         }
+        findViewById<View>(R.id.row_safety_gate).setOnClickListener {
+            startActivity(Intent(this, SafetySettingsActivity::class.java))
+        }
+        findViewById<View>(R.id.row_audit_log).setOnClickListener {
+            startActivity(Intent(this, AuditLogActivity::class.java))
+        }
+        findViewById<Button>(R.id.open_self_check).setOnClickListener {
+            startActivity(Intent(this, SelfCheckActivity::class.java))
+        }
         findViewById<Button>(R.id.open_wireless_debug_settings).setOnClickListener { openWirelessDebug() }
+
+        val brandGuide = BrandKeepAlivePolicy.forDevice(Build.MANUFACTURER, Build.BRAND)
+        findViewById<TextView>(R.id.battery_title_text).text = brandGuide.batteryTitle
+        findViewById<TextView>(R.id.autostart_title_text).text = brandGuide.autostartTitle
+        findViewById<TextView>(R.id.autostart_caption_text).text = brandGuide.autostartCaption
 
         findViewById<Button>(R.id.copy_device_code).setOnClickListener {
             val clipboard = getSystemService(ClipboardManager::class.java)
@@ -148,9 +165,19 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
         findViewById<Button>(R.id.open_app_details).setOnClickListener {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
-            )
+            var opened = false
+            for (vc in brandGuide.autostartIntents) {
+                opened = runCatching {
+                    startActivity(Intent().setComponent(ComponentName(vc.pkg, vc.cls)))
+                    true
+                }.getOrDefault(false)
+                if (opened) break
+            }
+            if (!opened) {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+                )
+            }
         }
         findViewById<Button>(R.id.open_install_settings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
@@ -304,6 +331,21 @@ class MainActivity : Activity() {
         val checkRelayState = findViewById<TextView>(R.id.check_relay_state)
         val checkHelperState = findViewById<TextView>(R.id.check_helper_state)
         val checkClientsState = findViewById<TextView>(R.id.check_clients_state)
+        val checkSafetyState = findViewById<TextView>(R.id.check_safety_state)
+        val checkAuditState = findViewById<TextView>(R.id.check_audit_state)
+
+        val blockedCount = service?.safetyStore?.blockedAppCount() ?: 0
+        val confirmCount = service?.safetyStore?.confirmAppCount() ?: 0
+        checkSafetyState.text = when {
+            confirmCount > 0 -> "$blockedCount 不碰 · $confirmCount 确认 ›"
+            blockedCount > 0 -> "$blockedCount 个不碰 ›"
+            else -> "配置 ›"
+        }
+        checkSafetyState.setTextColor(getColor(if (blockedCount > 0) R.color.status_ok else R.color.text_secondary))
+
+        val auditCount = service?.auditStore?.totalCount() ?: 0
+        checkAuditState.text = if (auditCount > 0) "$auditCount 条记录 ›" else "暂无记录 ›"
+        checkAuditState.setTextColor(getColor(R.color.text_secondary))
 
         val clientsStore = service?.clientsStore
         val pendingAuthCount = clientsStore?.listPendingRequests()?.size ?: 0

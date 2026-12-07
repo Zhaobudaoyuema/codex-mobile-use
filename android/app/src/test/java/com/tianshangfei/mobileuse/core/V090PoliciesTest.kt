@@ -147,4 +147,58 @@ class V090PoliciesTest {
         assertEquals("Binder:999 (1)", parsed?.first)
         assertEquals(155L, parsed?.second)
     }
+
+    @Test
+    fun safetyGateBlocksProtectedAppsAndTriggersSensitiveConfirm() {
+        // Default financial app blocked
+        val alipay = SafetyGatePolicy.evaluate("com.eg.android.AlipayGphone", ActionType.APP_LAUNCH)
+        assertTrue(alipay is SafetyGatePolicy.Decision.Block)
+
+        // Self and system settings blocked
+        assertTrue(SafetyGatePolicy.evaluate(SafetyGatePolicy.SELF_PACKAGE, ActionType.UI_TAP) is SafetyGatePolicy.Decision.Block)
+        assertTrue(SafetyGatePolicy.evaluate("com.android.settings", ActionType.UI_TAP) is SafetyGatePolicy.Decision.Block)
+
+        // Normal app allowed for normal tap, requires confirm for payment keyword
+        assertTrue(SafetyGatePolicy.evaluate("com.sankuai.meituan", ActionType.UI_TAP, "外卖") is SafetyGatePolicy.Decision.Allow)
+        val pay = SafetyGatePolicy.evaluate("com.sankuai.meituan", ActionType.UI_TAP, "立即支付 (500, 1800)")
+        assertTrue(pay is SafetyGatePolicy.Decision.RequireConfirm)
+
+        // Custom CONFIRM_EVERY app prompts unless sessionAllowed
+        val custom = mapOf("com.tencent.mm" to SafetyGatePolicy.AppRule.CONFIRM_EVERY)
+        assertTrue(
+            SafetyGatePolicy.evaluate("com.tencent.mm", ActionType.UI_TAP, "发送", customRules = custom, sessionAllowed = false)
+                is SafetyGatePolicy.Decision.RequireConfirm,
+        )
+        assertTrue(
+            SafetyGatePolicy.evaluate("com.tencent.mm", ActionType.UI_TAP, "发送", customRules = custom, sessionAllowed = true)
+                is SafetyGatePolicy.Decision.Allow,
+        )
+    }
+
+    @Test
+    fun auditLogPrunesByAgeAndCountAndBrandKeepAliveDetectsVendors() {
+        val now = 10_000_000_000L
+        val entries = listOf(
+            AuditLogPolicy.Entry(now - AuditLogPolicy.MAX_AGE_MS - 1000L, "c1", "Mac", "default", "ui.tap", "com.a", "old", "ok"),
+            AuditLogPolicy.Entry(now - 2000L, "c1", "Mac", "default", "ui.input", "com.a", "明文输入", "ok"),
+            AuditLogPolicy.Entry(now - 1000L, "c1", "Mac", "default", "ui.tap", "com.a", "提交", "ok"),
+        )
+        val pruned = AuditLogPolicy.prune(entries, now, maxEntries = 2)
+        assertEquals(2, pruned.size)
+        assertEquals("明文输入", pruned[0].detail)
+        val roundtrip = AuditLogPolicy.Entry.fromJsonLine(pruned[0].toJsonLine())
+        assertEquals("明文输入", roundtrip?.detail)
+
+        assertEquals("xiaomi", BrandKeepAlivePolicy.forDevice("Xiaomi", "Redmi").brandKey)
+        assertEquals("oppo", BrandKeepAlivePolicy.forDevice("OnePlus", "OnePlus").brandKey)
+        assertEquals("vivo", BrandKeepAlivePolicy.forDevice("vivo", "iQOO").brandKey)
+        assertEquals("huawei", BrandKeepAlivePolicy.forDevice("HUAWEI", "HONOR").brandKey)
+        assertEquals("generic", BrandKeepAlivePolicy.forDevice("Google", "Pixel").brandKey)
+
+        val rec = ClientAuthPolicy.ClientRecord(
+            clientId = "c1", name = "Cloud", slot = "cloud", pubkeyHex = "a".repeat(64),
+            createdAtMs = now, lastActiveAtMs = now - 3600_000L, trusted = false, revoked = false,
+        )
+        assertEquals("剩 6天23时", ClientAuthPolicy.formatRemaining(rec, now))
+    }
 }

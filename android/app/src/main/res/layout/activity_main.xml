@@ -222,6 +222,64 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
             </LinearLayout>
+
+            <View style="@style/Divider" />
+
+            <LinearLayout
+                android:id="@+id/row_safety_gate"
+                android:layout_width="match_parent"
+                android:layout_height="54dp"
+                android:background="?android:attr/selectableItemBackground"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="安全护栏"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14.5sp" />
+
+                <TextView
+                    android:id="@+id/check_safety_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="配置 ›"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <View style="@style/Divider" />
+
+            <LinearLayout
+                android:id="@+id/row_audit_log"
+                android:layout_width="match_parent"
+                android:layout_height="54dp"
+                android:background="?android:attr/selectableItemBackground"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="操作记录"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14.5sp" />
+
+                <TextView
+                    android:id="@+id/check_audit_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="查看 ›"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- 折叠区 1：功能开关（默认已全开，收起避免干扰主流程） -->
@@ -364,6 +422,41 @@
                         style="@style/StepTitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:text="一键环境自检" />
+
+                    <TextView
+                        style="@style/StepCaption"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="逐项检测云端、无线调试、虚拟屏与本机保活" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/open_self_check"
+                    style="@style/TextButton"
+                    android:layout_width="76dp"
+                    android:layout_height="44dp"
+                    android:text="开始" />
+            </LinearLayout>
+
+            <View style="@style/Divider" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/StepTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
                         android:text="@string/action_open_wireless_settings" />
 
                     <TextView
@@ -396,6 +489,7 @@
                     android:orientation="vertical">
 
                     <TextView
+                        android:id="@+id/battery_title_text"
                         style="@style/StepTitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -432,12 +526,14 @@
                     android:orientation="vertical">
 
                     <TextView
+                        android:id="@+id/autostart_title_text"
                         style="@style/StepTitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/autostart_title" />
 
                     <TextView
+                        android:id="@+id/autostart_caption_text"
                         style="@style/StepCaption"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

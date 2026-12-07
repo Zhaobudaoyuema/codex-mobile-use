@@ -507,8 +507,15 @@ def dispatch(args):
     body = _save_vision_fallback_screenshot(args, body)
     if args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
         body = _apply_loop_guard(args, body)
-    elif args.command_name == "release-display" and status == 200:
+    if args.command_name == "shortcut-run":
+        body = _record_shortcut_outcome(args.name, status, body)
+    else:
+        _record_session_trace(args, action_type, action_fields, status, body)
+    if args.command_name == "release-display" and status == 200:
         _reset_loop_state(args.target_id, _resolve_slot(args))
+        draft = _finalize_trace_draft(args.target_id, _resolve_slot(args))
+        if draft and isinstance(body, dict) and isinstance(body.get("result"), dict):
+            body["result"]["draftCreated"] = draft
     if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
         body = _attach_app_tips(args, body)
     if (args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False)) and (getattr(args, "compact", False) or getattr(args, "match", None)):
@@ -816,11 +823,15 @@ def _save_json_file(path, data):
 
 
 def _load_playbooks():
-    data = _load_json_file(_playbooks_file(), {"shortcuts": {}, "tips": {}})
+    data = _load_json_file(_playbooks_file(), {"shortcuts": {}, "tips": {}, "drafts": {}, "traces": {}})
     if not isinstance(data.get("shortcuts"), dict):
         data["shortcuts"] = {}
     if not isinstance(data.get("tips"), dict):
         data["tips"] = {}
+    if not isinstance(data.get("drafts"), dict):
+        data["drafts"] = {}
+    if not isinstance(data.get("traces"), dict):
+        data["traces"] = {}
     return data
 
 
@@ -986,11 +997,224 @@ def shortcut_save(args):
     return 0
 
 
+_TRANSIENT_NON_SHORTCUT_ERRORS = {
+    "target_offline", "timeout", "paused", "device_locked", "safety_denied", "safety_blocked",
+    "helper_unavailable", "background_unavailable",
+}
+_DRAFT_MAX_ITEMS = 20
+_DRAFT_TTL_SEC = 30 * 24 * 3600
+
+
+def _record_shortcut_outcome(name, http_status, body):
+    """Track last 5 evaluable runs per shortcut; auto-trip circuit breaker on >=3/5 failures."""
+    if http_status != 200 or not isinstance(body, dict):
+        return body
+    status = body.get("status")
+    err_code = (body.get("error") or {}).get("code") if isinstance(body.get("error"), dict) else ""
+    if status != "ok" and err_code in _TRANSIENT_NON_SHORTCUT_ERRORS:
+        return body
+    outcome = "ok" if status == "ok" else "fail"
+    data = _load_playbooks()
+    entry = data["shortcuts"].get(name)
+    if not isinstance(entry, dict):
+        return body
+    recent = list(entry.get("recentOutcomes") or [])
+    recent.append(outcome)
+    recent = recent[-5:]
+    entry["recentOutcomes"] = recent
+    entry["lastRunAt"] = int(time.time())
+    fails = recent.count("fail")
+    if len(recent) >= 3 and fails >= 3:
+        entry["disabled"] = True
+        entry["disabledReason"] = "auto_disabled_3_of_5_failures"
+        if isinstance(body.get("result"), dict):
+            body["result"]["shortcutTripped"] = True
+            body["result"]["shortcutWarning"] = (
+                f"快捷宏「{name}」近 {len(recent)} 次失败 {fails} 次，已自动熔断停用；"
+                "请手动观察更新后的页面结构，或执行 shortcut-reset 恢复。"
+            )
+        elif isinstance(body.get("error"), dict):
+            body["error"]["shortcutTripped"] = True
+    try:
+        _save_playbooks(data)
+    except OSError:
+        pass
+    return body
+
+
+def _record_session_trace(args, action_type, action_fields, http_status, body):
+    """Capture abstract UI steps per (target_id, slot) to auto-draft reusable shortcuts on clean completion."""
+    slot_key = f"{args.target_id}:{_resolve_slot(args)}"
+    if args.command_name == "handoff-to-main":
+        data = _load_playbooks()
+        tr = data["traces"].setdefault(slot_key, {"steps": [], "package": "", "skipDraft": False, "inputIdx": 0})
+        tr["skipDraft"] = True
+        try:
+            _save_playbooks(data)
+        except OSError:
+            pass
+        return
+    if http_status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
+        return
+    if args.command_name not in {"launch", "tap", "tap-id", "double-tap", "swipe", "input", "key", "back", "scroll-to", "wait-for"}:
+        return
+    data = _load_playbooks()
+    tr = data["traces"].setdefault(slot_key, {"steps": [], "package": "", "skipDraft": False, "inputIdx": 0})
+    result = body.get("result") if isinstance(body.get("result"), dict) else {}
+    pkg = result.get("package") or result.get("packageName") or action_fields.get("packageName") or tr.get("package") or ""
+    if pkg:
+        tr["package"] = pkg
+    if args.command_name == "launch":
+        tr["steps"] = []
+        tr["skipDraft"] = False
+        tr["inputIdx"] = 0
+        tr["updatedAt"] = int(time.time())
+        try:
+            _save_playbooks(data)
+        except OSError:
+            pass
+        return
+    if len(tr.get("steps", [])) >= 8:
+        return
+    step = None
+    if action_type in {"ui.tap", "ui.double_tap"}:
+        step = {"type": action_type, "x": action_fields["x"], "y": action_fields["y"]}
+        if action_fields.get("targetLabel"):
+            step["targetLabel"] = action_fields["targetLabel"]
+    elif action_type == "ui.swipe":
+        step = {
+            "type": "ui.swipe",
+            "startX": action_fields["startX"], "startY": action_fields["startY"],
+            "endX": action_fields["endX"], "endY": action_fields["endY"],
+            "durationMs": action_fields.get("durationMs", 300),
+        }
+    elif action_type == "ui.input":
+        idx = int(tr.get("inputIdx", 0)) + 1
+        tr["inputIdx"] = idx
+        step = {"type": "ui.input", "text": f"{{{{input_{idx}}}}}"}
+        if action_fields.get("clear"):
+            step["clear"] = True
+        if action_fields.get("submit"):
+            step["submit"] = True
+    elif action_type == "ui.key":
+        step = {"type": "ui.key"}
+        if "key" in action_fields:
+            step["key"] = action_fields["key"]
+        elif "keyCode" in action_fields:
+            step["keyCode"] = action_fields["keyCode"]
+    elif action_type == "ui.back":
+        step = {"type": "ui.back"}
+    elif action_type in {"ui.wait_for", "ui.scroll_to"}:
+        step = {"type": action_type}
+        for k in ("matchText", "matchDesc", "matchViewId", "direction", "maxSwipes"):
+            if k in action_fields:
+                step[k] = action_fields[k]
+    if step is not None:
+        tr.setdefault("steps", []).append(step)
+        tr["updatedAt"] = int(time.time())
+        try:
+            _save_playbooks(data)
+        except OSError:
+            pass
+
+
+def _finalize_trace_draft(target_id, slot):
+    """Promote a clean >=3-step trace into a pending draft shortcut on release-display."""
+    slot_key = f"{target_id}:{slot}"
+    data = _load_playbooks()
+    tr = data["traces"].pop(slot_key, None)
+    now = int(time.time())
+    # Prune expired drafts
+    for did in list(data["drafts"].keys()):
+        if now - int(data["drafts"][did].get("createdAt", now)) > _DRAFT_TTL_SEC:
+            data["drafts"].pop(did, None)
+    draft = None
+    if isinstance(tr, dict) and not tr.get("skipDraft") and len(tr.get("steps") or []) >= 3:
+        draft_id = f"draft-{uuid.uuid4().hex[:8]}"
+        draft = {
+            "draftId": draft_id,
+            "package": tr.get("package", ""),
+            "steps": tr["steps"][:8],
+            "stepCount": len(tr["steps"][:8]),
+            "createdAt": now,
+        }
+        data["drafts"][draft_id] = draft
+        # Cap total drafts at _DRAFT_MAX_ITEMS
+        if len(data["drafts"]) > _DRAFT_MAX_ITEMS:
+            oldest = sorted(data["drafts"].items(), key=lambda kv: kv[1].get("createdAt", 0))
+            for old_id, _ in oldest[: len(data["drafts"]) - _DRAFT_MAX_ITEMS]:
+                data["drafts"].pop(old_id, None)
+    try:
+        _save_playbooks(data)
+    except OSError:
+        pass
+    return draft
+
+
 def shortcut_list(args):
     shortcuts = _load_playbooks().get("shortcuts", {})
     if args.package_name:
         shortcuts = {k: v for k, v in shortcuts.items() if v.get("package") == args.package_name}
-    print_json({"status": "ok", "shortcuts": shortcuts})
+    enriched = {}
+    for name, entry in shortcuts.items():
+        item = dict(entry)
+        item["status"] = "tripped" if entry.get("disabled") else "active"
+        enriched[name] = item
+    print_json({"status": "ok", "shortcuts": enriched})
+    return 0
+
+
+def shortcut_drafts(args):
+    drafts = _load_playbooks().get("drafts", {})
+    print_json({"status": "ok", "drafts": drafts})
+    return 0
+
+
+def shortcut_accept(args):
+    data = _load_playbooks()
+    draft = data["drafts"].pop(args.draft_id, None)
+    if not draft:
+        print_json({"status": "error", "detail": f"draft not found: {args.draft_id}"})
+        return 1
+    entry = {
+        "steps": draft["steps"],
+        "updatedAt": int(time.time()),
+        "recentOutcomes": [],
+        "disabled": False,
+    }
+    if draft.get("package"):
+        entry["package"] = draft["package"]
+    if args.description:
+        entry["description"] = args.description
+    data["shortcuts"][args.name] = entry
+    _save_playbooks(data)
+    print_json({"status": "ok", "accepted": args.draft_id, "name": args.name, "shortcut": entry})
+    return 0
+
+
+def shortcut_dismiss(args):
+    data = _load_playbooks()
+    removed = data["drafts"].pop(args.draft_id, None)
+    if removed is None:
+        print_json({"status": "error", "detail": f"draft not found: {args.draft_id}"})
+        return 1
+    _save_playbooks(data)
+    print_json({"status": "ok", "dismissed": args.draft_id})
+    return 0
+
+
+def shortcut_reset(args):
+    data = _load_playbooks()
+    entry = data["shortcuts"].get(args.name)
+    if not entry:
+        print_json({"status": "error", "detail": f"shortcut not found: {args.name}"})
+        return 1
+    entry["disabled"] = False
+    entry.pop("disabledReason", None)
+    entry["recentOutcomes"] = []
+    entry["updatedAt"] = int(time.time())
+    _save_playbooks(data)
+    print_json({"status": "ok", "reset": args.name, "shortcut": entry})
     return 0
 
 
@@ -1140,12 +1364,15 @@ def _build_action_fields(args):
         snap = args.snapshot_id or slot_state.get("lastSnapshotId")
         if not snap:
             raise SystemExit("no cached snapshotId; pass --snapshot-id or run observe first")
-        return "ui.tap", {
+        fields = {
             "timeout": args.timeout,
             "snapshotId": snap,
             "x": float(el["x"]),
             "y": float(el["y"]),
         }
+        if el.get("label"):
+            fields["targetLabel"] = str(el["label"])
+        return "ui.tap", fields
     if args.command_name == "double-tap":
         return "ui.double_tap", {
             "timeout": args.timeout,
@@ -1231,6 +1458,11 @@ def _build_action_fields(args):
         entry = shortcuts.get(args.name)
         if not entry:
             raise SystemExit(f"shortcut not found: {args.name}")
+        if entry.get("disabled"):
+            reason = entry.get("disabledReason") or "auto_disabled"
+            raise SystemExit(
+                f"shortcut '{args.name}' is tripped/disabled ({reason}); inspect UI manually or run 'shortcut-reset {args.name}'"
+            )
         try:
             variables = _parse_kv_vars(args.var)
             steps = _substitute_vars(entry["steps"], variables)
@@ -1481,6 +1713,18 @@ def build_parser():
     sc_del = sub.add_parser("shortcut-delete", help="delete a saved shortcut macro")
     sc_del.add_argument("name")
 
+    sub.add_parser("shortcut-drafts", help="list auto-drafted shortcut candidates from recent >=3-step tasks")
+    sc_acc = sub.add_parser("shortcut-accept", help="promote an auto-drafted shortcut into active shortcuts")
+    sc_acc.add_argument("draft_id")
+    sc_acc.add_argument("--name", required=True, help="active shortcut name to save under")
+    sc_acc.add_argument("--description", default=None)
+
+    sc_dis = sub.add_parser("shortcut-dismiss", help="discard a pending auto-drafted shortcut")
+    sc_dis.add_argument("draft_id")
+
+    sc_rst = sub.add_parser("shortcut-reset", help="re-enable an auto-tripped shortcut and clear failure history")
+    sc_rst.add_argument("name")
+
     sc_run = sub.add_parser("shortcut-run", help="run a saved shortcut macro on the background virtual display")
     sc_run.add_argument("target_id")
     sc_run.add_argument("name")
@@ -1527,6 +1771,14 @@ def main():
         return shortcut_list(args)
     if args.command_name == "shortcut-delete":
         return shortcut_delete(args)
+    if args.command_name == "shortcut-drafts":
+        return shortcut_drafts(args)
+    if args.command_name == "shortcut-accept":
+        return shortcut_accept(args)
+    if args.command_name == "shortcut-dismiss":
+        return shortcut_dismiss(args)
+    if args.command_name == "shortcut-reset":
+        return shortcut_reset(args)
     if args.command_name == "tip-add":
         return tip_add(args)
     if args.command_name == "tip-list":

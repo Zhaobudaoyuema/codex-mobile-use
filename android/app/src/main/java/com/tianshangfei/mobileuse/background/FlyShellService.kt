@@ -17,6 +17,7 @@ import android.hardware.display.VirtualDisplay
 import android.os.Binder
 import android.os.Build
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.view.Display
@@ -741,6 +742,70 @@ class FlyShellService(
         val rectMethod = compat.javaClass.methods.firstOrNull { it.name == "getTopActivityLetterboxBounds" }
         rectMethod?.invoke(compat) as? Rect
     }.getOrNull()
+
+    override fun installApkFromFd(apkFd: ParcelFileDescriptor?, apkSize: Long): String {
+        if (apkFd == null || apkSize <= 0L || apkSize > 100L * 1024L * 1024L) {
+            runCatching { apkFd?.close() }
+            return "err:invalid_apk_fd"
+        }
+        return try {
+            val process = ProcessBuilder("pm", "install", "-r", "-S", apkSize.toString())
+                .redirectErrorStream(true)
+                .start()
+            val outBuf = StringBuilder()
+            val outReader = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader().use { br ->
+                        val chunk = CharArray(1024)
+                        while (outBuf.length < 4096) {
+                            val n = br.read(chunk)
+                            if (n <= 0) break
+                            outBuf.append(chunk, 0, n)
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            ParcelFileDescriptor.AutoCloseInputStream(apkFd).use { input ->
+                process.outputStream.use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            val finished = process.waitFor(45L, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return "err:install_timeout"
+            }
+            outReader.join(1000L)
+            val text = outBuf.toString().trim()
+            if (process.exitValue() == 0 && text.contains("Success", ignoreCase = true)) {
+                // 安装成功后 App 进程会被系统重启；由存活于 uid 2000 的 Helper 自动拉起新版服务与首页。
+                Thread {
+                    SystemClock.sleep(900L)
+                    runCommandSuccess(
+                        "am", "start-foreground-service",
+                        "-n", "com.tianshangfei.mobileuse/.MobileUseForegroundService",
+                    )
+                    runCommandSuccess(
+                        "am", "start",
+                        "-n", "com.tianshangfei.mobileuse/.MainActivity",
+                    )
+                }.apply { isDaemon = true; start() }
+                "ok"
+            } else {
+                "err:${text.ifBlank { "exit=${process.exitValue()}" }}"
+            }
+        } catch (t: Throwable) {
+            runCatching { apkFd.close() }
+            "err:${t.javaClass.simpleName}:${t.message.orEmpty()}"
+        }
+    }
 
     override fun collectDiagnostics(): String {
         val root = JSONObject()

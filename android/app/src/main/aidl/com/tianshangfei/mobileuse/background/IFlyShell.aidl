@@ -1,5 +1,6 @@
 package com.tianshangfei.mobileuse.background;
 
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 
 /** 仅供已校验 UID 的天上飞进程调用；故意不提供任意 shell 命令。 */
@@ -30,4 +31,5 @@ interface IFlyShell {
     boolean injectTouchEvent(int displayId, int action, float x, float y, long downTime) = 24;
     String packagesOnDisplay(int displayId) = 25;
     String collectDiagnostics() = 26;
+    String installApkFromFd(in ParcelFileDescriptor apkFd, long apkSize) = 27;
 }

@@ -7,7 +7,9 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import com.tianshangfei.mobileuse.background.BackgroundHelperHub
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -138,10 +140,41 @@ class UpdateManager(
                         return status("更新校验失败:${e.message}")
                     }
                     pendingApk = apk
-                    requestInstall(apk)
+                    tryPrivilegedInstallOrFallback(apk, manifest.versionName)
                 }
             }
         })
+    }
+
+    /**
+     * 优先走已就绪的 uid 2000 ADB Helper 执行特权静默覆盖安装（此前已完成 SHA-256 + 同包名 + 同签名严格校验）；
+     * 若 Helper 未连接或系统策略拒绝（如未开 USB 安装），自动无缝回退标准系统安装确认页。
+     */
+    private fun tryPrivilegedInstallOrFallback(apk: File, versionName: String) {
+        val shell = BackgroundHelperHub.get(activity).shellOrNull()
+        if (shell == null) {
+            requestInstall(apk)
+            return
+        }
+        status("正在特权静默安装 $versionName…")
+        Thread {
+            val result = runCatching {
+                val pfd = ParcelFileDescriptor.open(apk, ParcelFileDescriptor.MODE_READ_ONLY)
+                try {
+                    shell.installApkFromFd(pfd, apk.length())
+                } finally {
+                    runCatching { pfd.close() }
+                }
+            }.getOrElse { "err:${it.javaClass.simpleName}" }
+            if (result == "ok") {
+                pendingApk = null
+                status("静默安装完成，正在重启至 $versionName…")
+            } else {
+                // 特权安装不可用时自动降级到系统标准安装确认页
+                status("正在调起系统安装确认…")
+                requestInstall(apk)
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     @Suppress("DEPRECATION")

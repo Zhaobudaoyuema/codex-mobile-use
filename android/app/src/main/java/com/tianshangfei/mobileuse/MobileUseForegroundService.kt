@@ -32,6 +32,7 @@ import com.tianshangfei.mobileuse.background.CaptureResult
 import com.tianshangfei.mobileuse.background.FlyShellService
 import com.tianshangfei.mobileuse.core.ActionType
 import com.tianshangfei.mobileuse.core.ActionValidator
+import com.tianshangfei.mobileuse.core.AuditLogPolicy
 import com.tianshangfei.mobileuse.core.BackgroundPolicy
 import com.tianshangfei.mobileuse.core.DisplayMode
 import com.tianshangfei.mobileuse.core.DisplayOrientationPolicy
@@ -43,6 +44,7 @@ import com.tianshangfei.mobileuse.core.IdempotencyStore
 import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
 import com.tianshangfei.mobileuse.core.MutatingActionHandler
 import com.tianshangfei.mobileuse.core.PackageAllowlist
+import com.tianshangfei.mobileuse.core.SafetyGatePolicy
 import com.tianshangfei.mobileuse.core.SnapshotStore
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
@@ -122,6 +124,11 @@ class MobileUseForegroundService : Service() {
     private lateinit var prefs: SharedPreferences
     lateinit var clientsStore: AuthorizedClientsStore
         private set
+    lateinit var safetyStore: SafetyGateStore
+        private set
+    lateinit var auditStore: AuditLogStore
+        private set
+    private lateinit var safetyConfirm: SafetyConfirmOverlay
     val diagnostics = ThermalDiagnostics()
     private var idleWatchTicks = 0L
     private lateinit var helperHub: BackgroundHelperHub
@@ -182,6 +189,9 @@ class MobileUseForegroundService : Service() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         clientsStore = AuthorizedClientsStore(this)
+        safetyStore = SafetyGateStore(this)
+        auditStore = AuditLogStore(this)
+        safetyConfirm = SafetyConfirmOverlay(this)
         ensureNotificationChannel()
 
         helperHub = BackgroundHelperHub.get(this)
@@ -465,7 +475,37 @@ class MobileUseForegroundService : Service() {
         }
         val target = ExecutionTarget.from(action)
         val type = action.optString("type")
+        val clientId = verified.clientId.orEmpty()
+        val clientName = clientId.takeIf { it.isNotBlank() }?.let { clientsStore.getClient(it)?.name } ?: "未知终端"
         val startedMs = SystemClock.elapsedRealtime()
+        val gateTargetPkg = resolveSafetyTargetPackage(action, type, target.slot)
+        val gateDetail = buildAuditDetail(action, type)
+        val gateResult = checkSafetyGate(
+            action = action,
+            type = type,
+            slot = target.slot,
+            clientId = clientId,
+            clientName = clientName,
+            targetPkg = gateTargetPkg,
+            detailHint = gateDetail,
+        )
+        if (gateResult != null) {
+            val errObj = gateResult.optJSONObject("error")
+            val errCode = errObj?.optString("code", ErrorCode.SAFETY_BLOCKED).orEmpty()
+            val outcome = if (errCode == ErrorCode.SAFETY_DENIED) "safety_denied" else "safety_blocked"
+            recordAuditEntry(
+                clientId = clientId,
+                clientName = clientName,
+                slot = target.slot,
+                type = type,
+                pkg = gateTargetPkg,
+                detail = gateDetail + " | " + (errObj?.optString("message", "").orEmpty()),
+                outcome = outcome,
+                errorCode = errCode,
+                costMs = SystemClock.elapsedRealtime() - startedMs,
+            )
+            return gateResult
+        }
         val result = when (type) {
             ActionType.DEVICE_STATUS -> handleStatus(target.slot)
             ActionType.DEVICE_APPS -> handleApps()
@@ -498,16 +538,155 @@ class MobileUseForegroundService : Service() {
                 }
             }
         }
+        val costMs = SystemClock.elapsedRealtime() - startedMs
         if (type != ActionType.DEVICE_DIAGNOSTICS) {
             diagnostics.actionsExecuted.incrementAndGet()
             if (type == ActionType.UI_OBSERVE) diagnostics.observeCalls.incrementAndGet()
-            val costMs = SystemClock.elapsedRealtime() - startedMs
             if (costMs >= 1500L || type == ActionType.APP_LAUNCH || type == ActionType.DISPLAY_RELEASE) {
                 diagnostics.recordEvent(System.currentTimeMillis(), "action", "$type (${costMs}ms)")
             }
         }
+        if (type != ActionType.DEVICE_STATUS && type != ActionType.DEVICE_DIAGNOSTICS && type != ActionType.DEVICE_APPS) {
+            val statusStr = result.optString("status", "ok")
+            val errCode = result.optJSONObject("error")?.optString("code", "").orEmpty()
+            val afterPkg = gateTargetPkg.ifBlank {
+                result.optJSONObject("result")?.optString("package", "").orEmpty()
+            }.ifBlank {
+                backgroundDisplay.getSlot(target.slot)?.lastPackage.orEmpty()
+            }
+            recordAuditEntry(
+                clientId = clientId,
+                clientName = clientName,
+                slot = target.slot,
+                type = type,
+                pkg = afterPkg,
+                detail = gateDetail,
+                outcome = if (statusStr == "ok") "ok" else "error",
+                errorCode = errCode,
+                costMs = costMs,
+            )
+        }
         idempotency.put(actionId, result)
         return result
+    }
+
+    private fun resolveSafetyTargetPackage(action: JSONObject, type: String, slotKey: String): String {
+        val explicit = action.optString("packageName", "").trim()
+        if (explicit.isNotEmpty()) return explicit
+        val slot = backgroundDisplay.getSlot(slotKey) ?: return ""
+        val live = currentPackageOn(slot.display.displayId)
+        return live?.takeIf { it.isNotBlank() } ?: slot.lastPackage.orEmpty()
+    }
+
+    private fun buildAuditDetail(action: JSONObject, type: String): String = when (type) {
+        ActionType.APP_LAUNCH -> "package=${action.optString("packageName")}"
+        ActionType.APP_OPEN_URL -> "url=${action.optString("url")}"
+        ActionType.UI_TAP, ActionType.UI_DOUBLE_TAP, ActionType.UI_LONG_PRESS -> {
+            val hint = action.optString("targetLabel", "").ifBlank { action.optString("label", "") }
+            val coords = "(${action.optDouble("x", 0.0).toInt()}, ${action.optDouble("y", 0.0).toInt()})"
+            if (hint.isNotBlank()) "$hint $coords" else coords
+        }
+        ActionType.UI_SWIPE -> "(${action.optDouble("startX", 0.0).toInt()},${action.optDouble("startY", 0.0).toInt()})→(${action.optDouble("endX", 0.0).toInt()},${action.optDouble("endY", 0.0).toInt()})"
+        ActionType.UI_INPUT -> "输入：${action.optString("text", "")}"
+        ActionType.UI_KEY -> "key=${action.optString("key", action.optInt("keyCode", 0).toString())}"
+        ActionType.UI_WAIT_FOR, ActionType.UI_SCROLL_TO ->
+            "match=${action.optString("matchText").ifBlank { action.optString("matchDesc") }}"
+        ActionType.UI_BATCH -> {
+            val steps = action.optJSONArray("steps")
+            val count = steps?.length() ?: 0
+            val summary = buildString {
+                if (steps != null) {
+                    for (i in 0 until minOf(count, 4)) {
+                        val s = steps.optJSONObject(i) ?: continue
+                        if (isNotEmpty()) append(" → ")
+                        append(s.optString("type"))
+                        val txt = s.optString("text", s.optString("targetLabel", ""))
+                        if (txt.isNotBlank()) append("($txt)")
+                    }
+                }
+            }
+            "共 $count 步：$summary"
+        }
+        ActionType.APP_HANDOFF_TO_MAIN -> action.optString("reason", "请求主屏接管")
+        else -> ""
+    }
+
+    private fun checkSafetyGate(
+        action: JSONObject,
+        type: String,
+        slot: String,
+        clientId: String,
+        clientName: String,
+        targetPkg: String,
+        detailHint: String,
+    ): JSONObject? {
+        val rules = safetyStore.rulesSnapshot()
+        val decision = SafetyGatePolicy.evaluate(
+            packageName = targetPkg,
+            actionType = type,
+            targetHint = detailHint,
+            customRules = rules,
+            protectSelf = safetyStore.protectSelf(),
+            protectSystem = safetyStore.protectSystem(),
+            confirmSensitive = safetyStore.confirmSensitive(),
+            sessionAllowed = safetyStore.isSessionAllowed(clientId, slot, "app:$targetPkg"),
+        )
+        return when (decision) {
+            SafetyGatePolicy.Decision.Allow -> null
+            is SafetyGatePolicy.Decision.Block -> errorResult(action, decision.code, decision.reason)
+            is SafetyGatePolicy.Decision.RequireConfirm -> {
+                if (safetyStore.isSessionAllowed(clientId, slot, decision.scopeKey)) {
+                    return null
+                }
+                val res = safetyConfirm.requestConfirm(
+                    clientName = clientName,
+                    appLabel = resolveAppLabel(targetPkg),
+                    actionLabel = type,
+                    reason = decision.reason,
+                    detail = detailHint,
+                )
+                when (res) {
+                    SafetyConfirmOverlay.Result.ALLOW_ONCE -> null
+                    SafetyConfirmOverlay.Result.ALLOW_SESSION -> {
+                        safetyStore.grantSessionAllow(clientId, slot, decision.scopeKey)
+                        null
+                    }
+                    SafetyConfirmOverlay.Result.DENY -> errorResult(
+                        action,
+                        ErrorCode.SAFETY_DENIED,
+                        "用户已拒绝或 30 秒超时未确认：${decision.reason}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun recordAuditEntry(
+        clientId: String,
+        clientName: String,
+        slot: String,
+        type: String,
+        pkg: String,
+        detail: String,
+        outcome: String,
+        errorCode: String,
+        costMs: Long,
+    ) {
+        if (!::auditStore.isInitialized) return
+        auditStore.append(
+            AuditLogPolicy.Entry(
+                tsMs = System.currentTimeMillis(),
+                clientId = clientId,
+                clientName = clientName,
+                slot = slot,
+                action = type,
+                packageName = pkg,
+                detail = detail,
+                outcome = outcome,
+                errorCode = errorCode,
+                costMs = costMs,
+            ),
+        )
     }
 
     private fun handleStatus(slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
@@ -606,6 +785,7 @@ class MobileUseForegroundService : Service() {
                 try {
                     backgroundDisplay.releaseSlot(slotKey)
                     snapshots.clear(ExecutionTarget(DisplayMode.BACKGROUND, slotKey))
+                    if (::safetyStore.isInitialized) safetyStore.clearSlotSessionAllows(slotKey)
                 } finally {
                     slot.lock.unlock()
                 }
@@ -1636,6 +1816,7 @@ class MobileUseForegroundService : Service() {
             diagnostics.recordEvent(System.currentTimeMillis(), "idle_teardown", released.joinToString(","))
             for (slotKey in released) {
                 snapshots.clear(slotTarget(slotKey))
+                if (::safetyStore.isInitialized) safetyStore.clearSlotSessionAllows(slotKey)
             }
             syncPreviewUi()
             updateNotification(if (backgroundDisplay.activeCount() == 0) "空闲超时已自动销毁后台屏" else null)
@@ -1817,6 +1998,7 @@ class MobileUseForegroundService : Service() {
     fun releaseVirtualDisplay(reason: String = "") {
         if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
         if (::previewController.isInitialized) previewController.hide()
+        if (::safetyStore.isInitialized) safetyStore.clearAllSessionAllows()
         snapshots.clear(BACKGROUND)
         releaseActiveTaskWakeLock()
         updateNotification(reason.ifBlank { null })

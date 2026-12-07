@@ -127,10 +127,31 @@ object ClientAuthPolicy {
     /** 剩余有效天数（综合 7 天闲置与 30 天上限），长期信任返回 null。 */
     fun remainingDays(record: ClientRecord, nowMs: Long): Int? {
         if (record.trusted || record.revoked) return null
+        val remMs = remainingMs(record, nowMs) ?: return null
+        return ((remMs + 86_399_999L) / 86_400_000L).toInt()
+    }
+
+    fun remainingMs(record: ClientRecord, nowMs: Long): Long? {
+        if (record.trusted || record.revoked) return null
         val idleRem = (record.lastActiveAtMs + IDLE_TTL_MS) - nowMs
         val maxRem = (record.createdAtMs + MAX_TTL_MS) - nowMs
-        val remMs = minOf(idleRem, maxRem).coerceAtLeast(0L)
-        return ((remMs + 86_399_999L) / 86_400_000L).toInt()
+        return minOf(idleRem, maxRem).coerceAtLeast(0L)
+    }
+
+    /** 精确到小时的实时剩余时长文案（如「剩 6天23时」「剩 12小时」「剩 35分」），让倒计时肉眼可见。 */
+    fun formatRemaining(record: ClientRecord, nowMs: Long): String? {
+        val remMs = remainingMs(record, nowMs) ?: return null
+        val totalMin = remMs / 60_000L
+        val days = totalMin / (24L * 60L)
+        val hours = (totalMin % (24L * 60L)) / 60L
+        val mins = totalMin % 60L
+        return when {
+            days > 0L && hours > 0L -> "剩 ${days}天${hours}时"
+            days > 0L -> "剩 ${days}天"
+            hours > 0L -> "剩 ${hours}小时"
+            mins > 0L -> "剩 ${mins}分钟"
+            else -> "即将到期"
+        }
     }
 
     fun generatePairingCode(): String {

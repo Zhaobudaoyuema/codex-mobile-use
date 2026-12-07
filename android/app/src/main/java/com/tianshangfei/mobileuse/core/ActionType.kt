@@ -67,4 +67,6 @@ object ErrorCode {
     const val UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     const val DEVICE_LOCKED = "device_locked"
     const val PAUSED = "paused"
+    const val SAFETY_BLOCKED = "safety_blocked"
+    const val SAFETY_DENIED = "safety_denied"
 }

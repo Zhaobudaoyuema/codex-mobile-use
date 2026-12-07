@@ -88,11 +88,32 @@ class FloatingPreviewController(
     @Volatile
     private var lastActivityUptimeMs: Long = SystemClock.uptimeMillis()
 
+    @Volatile
+    private var keepScreenOnRequested: Boolean = false
+
     private var corner: Corner = Corner.BOTTOM_RIGHT
     private var currentLabel: String = "后台运行"
     private var currentSlotIndex: Int = 1
     private var currentActiveCount: Int = 1
     private var screenAspect: Float = 2.0f
+
+    /** 任务活跃期间给悬浮窗挂上 FLAG_KEEP_SCREEN_ON，空闲/释放/手动灭屏时立刻撤回。 */
+    fun setKeepScreenOn(enabled: Boolean) {
+        if (keepScreenOnRequested == enabled && rootFrame == null) return
+        keepScreenOnRequested = enabled
+        mainHandler.post {
+            val root = rootFrame ?: return@post
+            val params = layoutParams ?: return@post
+            val hasFlag = (params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+            if (hasFlag == enabled) return@post
+            params.flags = if (enabled) {
+                params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            } else {
+                params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+            }
+            runCatching { wm.updateViewLayout(root, params) }
+        }
+    }
 
     /** 有新动作执行、切屏或用户交互时唤醒预览刷帧，防止 15 秒静置定格挡住新画面。 */
     fun notifyActivity(resetRendered: Boolean = false) {
@@ -548,11 +569,14 @@ class FloatingPreviewController(
         root.addView(pill)
 
         val (startX, startY) = cornerPosition(corner, initW, initH)
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            (if (keepScreenOnRequested) WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0)
         val params = WindowManager.LayoutParams(
             initW,
             initH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            baseFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START

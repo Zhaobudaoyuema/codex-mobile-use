@@ -35,6 +35,30 @@ object IdleDisplayPolicy {
         return elapsed in 0L until wakeWindowMs
     }
 
+    /**
+     * AI 干活期间防止自动息屏（不唤醒已黑屏设备，不拦截用户手动按电源键锁屏）：
+     * 仅在开关开启、当前屏幕处于亮屏态、且 60 秒窗口内有活跃任务时保持不息屏；
+     * 释放虚拟屏或空闲满 60 秒后立刻放开，恢复系统正常息屏。
+     */
+    fun shouldKeepScreenOn(
+        enabled: Boolean,
+        hasActiveDisplay: Boolean,
+        isPaused: Boolean,
+        screenInteractive: Boolean,
+        lastActivityAtMs: Long,
+        nowMs: Long,
+        wakeWindowMs: Long = ACTIVE_WAKELOCK_WINDOW_MS,
+    ): Boolean {
+        if (!enabled || !screenInteractive) return false
+        return shouldHoldWakeLock(
+            hasActiveDisplay = hasActiveDisplay,
+            isPaused = isPaused,
+            lastActivityAtMs = lastActivityAtMs,
+            nowMs = nowMs,
+            wakeWindowMs = wakeWindowMs,
+        )
+    }
+
     /** 只有非主动关闭、且开启保活时，uid 2000 helper 才在 App 进程意外退出后尝试拉起前台服务。 */
     fun shouldReviveApp(
         explicitShutdown: Boolean,

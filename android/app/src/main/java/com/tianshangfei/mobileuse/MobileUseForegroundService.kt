@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -78,6 +79,7 @@ class MobileUseForegroundService : Service() {
         const val KEY_AUDIO_MUTE = "background_audio_mute"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
         const val KEY_ALLOW_WHILE_LOCKED = "allow_while_locked"
+        const val KEY_KEEP_SCREEN_ON_ACTIVE = "keep_screen_on_active"
         private const val KEY_BUILTIN_RELAY_URL = "builtin_relay_url"
         val DEFAULT_RELAY_URL: String = BuildConfig.DEFAULT_RELAY_URL
         val DEVICE_SECRET: String = BuildConfig.DEVICE_SECRET
@@ -137,6 +139,16 @@ class MobileUseForegroundService : Service() {
     private lateinit var relay: RelayClient
     private val actionPool = Executors.newFixedThreadPool(4)
     private var activeTaskWakeLock: PowerManager.WakeLock? = null
+    private var activeScreenWakeLock: PowerManager.WakeLock? = null
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                // 用户手动锁屏/灭屏时立刻撤回防息屏锁，绝不干扰手动锁屏或意外唤醒
+                releaseActiveScreenWakeLock()
+            }
+        }
+    }
 
     private val snapshots = SnapshotStore()
     private val envelopeVerifier = com.tianshangfei.mobileuse.core.ActionEnvelopeVerifier()
@@ -234,6 +246,7 @@ class MobileUseForegroundService : Service() {
             scheduleHeartbeatAlarm()
         }
         registerNetworkWatch()
+        registerScreenOffWatch()
         if (keepAliveEnabled()) {
             KeepAliveJobService.schedule(this)
         }
@@ -279,6 +292,7 @@ class MobileUseForegroundService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(idleWatchRunnable)
         cancelHeartbeatAlarm()
+        unregisterScreenOffWatch()
         unregisterNetworkWatch()
         releaseActiveTaskWakeLock()
         runCatching { actionPool.shutdownNow() }
@@ -765,6 +779,7 @@ class MobileUseForegroundService : Service() {
             .put("floatingPreviewEnabled", floatingPreviewEnabled())
             .put("keepAliveEnabled", keepAliveEnabled())
             .put("allowWhileLocked", allowWhileLockedEnabled())
+            .put("keepScreenOnWhileActive", keepScreenOnActiveEnabled())
             .put("idleTeardownMs", IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS)
             .put("activeTakeoverId", activeTakeoverId ?: JSONObject.NULL)
             .put("lastReturnedTakeoverId", lastReturnedTakeoverId ?: JSONObject.NULL)
@@ -1859,33 +1874,90 @@ class MobileUseForegroundService : Service() {
         syncActiveTaskWakeLock()
     }
 
+    @Suppress("DEPRECATION")
     @Synchronized
     private fun syncActiveTaskWakeLock() {
+        val nowMs = SystemClock.elapsedRealtime()
         val hasActive = ::backgroundDisplay.isInitialized && backgroundDisplay.activeCount() > 0
         val shouldHold = IdleDisplayPolicy.shouldHoldWakeLock(
             hasActiveDisplay = hasActive,
             isPaused = isPaused(),
             lastActivityAtMs = lastDisplayActivityMs,
-            nowMs = SystemClock.elapsedRealtime(),
+            nowMs = nowMs,
         )
+        val pm = getSystemService(PowerManager::class.java)
         if (shouldHold) {
             val wl = activeTaskWakeLock ?: runCatching {
-                getSystemService(PowerManager::class.java)
-                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tianshangfei:active-task")
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tianshangfei:active-task")
                     ?.apply { setReferenceCounted(false) }
             }.getOrNull()?.also { activeTaskWakeLock = it }
             runCatching { wl?.acquire(IdleDisplayPolicy.ACTIVE_WAKELOCK_WINDOW_MS) }
         } else {
             releaseActiveTaskWakeLock()
+            return
+        }
+
+        val screenInteractive = runCatching { pm?.isInteractive == true }.getOrDefault(false)
+        val shouldKeepScreen = IdleDisplayPolicy.shouldKeepScreenOn(
+            enabled = keepScreenOnActiveEnabled(),
+            hasActiveDisplay = hasActive,
+            isPaused = isPaused(),
+            screenInteractive = screenInteractive,
+            lastActivityAtMs = lastDisplayActivityMs,
+            nowMs = nowMs,
+        )
+        if (shouldKeepScreen) {
+            // 不带 ACQUIRE_CAUSES_WAKEUP：绝不主动唤醒已黑屏手机，仅在任务活跃且亮屏期间防止自动息屏（允许屏幕变暗省电）。
+            val swl = activeScreenWakeLock ?: runCatching {
+                pm?.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "tianshangfei:active-screen")
+                    ?.apply { setReferenceCounted(false) }
+            }.getOrNull()?.also { activeScreenWakeLock = it }
+            runCatching { swl?.acquire(IdleDisplayPolicy.ACTIVE_WAKELOCK_WINDOW_MS) }
+            if (::previewController.isInitialized) {
+                previewController.setKeepScreenOn(true)
+            }
+        } else {
+            releaseActiveScreenWakeLock()
+        }
+    }
+
+    @Synchronized
+    private fun releaseActiveScreenWakeLock() {
+        runCatching {
+            if (activeScreenWakeLock?.isHeld == true) activeScreenWakeLock?.release()
+        }
+        activeScreenWakeLock = null
+        if (::previewController.isInitialized) {
+            previewController.setKeepScreenOn(false)
         }
     }
 
     @Synchronized
     private fun releaseActiveTaskWakeLock() {
+        releaseActiveScreenWakeLock()
         runCatching {
             if (activeTaskWakeLock?.isHeld == true) activeTaskWakeLock?.release()
         }
         activeTaskWakeLock = null
+    }
+
+    private fun registerScreenOffWatch() {
+        if (screenOffReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenOffReceiver, filter)
+            }
+            screenOffReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenOffWatch() {
+        if (!screenOffReceiverRegistered) return
+        runCatching { unregisterReceiver(screenOffReceiver) }
+        screenOffReceiverRegistered = false
     }
 
     private fun currentPackageOn(displayId: Int?): String? {
@@ -2318,9 +2390,15 @@ class MobileUseForegroundService : Service() {
     fun audioMuteEnabled(): Boolean = prefs.getBoolean(KEY_AUDIO_MUTE, true)
     fun keepAliveEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
     fun allowWhileLockedEnabled(): Boolean = prefs.getBoolean(KEY_ALLOW_WHILE_LOCKED, true)
+    fun keepScreenOnActiveEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_SCREEN_ON_ACTIVE, true)
 
     fun setAllowWhileLockedEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ALLOW_WHILE_LOCKED, enabled).commit()
+    }
+
+    fun setKeepScreenOnActiveEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON_ACTIVE, enabled).commit()
+        syncActiveTaskWakeLock()
     }
 
     fun setRelayEnabled(enabled: Boolean) {

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="v0.14.1" src="https://img.shields.io/badge/Release-v0.14.1-E53935?style=flat-square&labelColor=18181B">
+  <img alt="v0.14.2" src="https://img.shields.io/badge/Release-v0.14.2-E53935?style=flat-square&labelColor=18181B">
   <img alt="Android 14+" src="https://img.shields.io/badge/Android-14%2B-15803D?style=flat-square&logo=android&logoColor=white&labelColor=18181B">
   <img alt="Zero Accessibility" src="https://img.shields.io/badge/Accessibility-Zero-18181B?style=flat-square&labelColor=52524E">
   <img alt="Ed25519" src="https://img.shields.io/badge/Auth-Ed25519%20E2E-E53935?style=flat-square&labelColor=18181B">

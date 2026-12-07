@@ -345,6 +345,16 @@
                 android:text="锁屏/黑屏时继续运行任务"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp" />
+
+            <View style="@style/Divider" />
+
+            <Switch
+                android:id="@+id/switch_keep_screen_on_active"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="AI 干活时保持不息屏（空闲 60 秒恢复）"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
         <!-- 折叠区 2：更多设置与保活 -->

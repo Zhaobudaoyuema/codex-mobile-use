@@ -72,6 +72,38 @@ class V090PoliciesTest {
         assertFalse(IdleDisplayPolicy.shouldHoldWakeLock(true, isPaused = true, lastActivityAtMs = 10_000L, nowMs = 20_000L))
         assertFalse(IdleDisplayPolicy.shouldHoldWakeLock(false, isPaused = false, lastActivityAtMs = 10_000L, nowMs = 20_000L))
 
+        // Active-task keep-screen-on: only while enabled + interactive + active display + within 60s window
+        assertTrue(
+            IdleDisplayPolicy.shouldKeepScreenOn(
+                enabled = true, hasActiveDisplay = true, isPaused = false,
+                screenInteractive = true, lastActivityAtMs = 10_000L, nowMs = 50_000L,
+            ),
+        )
+        assertFalse(
+            IdleDisplayPolicy.shouldKeepScreenOn(
+                enabled = false, hasActiveDisplay = true, isPaused = false,
+                screenInteractive = true, lastActivityAtMs = 10_000L, nowMs = 50_000L,
+            ),
+        )
+        assertFalse(
+            IdleDisplayPolicy.shouldKeepScreenOn(
+                enabled = true, hasActiveDisplay = true, isPaused = false,
+                screenInteractive = false, lastActivityAtMs = 10_000L, nowMs = 50_000L,
+            ),
+        )
+        assertFalse(
+            IdleDisplayPolicy.shouldKeepScreenOn(
+                enabled = true, hasActiveDisplay = true, isPaused = false,
+                screenInteractive = true, lastActivityAtMs = 10_000L, nowMs = 70_000L,
+            ),
+        )
+        assertFalse(
+            IdleDisplayPolicy.shouldKeepScreenOn(
+                enabled = true, hasActiveDisplay = false, isPaused = false,
+                screenInteractive = true, lastActivityAtMs = 10_000L, nowMs = 20_000L,
+            ),
+        )
+
         val k90 = VirtualDisplaySizing.compute(1156, 2510, 480)
         assertTrue(k90.width <= VirtualDisplaySizing.MAX_VIRTUAL_WIDTH)
         assertEquals(0, k90.width % 2)

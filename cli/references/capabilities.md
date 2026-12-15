@@ -8,7 +8,7 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
                                                                   -> 后台 VirtualDisplay + 按需 ShellUiAutomation -> 目标 App
 ```
 
-- Relay 只中转在线状态和单步动作，不负责理解任务。
+- Relay 中转动作并保存按手机隔离的导航经验。任务规划由当前 Agent 完成。
 - Android 执行器「天上飞」v0.9.0 起彻底移除 `AccessibilityService` 和 `RECEIVE_SMS`；所有 UI 观察与交互在独立后台虚拟屏中经 uid 2000 `FlyShellService` 完成，不抢占用户主屏。
 - 页面树和截图属于一次 `ui.observe` 的权威快照，绑定当前 `displayId`；页面变化、切屏、暂停或 helper 重连后必须重新观察。
 - `actionId` 在 Relay 与设备端做有界幂等，断线后不自动重放。
@@ -26,7 +26,9 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
 | `launch` | `app.launch` | 在后台虚拟屏按 package 启动 App（带横竖屏同步与静音控制） |
 | `take-from-main` | `app.take_from_main` | 把用户主屏当前栈顶 App 移入后台虚拟屏继续操作 |
 | `handoff-to-main` | `app.handoff_to_main` | 把后台虚拟屏中的 App 移回用户主屏并还原静音（用于登录/验证码/支付接管） |
-| `release-display` | `display.release` | 主动销毁后台虚拟屏并还原静音 |
+| `release-display` | `display.release` | 销毁当前虚拟屏，可用 `--lesson` 同步一条已验证的导航经验 |
+| `memory-show [包名] [--target-id 设备码]` | 本地 | 查看一部手机的经验缓存 |
+| `memory-sync [设备码]` | Relay HTTP | 与同一部手机授权的其他电脑合并经验 |
 | `observe` | `ui.observe` | 按需挂载 `UiAutomation`（`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`）获取虚拟屏脱敏节点树、尺寸、`snapshotId`，可选截图；CLI 支持 `--compact` / `--match` |
 | `tap` | `ui.tap` | 在后台虚拟屏指定坐标注入点击 |
 | `swipe` | `ui.swipe` | 在后台虚拟屏执行起止坐标与时长的滑动 |
@@ -35,6 +37,13 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
 | `back` | `ui.back` | 向后台虚拟屏注入返回键 |
 
 `tap`、`swipe`、`long-press`、`input`、`back` 必须携带最近一次观察得到的 `snapshotId`。`launch`、`take-from-main`、`handoff-to-main`、`release-display` 不需要快照，执行后按需观察确认。
+
+## 经验的范围和限制
+
+- 成功释放后，CLI 将可识别的导航操作压缩成最多 8 步的路径。输入用占位符表示。自动提炼只认常用导航文字和部分控件名，未知按钮可能缺失。路径只供参考，不能直接当成宏运行。
+- 每部手机最多保留 60 个应用，每个应用最多保留 5 条经验和 5 条路径。启动时拉取经验，连续观察使用 2 分钟缓存。同步失败可用 `memory-sync` 重试，无需重复手机动作。
+- 同步内容包括包名、导航路径、常用入口、页面停顿和视觉回退次数，以及主动提供的 `--lesson`。手写内容最多 160 个字符，只填写便于其他授权电脑使用的通用经验。搜索输入、截图、坐标宏、草稿和 `tip-add` 笔记不进入经验同步请求。
+- `MOBILE_USE_NO_MEMORY_SYNC=1` 关闭本机经验上传和下载。此前同步的缓存会保留。需要有意切换默认槽位的 App 时，确认当前任务已结束，再在 `launch` 或 `open-url` 后加 `--force-slot`。
 
 ## 页面节点字段与脱敏
 

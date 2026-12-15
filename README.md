@@ -65,9 +65,10 @@ Android 执行器「天上飞」(Android 14+ · SafetyGate · AuditLog · 虚拟
 ### 1. 启动 Relay
 
 ```bash
-cd server && pip install -r requirements.txt
+pip install -r server/requirements.txt
 export MOBILE_USE_DEVICE_SECRET="<your-device-secret>"
 export MOBILE_USE_CLIENTS_FILE="/var/lib/mobile-use-relay/clients_auth.json"
+# 确保运行用户可写此目录。默认同目录保存 app_memory.json，可用 MOBILE_USE_MEMORY_FILE 指定位置。
 uvicorn server.main:app --host 0.0.0.0 --port 8788 --ws-ping-interval 30 --ws-ping-timeout 60
 ```
 
@@ -106,7 +107,9 @@ python3 cli/mobile_operator.py tap-id <id> 12 --observe --compact               
 python3 cli/mobile_operator.py input <id> "拿铁" --clear --submit --observe              # 清空输入并提交
 python3 cli/mobile_operator.py scroll-to <id> --match-text "立即结算" --compact          # 滚动查找
 python3 cli/mobile_operator.py handoff-to-main <id> --wait --reason "请完成验证"         # 交主屏人工接管
-python3 cli/mobile_operator.py --slot cloud launch <id> 微信 --observe --compact         # 多 AI 并发分屏
+python3 cli/mobile_operator.py --slot taobao launch <id> 淘宝 --observe --compact        # 每个并行任务固定一个槽位
+python3 cli/mobile_operator.py --slot taobao release-display <id> --lesson "从我的淘宝进入待发货"
+python3 cli/mobile_operator.py memory-show 淘宝 --target-id <id>                         # 查看本机缓存
 python3 cli/mobile_operator.py shortcut-drafts / shortcut-list / shortcut-reset <name>   # 宏草稿与熔断管理
 python3 cli/mobile_operator.py diag <id>                                                 # 真机温度/CPU/WakeLock 诊断
 python3 cli/mobile_operator.py release-display <id>                                      # 释放虚拟屏
@@ -117,6 +120,7 @@ python3 cli/mobile_operator.py release-display <id>                             
 <details>
 <summary><b>常见问题（FAQ）</b></summary>
 
+- **哪些经验会共享？** 同一部手机授权的电脑共享常用导航路径、页面提示和主动填写的 `--lesson`。避免写入个人信息。设置 `MOBILE_USE_NO_MEMORY_SYNC=1` 可关闭同步。
 - **为什么不需要无障碍和 Root？** Android 14+ 原生允许 `uid 2000` 创建可信虚拟屏、定向注入输入并以非压制模式读取节点树，通过本机无线调试配对即可自连。
 - **Skill 发给多台云主机泄露了怎么办？** Skill 不含任何密钥。每台机器本地生成 Ed25519 私钥，需手机端配对批准；手机点「吊销授权」即秒级失效，闲置 7 天也会自动过期。
 - **长期挂后台会发烫或被杀吗？** 无任务时待机 CPU 接近 `0.0%`、零 WakeLock；国产 ROM 请在 App「一键环境自检」内按品牌指引开启省电无限制与自启动。

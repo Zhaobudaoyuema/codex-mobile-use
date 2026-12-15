@@ -10,6 +10,17 @@ import mobile_operator  # noqa: E402
 from mobile_operator import _build_action, _compact_observation, _safe_clipboard_response, build_parser  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def isolated_mobile_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(mobile_operator, "USER_CONFIG", {})
+    monkeypatch.setenv("MOBILE_USE_NO_AUTO_UPDATE", "1")
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+    for key in ("MOBILE_USE_SLOT", "MOBILE_USE_OPERATOR_TOKEN", "MOBILE_USE_OPERATOR_PRIVATE_KEY",
+                "MOBILE_USE_CLIENT_ID", "MOBILE_USE_DEFAULT_DEVICE_ID", "MOBILE_USE_NO_MEMORY_SYNC"):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _parse(argv):
     return build_parser().parse_args(argv)
 
@@ -494,6 +505,330 @@ def test_request_authed_json_retries_on_invalid_access_token_after_relay_restart
         ("GET", "/api/mobile/targets", "mba_stale_token"),
         ("GET", "/api/mobile/targets", "mba_healed_token"),
     ]
+
+
+def test_slot_collision_guard_blocks_clobbering_other_active_app(tmp_path, monkeypatch, capsys):
+    import json
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(tmp_path / "loop_state.json"))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+    monkeypatch.setattr(mobile_operator, "USER_CONFIG", {"MOBILE_USE_SLOT": "cloud"})
+
+    dispatched = []
+
+    def fake_request(method, path, body=None, **kwargs):
+        act = body["action"]
+        dispatched.append((act.get("displaySlot"), act["type"], act.get("packageName")))
+        return 200, {
+            "status": "ok",
+            "result": {
+                "snapshotId": "snap-1",
+                "package": act.get("packageName", "com.sankuai.meituan"),
+                "nodes": [{"text": "美团外卖"}],
+            },
+        }
+
+    monkeypatch.setattr(mobile_operator, "request_json", fake_request)
+
+    # 1. Task 1 launches Meituan in default slot 'cloud'
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "美团", "--observe", "--compact"])) == 0
+    capsys.readouterr()
+
+    # 2. Concurrent Task 2 launches Taobao without --slot -> blocked with clear suggestion!
+    rc = mobile_operator.dispatch(_parse(["launch", "dev-1", "淘宝", "--observe", "--compact"]))
+    assert rc == 1
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["status"] == 409
+    assert err_out["body"]["error"]["code"] == "slot_busy_other_app"
+    assert err_out["body"]["error"]["suggestedSlot"] == "taobao"
+    assert len(dispatched) == 1  # never touched phone!
+
+    # 3. Same app in default slot is still allowed (hot-switch reuse)
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "美团", "--observe", "--compact"])) == 0
+    capsys.readouterr()
+
+    # 4. Task 2 with explicit --slot taobao succeeds on a parallel display
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "launch", "dev-1", "淘宝", "--observe", "--compact"])) == 0
+    capsys.readouterr()
+    assert dispatched[-1] == ("taobao", "app.launch", "com.taobao.taobao")
+
+    # 5. Explicit --force-slot allows intentionally replacing default slot
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "淘宝", "--force-slot", "--observe", "--compact"])) == 0
+    assert dispatched[-1] == ("cloud", "app.launch", "com.taobao.taobao")
+
+
+def test_semantic_route_denoise_lesson_and_relay_memory_sync(tmp_path, monkeypatch, capsys):
+    import json
+    monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(tmp_path / "loop_state.json"))
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
+    monkeypatch.delenv("MOBILE_USE_NO_MEMORY_SYNC", raising=False)
+    monkeypatch.setattr(
+        mobile_operator,
+        "USER_CONFIG",
+        {"MOBILE_USE_OPERATOR_TOKEN": "mba_test", "MOBILE_USE_SLOT": "taobao"},
+    )
+
+    remote_memory = {"apps": {}}
+
+    def fake_request(method, path, body=None, **kwargs):
+        if path == "/api/mobile/memory/dev-1":
+            if method == "GET":
+                return 200, {"target_id": "dev-1", "updatedAt": 100, "apps": remote_memory["apps"]}
+            if method == "POST":
+                remote_memory["apps"].update(body.get("apps") or {})
+                return 200, {"status": "ok", "target_id": "dev-1", "updatedAt": 200, "apps": remote_memory["apps"]}
+        act = body["action"]
+        if act["type"] == "app.launch":
+            return 200, {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-home",
+                    "package": "com.taobao.taobao",
+                    "nodes": [
+                        {"text": "我的淘宝", "clickable": True, "bounds": {"x1": 650, "y1": 1620, "x2": 800, "y2": 1750}},
+                        {"text": "广告弹窗", "clickable": True, "bounds": {"x1": 100, "y1": 400, "x2": 500, "y2": 700}},
+                    ],
+                },
+            }
+        if act["type"] == "ui.tap" and act["x"] == 720:
+            return 200, {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-mine",
+                    "package": "com.taobao.taobao",
+                    "nodes": [
+                        {"text": "待发货", "clickable": True, "bounds": {"x1": 200, "y1": 880, "x2": 320, "y2": 980}},
+                        {"text": "广告弹窗", "clickable": True, "bounds": {"x1": 100, "y1": 400, "x2": 500, "y2": 700}},
+                    ],
+                },
+            }
+        if act["type"] == "ui.tap" and act["x"] == 250 and act["y"] == 500:
+            return 200, {
+                "status": "ok",
+                "result": {"snapshotId": "snap-ad", "package": "com.taobao.taobao", "nodes": [{"text": "广告页"}]},
+            }
+        if act["type"] == "ui.back":
+            return 200, {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-mine2",
+                    "package": "com.taobao.taobao",
+                    "nodes": [{"text": "待发货", "clickable": True, "bounds": {"x1": 200, "y1": 880, "x2": 320, "y2": 980}}],
+                },
+            }
+        if act["type"] == "ui.tap" and act["x"] == 260 and act["y"] == 930:
+            return 200, {
+                "status": "ok",
+                "result": {
+                    "snapshotId": "snap-orders",
+                    "package": "com.taobao.taobao",
+                    "nodes": [{"text": "配料表详情"}],
+                    "visionFallback": True,
+                },
+            }
+        if act["type"] == "display.release":
+            return 200, {"status": "ok", "result": {"released": True}}
+        raise AssertionError(f"unexpected request: {method} {path} {body}")
+
+    monkeypatch.setattr(mobile_operator, "request_json", fake_request)
+
+    # Execute: launch -> tap 我的淘宝 -> misclick 广告弹窗 -> back (denoised!) -> tap 待发货 (triggers visionFallback) -> release with --lesson
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "launch", "dev-1", "淘宝", "--observe", "--compact"])) == 0
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "tap", "dev-1", "720", "1680", "--snapshot-id", "snap-home", "--observe", "--compact"])) == 0
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "tap", "dev-1", "250", "500", "--snapshot-id", "snap-mine", "--observe", "--compact"])) == 0
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "back", "dev-1", "--snapshot-id", "snap-ad", "--observe", "--compact"])) == 0
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "tap", "dev-1", "260", "930", "--snapshot-id", "snap-mine2", "--observe", "--compact"])) == 0
+    capsys.readouterr()
+
+    rc = mobile_operator.dispatch(
+        _parse(["--slot", "taobao", "release-display", "dev-1", "--lesson", "查待发货：点底部「我的淘宝」→「待发货」；详情页配料表需看视觉图"])
+    )
+    assert rc == 0
+    rel_out = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert rel_out["lessonSaved"]["package"] == "com.taobao.taobao"
+    assert rel_out["routeLearned"]["summary"] == "点「我的淘宝」 → 点「待发货」 → 截视觉图"
+    assert "com.taobao.taobao" in remote_memory["apps"]
+
+    # Simulate a second computer (fresh local playbooks.json) launching Taobao -> pulls from Relay & injects appMemory!
+    monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "other_pc_playbooks.json"))
+    capsys.readouterr()
+    assert mobile_operator.dispatch(_parse(["--slot", "taobao", "launch", "dev-1", "淘宝", "--observe", "--compact"])) == 0
+    launch_out = json.loads(capsys.readouterr().out)["body"]["result"]
+    mem = launch_out["appMemory"]
+    assert "查待发货：点底部「我的淘宝」→「待发货」；详情页配料表需看视觉图" in mem["lessons"]
+    assert any("点「我的淘宝」 → 点「待发货」 → 截视觉图" in r for r in mem["routes"])
+    assert "我的淘宝" in mem["commonElements"]
+
+
+
+def test_plain_launch_open_url_and_batch_respect_busy_slot(monkeypatch, capsys):
+    import json
+
+    sent = []
+
+    def fake_dispatch(_, action, timeout):
+        sent.append(action["type"])
+        if action["type"] == "display.release":
+            return 200, {"status": "error", "error": {"code": "paused"}}
+        return 200, {"status": "ok", "result": {"packageName": action.get("packageName")}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", fake_dispatch)
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "美团"])) == 0
+    assert mobile_operator.dispatch(_parse(["release-display", "dev-1", "--lesson", "不能保存"])) == 1
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "淘宝", "--foreground"])) == 0
+    capsys.readouterr()
+    for args in (
+        ["launch", "dev-1", "淘宝"],
+        ["open-url", "dev-1", "https://example.com/private"],
+        ["batch", "dev-1", "--steps", '[{"type":"app.launch","packageName":"com.taobao.taobao"}]'],
+    ):
+        assert mobile_operator.dispatch(_parse(args)) == 1
+        error = json.loads(capsys.readouterr().out)["body"]["error"]
+        assert error["code"] == "slot_busy_other_app"
+        assert "private" not in str(error)
+    assert sent == ["app.launch", "display.release", "app.launch"]
+    assert not mobile_operator._load_playbooks()["appMemoryByTarget"]
+    with pytest.raises(SystemExit):
+        mobile_operator.dispatch(_parse(["--slot", "非法名", "launch", "dev-1", "淘宝"]))
+
+
+def test_same_computer_keeps_memory_separate_by_phone_and_never_shares_tips(monkeypatch, capsys):
+    import json
+
+    monkeypatch.setattr(mobile_operator, "USER_CONFIG", {"MOBILE_USE_OPERATOR_TOKEN": "mba_test"})
+    posts = {}
+
+    def request(method, path, body=None, **_):
+        if path.endswith("/dispatch"):
+            return 200, {"status": "ok", "result": {"packageName": "com.demo"}}
+        target = path.rsplit("/", 1)[-1]
+        if method == "POST":
+            posts[target] = body
+        return 200, {"target_id": target, "apps": {}}
+
+    monkeypatch.setattr(mobile_operator, "request_json", request)
+    mobile_operator.tip_add(_parse(["tip-add", "com.demo", "旧版本地私有笔记"]))
+    for target, lesson in (("dev-a", "甲手机路径"), ("dev-b", "乙手机路径")):
+        capsys.readouterr()
+        assert mobile_operator.dispatch(_parse(["launch", target, "com.demo"])) == 0
+        assert "appMemory" not in json.loads(capsys.readouterr().out)["body"]["result"]
+        assert mobile_operator.dispatch(_parse(["release-display", target, "--lesson", lesson])) == 0
+        assert lesson in str(posts[target])
+    assert "甲手机路径" not in str(posts["dev-b"])
+    assert "旧版本地私有笔记" not in str(posts)
+    capsys.readouterr()
+    assert mobile_operator.memory_show(_parse(["memory-show", "--target-id", "dev-b"])) == 0
+    show = capsys.readouterr().out
+    assert "乙手机路径" in show and "甲手机路径" not in show
+
+
+def test_phone_element_shape_edge_taps_and_private_data(monkeypatch, capsys):
+    import json
+
+    monkeypatch.setattr(mobile_operator, "USER_CONFIG", {"MOBILE_USE_OPERATOR_TOKEN": "mba_test"})
+    posts = []
+
+    def request(method, path, body=None, **_):
+        if path.endswith("/dispatch"):
+            action = body["action"]
+            return 200, {"status": "ok", "result": {
+                "package": "com.demo", "snapshotId": "snap", "changed": True,
+                "elements": [
+                    {"id": 1, "cx": 400, "cy": 100, "label": "搜索"},
+                    {"id": 2, "cx": 100, "cy": 600, "label": "用户私密搜索词", "editable": True},
+                    {"id": 3, "cx": 100, "cy": 800, "label": "张三"},
+                ],
+                "nodes": [{"text": "搜索", "clickable": True,
+                           "bounds": {"x1": 50, "x2": 750, "y1": 0, "y2": 200}}],
+            }}
+        if method == "POST":
+            posts.append(body)
+        return 200, {"target_id": "dev-1", "apps": {}}
+
+    monkeypatch.setattr(mobile_operator, "request_json", request)
+    for argv in (
+        ["open-url", "dev-1", "https://x.invalid/private-log?api=secret", "--package-name", "com.demo", "--observe"],
+        ["tap", "dev-1", "80", "100", "--snapshot-id", "snap", "--observe"],
+        ["input", "dev-1", "用户私密搜索词", "--snapshot-id", "snap", "--observe"],
+        ["tap-id", "dev-1", "3", "--observe"],
+        ["wait-for", "dev-1", "--match-text", "张三"],
+        ["release-display", "dev-1", "--lesson", "手机号 13800000000"],
+    ):
+        capsys.readouterr()
+        assert mobile_operator.dispatch(_parse(argv)) == 0
+    res = json.loads(capsys.readouterr().out)["body"]["result"]
+    assert "lessonSkipped" in res and "lessonSaved" not in res
+    assert len(posts) == 1
+    assert "点「搜索」" in str(posts) and "{{input_1}}" in str(posts)
+    for text in ("private-log", "secret", "用户私密搜索词", "张三", "13800000000"):
+        assert text not in str(posts)
+        assert text not in str(mobile_operator._load_playbooks())
+
+
+def test_manual_memory_sync_reports_failure_and_respects_opt_out(monkeypatch, capsys):
+    monkeypatch.setattr(mobile_operator, "USER_CONFIG", {"MOBILE_USE_OPERATOR_TOKEN": "mba_test"})
+    calls = []
+
+    def request(method, path, **_):
+        calls.append(method)
+        return 503, {"detail": "memory unavailable"}
+
+    monkeypatch.setattr(mobile_operator, "request_json", request)
+    assert mobile_operator.memory_sync(_parse(["memory-sync", "dev-a"])) == 1
+    assert "503" in capsys.readouterr().out
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+    assert mobile_operator.memory_sync(_parse(["memory-sync", "dev-a"])) == 1
+    assert calls == ["GET"]
+
+
+def test_successful_action_extends_slot_and_release_clears_it(monkeypatch, capsys):
+    now = [1000]
+    monkeypatch.setattr(mobile_operator.time, "time", lambda: now[0])
+
+    def respond(_, action, timeout):
+        result = {"changed": True}
+        if action["type"] == "device.status":
+            result = {"background": {"displays": [
+                {"slot": "default", "package": "com.sankuai.meituan", "displayId": 11},
+            ]}}
+        return 200, {"status": "ok", "result": result}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    assert mobile_operator.dispatch(_parse(["device-status", "dev-1"])) == 0
+    now[0] += 179
+    assert mobile_operator.dispatch(_parse(["tap", "dev-1", "80", "20", "--snapshot-id", "s1"])) == 0
+    now[0] += 2
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "淘宝"])) == 1
+    now[0] += 178
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "淘宝"])) == 0
+    assert mobile_operator.dispatch(_parse(["release-display", "dev-1"])) == 0
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", "美团"])) == 0
+
+
+def test_auto_hints_and_stale_element_eviction(monkeypatch, capsys):
+    import json
+
+    pkg = "com.demo"
+    response = {
+        "package": pkg, "snapshotId": "snap-1", "nodes": [], "visionFallback": True,
+        "elements": [{"cx": 100, "cy": 50, "id": 7, "label": "我的"}],
+    }
+
+    def respond(_, action, timeout):
+        return 200, {"status": "ok", "result": dict(response)}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    for i in range(4):
+        assert mobile_operator.dispatch(_parse(["observe", "dev-1"])) == 0
+    response.update(snapshotId="snap-2", elements=[])
+    assert mobile_operator.dispatch(_parse(["observe", "dev-1"])) == 0
+    with pytest.raises(SystemExit):
+        _build_action(_parse(["tap-id", "dev-1", "7"]))
+    assert mobile_operator.dispatch(_parse(["release-display", "dev-1"])) == 0
+    capsys.readouterr()
+    assert mobile_operator.dispatch(_parse(["launch", "dev-1", pkg])) == 0
+    mem = json.loads(capsys.readouterr().out)["body"]["result"]["appMemory"]
+    assert len(mem["hints"]) == 2
 
 
 if __name__ == "__main__":

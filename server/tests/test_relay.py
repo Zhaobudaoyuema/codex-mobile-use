@@ -181,6 +181,34 @@ def test_dispatch_timeout():
     asyncio.run(run())
 
 
+
+def test_disconnect_result_and_idempotency_are_phone_scoped():
+    async def run():
+        relay = MobileRelay()
+        ws_a, ws_b = _FakeWS(), _FakeWS()
+        await relay.attach(ws_a, "dev-a", None)
+        _, key_b = await relay.attach(ws_b, "dev-b", None)
+
+        async def send(target, ws):
+            action = asyncio.create_task(relay.dispatch_action(target_id=target, action=_action("same-id")))
+            await asyncio.sleep(0)
+            request_id = ws.sent[-1]["request_id"]
+            if target == "dev-a":
+                await relay.handle_message({"type": "result", "request_id": request_id,
+                                            "target_id": "dev-b", "result": {"wrong": True}})
+                await relay.detach(ws_b)
+                await relay.attach(ws_b, "dev-b", key_b)
+            await relay.handle_message({"type": "result", "request_id": request_id,
+                                        "target_id": target, "result": {"owner": target}})
+            response = await action
+            assert response["result"] == {"owner": target}
+
+        await send("dev-a", ws_a)
+        await send("dev-b", ws_b)
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     import sys
 

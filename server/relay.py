@@ -104,9 +104,9 @@ class MobileRelay:
     def __init__(self, idempotency_capacity: int = _DEFAULT_IDEMPOTENCY_CAPACITY) -> None:
         self._grants: dict[str, DeviceGrant] = {}
         self._sessions: dict[str, DeviceSession] = {}
-        self._pending: dict[str, asyncio.Future] = {}
-        # actionId -> 终态结果(有界 LRU),重复 actionId 不重放。
-        self._idempotency: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._pending: dict[tuple[str, str], asyncio.Future] = {}
+        # Action and request IDs are meaningful only within the target phone.
+        self._idempotency: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._idempotency_capacity = idempotency_capacity
         self._lock = asyncio.Lock()
 
@@ -208,8 +208,8 @@ class MobileRelay:
                     grant.disconnected_at = now
                     grant.last_seen_at = now
                 self._sessions.pop(tid, None)
-            for fut in self._pending.values():
-                if not fut.done():
+            for (target_id, _), fut in self._pending.items():
+                if target_id in ids and not fut.done():
                     fut.set_exception(RelayError(503, ErrorCode.TARGET_OFFLINE, "target_disconnected"))
 
     async def handle_message(self, raw: dict[str, Any]) -> None:
@@ -217,14 +217,9 @@ class MobileRelay:
         if msg_type == "hello":
             await self._update_metadata(raw)
             return
-        if msg_type == "result":
+        if msg_type in {"result", "error"}:
             request_id = str(raw.get("requestId") or raw.get("request_id") or "")
-            fut = self._pending.get(request_id)
-            if fut and not fut.done():
-                fut.set_result(raw)
-        if msg_type == "error":
-            request_id = str(raw.get("requestId") or raw.get("request_id") or "")
-            fut = self._pending.get(request_id)
+            fut = self._pending.get((raw.get("target_id"), request_id))
             if fut and not fut.done():
                 fut.set_result(raw)
 
@@ -278,9 +273,10 @@ class MobileRelay:
 
         action_id = action["actionId"]
         # 幂等:同一 actionId 在缓存窗口内只转发一次,返回已缓存结果。
-        cached = self._idempotency.get(action_id)
+        cache_key = (target_id, action_id)
+        cached = self._idempotency.get(cache_key)
         if cached is not None:
-            self._idempotency.move_to_end(action_id)
+            self._idempotency.move_to_end(cache_key)
             return cached
 
         session = self._sessions.get(target_id)
@@ -297,7 +293,7 @@ class MobileRelay:
         request_id = f"mob-{uuid.uuid4().hex[:12]}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
-        self._pending[request_id] = fut
+        self._pending[target_id, request_id] = fut
         try:
             await session.ws.send_json(
                 {
@@ -308,13 +304,12 @@ class MobileRelay:
             )
             raw = await asyncio.wait_for(fut, timeout=timeout + 5)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(request_id, None)
             raise RelayError(504, ErrorCode.TIMEOUT, "action_timeout") from exc
         finally:
-            self._pending.pop(request_id, None)
+            self._pending.pop((target_id, request_id), None)
 
         result = self._normalize_result(raw, action_id, target_id)
-        self._remember_idempotent(action_id, result)
+        self._remember_idempotent(cache_key, result)
         return result
 
     def _normalize_result(self, raw: dict[str, Any], action_id: str, target_id: str) -> dict[str, Any]:
@@ -334,9 +329,9 @@ class MobileRelay:
             "snapshot": raw.get("snapshot"),
         }
 
-    def _remember_idempotent(self, action_id: str, result: dict[str, Any]) -> None:
-        self._idempotency[action_id] = result
-        self._idempotency.move_to_end(action_id)
+    def _remember_idempotent(self, key: tuple[str, str], result: dict[str, Any]) -> None:
+        self._idempotency[key] = result
+        self._idempotency.move_to_end(key)
         while len(self._idempotency) > self._idempotency_capacity:
             self._idempotency.popitem(last=False)
 

@@ -8,6 +8,8 @@ Type=simple
 User=mobile-use
 Group=mobile-use
 WorkingDirectory=/opt/mobile-use-relay
+StateDirectory=mobile-use-relay
+Environment=MOBILE_USE_CLIENTS_FILE=/var/lib/mobile-use-relay/clients_auth.json
 EnvironmentFile=/etc/mobile-use-relay.env
 ExecStart=/opt/mobile-use-relay/.venv/bin/uvicorn server.main:app --host 127.0.0.1 --port 8788
 Restart=always

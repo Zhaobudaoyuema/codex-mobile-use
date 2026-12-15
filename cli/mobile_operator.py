@@ -1,4 +1,4 @@
-"""mobile-use 操作者 CLI（v0.9.0 纯后台虚拟屏默认模式）。
+"""mobile-use 操作者 CLI（默认使用后台虚拟屏）。
 
 通过 Relay 向 Android 执行器下发 status/observe/launch/tap/swipe/input/back 及主屏交接单步动作。
 默认所有界面动作均发往后台虚拟屏，不抢占用户主屏。
@@ -13,8 +13,11 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
@@ -35,6 +38,17 @@ except ImportError:
         sign_action as _sign_action,
         sign_refresh_proof as _sign_refresh_proof,
     )
+
+# Keep self-update usable if an earlier online update was interrupted.
+try:
+    if __package__:
+        from . import app_memory_rules as memory
+    else:
+        import app_memory_rules as memory
+except ImportError:
+    if "self-update" not in sys.argv:
+        raise SystemExit("missing app_memory_rules.py; run self-update or reinstall the complete Skill")
+
 
 USER_CONFIG_PATH = Path(
     os.environ.get(
@@ -454,7 +468,7 @@ def sync_skill_files(force=False, timeout=8):
     tok = operator_token()
 
     skill_dir = Path(__file__).resolve().parent
-    updated = []
+    updated, failed = [], []
     for rel, meta in manifest["files"].items():
         if not isinstance(meta, dict) or ".." in rel or rel.startswith("/") or rel == "operator.env":
             continue
@@ -465,6 +479,7 @@ def sync_skill_files(force=False, timeout=8):
             continue
         fc, raw = request_bytes(f"/api/mobile/skill/file?path={quote(rel)}", timeout=timeout, token=tok)
         if fc != 200 or hashlib.sha256(raw).hexdigest() != expected_sha:
+            failed.append(rel)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".sync.tmp")
@@ -472,6 +487,8 @@ def sync_skill_files(force=False, timeout=8):
         tmp.replace(dest)
         updated.append(rel)
 
+    if failed:
+        return {"status": "error", "reason": "incomplete_update", "failed": failed, "updated": updated}
     try:
         _save_json_file(
             SKILL_SYNC_STATE_PATH,
@@ -514,7 +531,24 @@ def dispatch(args):
             sync_skill_files(force=False, timeout=4)
         except Exception:
             pass
+    # The check and the successful launch must be serialized, including across
+    # separate CLI processes. Independent displays never share a network lock.
+    if args.command_name in _DISPLAY_SCOPED_COMMANDS | {"release-display", "take-from-main", "handoff-to-main"}:
+        key = f"{args.target_id}:{_state_slot(args)}"
+        with _file_lock(_loop_state_file(), key):
+            return _dispatch_in_slot(args)
+    return _dispatch_in_slot(args)
+
+
+def _dispatch_in_slot(args):
+    slot = _state_slot(args)
+    slot_before = _get_loop_slot_state(args.target_id, slot)
     action_type, action_fields = _build_action(args)
+    collision = _check_slot_collision(args, action_fields, slot_before)
+    if collision:
+        print_json({"status": 409, "body": collision})
+        return 1
+
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
     action.update(action_fields)
@@ -524,27 +558,41 @@ def dispatch(args):
     if args.command_name == "observe" and getattr(args, "som", None):
         body = _render_som_overlay(body, args.som)
     body = _save_vision_fallback_screenshot(args, body)
-    if args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
-        body = _apply_loop_guard(args, body)
+    ok = status == 200 and isinstance(body, dict) and body.get("status") == "ok"
+    result = body.get("result") if ok else None
     if args.command_name == "shortcut-run":
         body = _record_shortcut_outcome(args.name, status, body)
-    else:
-        _record_session_trace(args, action_type, action_fields, status, body)
-    if args.command_name == "release-display" and status == 200:
-        _reset_loop_state(args.target_id, _resolve_slot(args))
-        draft = _finalize_trace_draft(args.target_id, _resolve_slot(args))
-        if draft and isinstance(body, dict) and isinstance(body.get("result"), dict):
-            body["result"]["draftCreated"] = draft
-    if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
-        body = _attach_app_tips(args, body)
-    if (args.command_name in {"observe", "batch", "shortcut-run", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False)) and (getattr(args, "compact", False) or getattr(args, "match", None)):
+    if isinstance(result, dict):
+        if args.command_name == "release-display":
+            if result.get("released") is not False:
+                _finish_display(args, slot_before, result)
+            else:
+                ok = False
+        elif args.command_name == "device-status":
+            try:
+                _remember_active_displays(args.target_id, result)
+            except OSError:
+                result["slotStateWarning"] = "local_write_failed"
+        elif args.command_name in _DISPLAY_SCOPED_COMMANDS | {"take-from-main", "handoff-to-main"}:
+            try:
+                _record_slot_state(args, action_fields, result)
+                if not getattr(args, "foreground", False):
+                    _record_session_trace(args, action_type, action_fields, result, slot_before)
+            except OSError:
+                # A successful phone action must not be retried for a cache failure.
+                result["memoryWarning"] = "local_write_failed"
+            if args.command_name in {"launch", "open-url", "observe"}:
+                _sync_app_memory_from_relay(args.target_id, force=args.command_name != "observe")
+            if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
+                body = _attach_app_tips(args, body)
+    if isinstance(result, dict) and (getattr(args, "compact", False) or getattr(args, "match", None)):
         body = _compact_observation(body, getattr(args, "match", None))
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
     print_json({"status": status, "body": body})
     if args.command_name == "clipboard-clear":
-        return 0 if status == 200 and body.get("result", {}).get("changed") is True else 1
-    return 0 if status == 200 else 1
+        return 0 if ok and body.get("result", {}).get("changed") is True else 1
+    return 0 if ok else 1
 
 
 def _dispatch_raw(target_id, action, timeout=20):
@@ -797,12 +845,20 @@ _DISPLAY_SCOPED_COMMANDS = {
 
 
 def _resolve_slot(args):
-    return (
+    value = (
         getattr(args, "slot", None)
         or os.environ.get("MOBILE_USE_SLOT")
         or USER_CONFIG.get("MOBILE_USE_SLOT")
         or "default"
-    )
+    ).strip()
+    # Android maps malformed names to "default". Reject them before dispatch.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", value):
+        raise SystemExit("invalid --slot: use 1-32 letters, digits, underscores, dots or hyphens")
+    return value
+
+
+def _state_slot(args):
+    return ("foreground:" if getattr(args, "foreground", False) else "") + _resolve_slot(args)
 
 
 def _playbooks_file():
@@ -825,20 +881,206 @@ def _load_json_file(path, default):
 
 def _save_json_file(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            json.dump(data, tmp, ensure_ascii=False, indent=2)
+            tmp.close()
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _file_lock(path, key=""):
+    """An OS lock survives atomic replacement of the data file, not process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = "." + hashlib.sha256(key.encode()).hexdigest()[:16] if key else ""
+    with path.with_name(path.name + suffix + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _locked(path_fn):
+    """Short read-modify-write sections only. Never hold this during HTTP."""
+    def decorate(fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            with _file_lock(path_fn()):
+                return fn(*args, **kwargs)
+        return run
+    return decorate
 
 
 def _load_playbooks():
-    data = _load_json_file(_playbooks_file(), {"shortcuts": {}, "tips": {}, "drafts": {}, "traces": {}})
-    if not isinstance(data.get("shortcuts"), dict):
-        data["shortcuts"] = {}
-    if not isinstance(data.get("tips"), dict):
-        data["tips"] = {}
-    if not isinstance(data.get("drafts"), dict):
-        data["drafts"] = {}
-    if not isinstance(data.get("traces"), dict):
-        data["traces"] = {}
+    data = _load_json_file(_playbooks_file(), {})
+    for key in ("shortcuts", "tips", "drafts", "traces", "appMemoryByTarget", "memorySync"):
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
     return data
+
+
+_SLOT_COLLISION_WINDOW_SEC = 180
+_MEMORY_SYNC_TTL_SEC = 120
+
+
+def _get_loop_slot_state(target_id, slot):
+    state = _load_json_file(_loop_state_file(), {})
+    val = state.get(f"{target_id}:{slot}")
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def _suggest_slot_name(package_name):
+    pkg = (package_name or "").strip().lower()
+    if not pkg:
+        return "app2"
+    parts = [p for p in re.split(r"[^a-z0-9]+", pkg) if p and p not in {"com", "cn", "org", "net", "android", "app", "mobile", "client"}]
+    if not parts:
+        return "app2"
+    slug = parts[-1][:16]
+    return slug if slug not in {"default", "cloud"} else f"{slug}2"
+
+
+def _launch_packages(args, fields):
+    if args.command_name in {"launch", "open-url"}:
+        return [fields.get("packageName") or ""]
+    if args.command_name in {"batch", "shortcut-run"}:
+        return [
+            step.get("packageName") or "" for step in fields.get("steps", [])
+            if isinstance(step, dict) and step.get("type") in {"app.launch", "app.open_url"}
+        ]
+    return []
+
+
+def _check_slot_collision(args, fields, prev):
+    if getattr(args, "slot", None) or getattr(args, "force_slot", False) or getattr(args, "foreground", False):
+        return None
+    launches = _launch_packages(args, fields)
+    active = prev.get("lastPackage")
+    age = max(0, int(time.time()) - int(prev.get("updatedAt") or 0))
+    if not active or age >= _SLOT_COLLISION_WINDOW_SEC or not launches:
+        return None
+    # A URL without a package can resolve to another App. Require a separate
+    # slot (or an intentional override) while the default display is occupied.
+    target = next((pkg for pkg in launches if pkg != active), None)
+    if target is None:
+        return None
+    slot = _resolve_slot(args)
+    suggested = _suggest_slot_name(target)
+    if suggested == slot:
+        suggested += "2"
+    return {
+        "status": "error",
+        "error": {
+            "code": "slot_busy_other_app", "slot": slot, "activePackage": active,
+            "requestedPackage": target or None, "activeAgeSec": age, "suggestedSlot": suggested,
+            "message": (
+                f"默认槽位 {slot} 正在操作 {active}。请在 {args.command_name} 前加 --slot {suggested}，"
+                f"后续操作和释放都沿用 --slot {suggested}。"
+                + ("确认要替换原 App 时可加 --force-slot。" if args.command_name in {"launch", "open-url"} else "")
+            ),
+        },
+    }
+
+
+def _target_memory(data, target_id):
+    return data["appMemoryByTarget"].get(target_id, {})
+
+
+def _merge_memory(data, target_id, incoming):
+    data["appMemoryByTarget"][target_id] = memory.merge_apps(
+        _target_memory(data, target_id), incoming, int(time.time()),
+    )
+
+
+@_locked(_playbooks_file)
+def _cache_memory_response(target_id, apps):
+    # Reload after network I/O so another display's trace cannot be rolled back.
+    data = _load_playbooks()
+    _merge_memory(data, target_id, apps)
+    data["memorySync"][target_id] = int(time.time())
+    _save_playbooks(data)
+
+
+def _exchange_memory(target_id, method, *, package_name=None, force=False, timeout=3):
+    if not target_id or os.environ.get("MOBILE_USE_NO_MEMORY_SYNC") == "1":
+        return {"status": "skipped", "reason": "disabled"}
+    try:
+        data = _load_playbooks()
+        last = data["memorySync"].get(target_id, 0)
+        if method == "GET" and not force and 0 <= time.time() - last < _MEMORY_SYNC_TTL_SEC:
+            return {"status": "skipped", "reason": "recent"}
+        payload = None
+        if method == "POST":
+            apps = _target_memory(data, target_id)
+            if package_name:
+                apps = {package_name: apps.get(package_name, {})}
+            # Rebuild the wire format. Never send traces, tips, macros or UI text.
+            safe_apps = memory.merge_apps({}, apps, int(time.time()))
+            if not safe_apps:
+                return {"status": "skipped", "reason": "empty"}
+            payload = {"apps": safe_apps}
+        if not operator_token():
+            return {"status": "skipped", "reason": "no_token"}
+        code, body = _request_authed_json(
+            method, f"/api/mobile/memory/{quote(target_id, safe='')}", payload, timeout=timeout,
+        )
+        if (code != 200 or not isinstance(body, dict) or body.get("target_id") != target_id
+                or not isinstance(body.get("apps"), dict)):
+            return {"status": "error", "httpStatus": code}
+        _cache_memory_response(target_id, body["apps"])
+        return {"status": "ok", "apps": len(body["apps"])}
+    except (OSError, ValueError, TypeError) as exc:
+        return {"status": "error", "reason": type(exc).__name__}
+
+
+def _sync_app_memory_from_relay(target_id, force=False, timeout=3):
+    return _exchange_memory(target_id, "GET", force=force, timeout=timeout)
+
+
+def _push_app_memory_to_relay(target_id, package_name=None, timeout=4):
+    return _exchange_memory(target_id, "POST", package_name=package_name, timeout=timeout)
+
+
+def _lookup_element_at(slot_state, x, y):
+    """Reverse-lookup semantic (label, viewId) for a raw tap (x, y) using the previous observation's elements."""
+    elements = slot_state.get("lastElements") if isinstance(slot_state, dict) else None
+    if not isinstance(elements, dict) or not elements:
+        return "", ""
+    containing = []
+    nearest = None
+    nearest_d2 = 24.0 * 24.0
+    for el in elements.values():
+        if not isinstance(el, dict):
+            continue
+        lbl = (el.get("label") or "").strip()
+        vid = (el.get("viewId") or "").strip()
+        if not lbl and not vid:
+            continue
+        b = el.get("bounds")
+        if isinstance(b, dict):
+            x1, y1, x2, y2 = b.get("x1", 0), b.get("y1", 0), b.get("x2", 0), b.get("y2", 0)
+            if x1 <= x <= x2 and y1 <= y <= y2 and x2 > x1 and y2 > y1:
+                containing.append(((x2 - x1) * (y2 - y1), lbl, vid))
+            continue
+        cx, cy = el.get("x"), el.get("y")
+        if cx is not None and cy is not None:
+            d2 = (float(cx) - float(x)) ** 2 + (float(cy) - float(y)) ** 2
+            if d2 <= nearest_d2:
+                nearest_d2 = d2
+                nearest = (lbl, vid)
+    if containing:
+        containing.sort(key=lambda item: item[0])
+        return containing[0][1], containing[0][2]
+    if nearest is not None:
+        return nearest
+    return "", ""
 
 
 def _save_playbooks(data):
@@ -892,63 +1134,108 @@ def compute_ui_hash(nodes, package_name=""):
     return hasher.hexdigest()[:16]
 
 
-def _apply_loop_guard(args, body):
-    """Track uiHash across turns per (target_id, slot) and warn on stagnant loops."""
-    if not isinstance(body, dict) or body.get("status") != "ok":
-        return body
-    result = body.get("result")
-    if not isinstance(result, dict) or not isinstance(result.get("nodes"), (dict, list)):
-        return body
+def _cache_elements(result):
+    # Android sends numbered centers in elements, bounds and view IDs in nodes.
+    # Index both even if elements exists. Text children often label a wider button.
+    cached, by_center = {}, {}
+    for node in _walk_nodes(result.get("nodes")):
+        bounds = node.get("bounds")
+        if not isinstance(bounds, dict) or node.get("editable") or node.get("isPassword"):
+            continue
+        x1, y1, x2, y2 = (bounds.get(k, 0) for k in ("x1", "y1", "x2", "y2"))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        label = memory.navigation_label(node.get("text")) or memory.navigation_label(node.get("contentDescription"))
+        vid = memory.navigation_id(node.get("viewId"))
+        if not label and not vid:
+            continue
+        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+        entry = {"x": center[0], "y": center[1], "bounds": bounds, "label": label, "viewId": vid}
+        cached[f"n{len(cached)}"] = entry
+        by_center[center] = entry
+        if len(cached) >= 160:
+            break
+    for el in result.get("elements") or result.get("somElements") or []:
+        if not isinstance(el, dict) or "id" not in el:
+            continue
+        x, y = el.get("cx", el.get("x")), el.get("cy", el.get("y"))
+        if x is None or y is None:
+            continue
+        entry = {"x": x, "y": y}
+        if not el.get("editable") and not el.get("isPassword"):
+            entry.update(by_center.get((x, y), {}))
+            # Preserve the phone-supplied hint for tap-id / on-device safety
+            # checks. Only an allowlisted label can enter a learned route.
+            if el.get("label"):
+                entry["label"] = el["label"]
+            if el.get("viewId"):
+                entry["viewId"] = memory.navigation_id(el["viewId"])
+            if isinstance(el.get("bounds"), dict):
+                entry["bounds"] = el["bounds"]
+        cached[str(el["id"])] = entry
+    return cached
 
-    pkg = result.get("package") or result.get("packageName") or ""
-    ui_hash = compute_ui_hash(result["nodes"], pkg)
+
+@_locked(_loop_state_file)
+def _remember_active_displays(target_id, result):
+    bg = result.get("background")
+    if not isinstance(bg, dict) or not isinstance(bg.get("displays"), list):
+        return
+    state = _load_json_file(_loop_state_file(), {})
+    for display in bg["displays"]:
+        if not isinstance(display, dict) or not display.get("slot") or not display.get("package"):
+            continue
+        key = f"{target_id}:{display['slot']}"
+        previous = state.get(key, {})
+        if previous.get("lastPackage") != display["package"] or previous.get("displayId") != display.get("displayId"):
+            state[key] = {
+                "lastPackage": display["package"], "displayId": display.get("displayId"),
+                "updatedAt": int(time.time()),
+            }
+    _save_json_file(_loop_state_file(), state)
+
+
+@_locked(_loop_state_file)
+def _record_slot_state(args, fields, result):
+    """Touch every successful background action, including launches without observe."""
     state_path = _loop_state_file()
     state = _load_json_file(state_path, {})
-    slot_key = f"{args.target_id}:{_resolve_slot(args)}"
-    prev = state.get(slot_key) if isinstance(state.get(slot_key), dict) else None
-
-    if prev and prev.get("lastUiHash"):
-        changed = ui_hash != prev["lastUiHash"]
-        streak = 0 if changed else int(prev.get("unchangedStreak", 0)) + 1
-    else:
-        changed = None
-        streak = 0
-
-    cached_elements = {}
-    raw_elements = result.get("elements") or result.get("somElements")
-    if isinstance(raw_elements, list):
-        for el in raw_elements:
-            if isinstance(el, dict) and "id" in el:
-                cx = el.get("cx") if "cx" in el else el.get("x")
-                cy = el.get("cy") if "cy" in el else el.get("y")
-                if cx is not None and cy is not None:
-                    cached_elements[str(el["id"])] = {"x": cx, "y": cy, "label": el.get("label", "")}
-
-    state[slot_key] = {
-        "lastUiHash": ui_hash,
-        "unchangedStreak": streak,
-        "lastPackage": pkg,
-        "lastSnapshotId": result.get("snapshotId") or (prev.get("lastSnapshotId") if prev else None),
-        "lastElements": cached_elements or (prev.get("lastElements", {}) if prev else {}),
-        "updatedAt": int(time.time()),
+    slot_key = f"{args.target_id}:{_state_slot(args)}"
+    prev = state.get(slot_key, {})
+    launches = _launch_packages(args, fields)
+    pkg = result.get("package") or result.get("packageName") or (
+        launches[-1] if launches else prev.get("lastPackage", "")
+    )
+    current = {
+        "lastPackage": pkg, "updatedAt": int(time.time()),
+        "displayId": result.get("displayId", prev.get("displayId")),
     }
-    try:
-        _save_json_file(state_path, state)
-    except OSError:
-        pass
+    same_display = pkg == prev.get("lastPackage") and current["displayId"] == prev.get("displayId")
+    if isinstance(result.get("nodes"), (dict, list)):
+        ui_hash = compute_ui_hash(result["nodes"], pkg)
+        streak = 0
+        if same_display and prev.get("lastUiHash"):
+            result["screenChanged"] = ui_hash != prev["lastUiHash"]
+            if not result["screenChanged"]:
+                streak = int(prev.get("unchangedStreak", 0)) + 1
+        result.update(uiHash=ui_hash, unchangedStreak=streak)
+        current.update(lastUiHash=ui_hash, unchangedStreak=streak)
+        if streak >= _STAGNANT_THRESHOLD:
+            result["stagnantWarning"] = (
+                f"页面已连续 {streak} 次未发生变化（uiHash={ui_hash}）。"
+                "请勿原样重试，建议换入口、看视觉图或请用户接管。"
+            )
+    elif same_display and not launches:
+        for key in ("lastUiHash", "unchangedStreak"):
+            if key in prev:
+                current[key] = prev[key]
+    if result.get("snapshotId"):
+        current.update(lastSnapshotId=result["snapshotId"], lastElements=_cache_elements(result))
+    state[slot_key] = current
+    _save_json_file(state_path, state)
 
-    result["uiHash"] = ui_hash
-    if changed is not None:
-        result["screenChanged"] = changed
-    result["unchangedStreak"] = streak
-    if streak >= _STAGNANT_THRESHOLD:
-        result["stagnantWarning"] = (
-            f"页面已连续 {streak} 次未发生变化（uiHash={ui_hash}）。"
-            "请勿原样重试：建议改用 back、observe --som 视觉定位、换入口，或调用 handoff-to-main 请用户接管。"
-        )
-    return body
 
-
+@_locked(_loop_state_file)
 def _reset_loop_state(target_id, slot):
     state_path = _loop_state_file()
     state = _load_json_file(state_path, {})
@@ -962,26 +1249,76 @@ def _reset_loop_state(target_id, slot):
 
 
 def _attach_app_tips(args, body):
-    """Automatically surface saved App Tips when operating on a known package."""
+    """Automatically surface saved App Tips and compact semantic App Memory when operating on a known package."""
     if not isinstance(body, dict):
         return body
     result = body.get("result")
     if not isinstance(result, dict):
         return body
-    pkg = (
+    raw_pkg = (
         result.get("package")
         or result.get("packageName")
         or getattr(args, "package_name", None)
         or ""
     )
+    pkg = resolve_package_name(raw_pkg) if raw_pkg else ""
     if not pkg:
         return body
-    tips = _load_playbooks().get("tips", {}).get(pkg)
+    pb = _load_playbooks()
+    tips = pb.get("tips", {}).get(pkg)
     if tips:
-        result["appTips"] = list(tips)
+        result["appTips"] = list(tips[-5:])
+
+    mem = _target_memory(pb, args.target_id).get(pkg)
+    compact_mem = {}
+    if isinstance(mem, dict):
+        lessons = [x["text"] for x in (mem.get("lessons") or []) if isinstance(x, dict) and x.get("text")][:3]
+        if lessons:
+            compact_mem["lessons"] = lessons
+        routes = [
+            f"{r['summary']} (×{int(r.get('uses') or 1)})"
+            for r in (mem.get("routes") or [])
+            if isinstance(r, dict) and r.get("summary")
+        ][:2]
+        if routes:
+            compact_mem["routes"] = routes
+        sig = mem.get("signals") if isinstance(mem.get("signals"), dict) else {}
+        hints = []
+        vf = int(sig.get("visionFallbackCount") or 0)
+        if vf >= 2:
+            hints.append(f"该 App 部分页面节点稀疏（历史触发视觉回退 {vf} 次），遇图页建议直接看视觉图")
+        st = int(sig.get("stagnantCount") or 0)
+        if st >= 2:
+            hints.append(f"该 App 曾多次触发无变化停顿（{st} 次），切勿盲目重复点击同一位置")
+        if hints:
+            compact_mem["hints"] = hints
+        common = sig.get("commonElements") if isinstance(sig.get("commonElements"), dict) else {}
+        top_els = [k for k, _ in sorted(common.items(), key=lambda kv: kv[1], reverse=True)[:5]]
+        if top_els:
+            compact_mem["commonElements"] = top_els
+
+    # Drafts are local review candidates. Never execute a learned route automatically.
+    if args.command_name in {"launch", "open-url"}:
+        active_sc = [
+            name for name, sc in (pb.get("shortcuts") or {}).items()
+            if isinstance(sc, dict) and sc.get("package") == pkg and not sc.get("disabled")
+        ][:3]
+        if active_sc:
+            compact_mem["shortcuts"] = active_sc
+        drafts = [
+            did for did, draft in reversed(list(pb["drafts"].items()))
+            if draft.get("package") == pkg and draft.get("targetId", args.target_id) == args.target_id
+            and time.time() - draft.get("createdAt", 0) <= _DRAFT_TTL_SEC
+        ][:2]
+        if drafts:
+            compact_mem["drafts"] = drafts
+
+    if compact_mem:
+        result["appMemory"] = compact_mem
     return body
 
 
+@_locked(_playbooks_file)
 def shortcut_save(args):
     try:
         steps = json.loads(args.steps)
@@ -994,7 +1331,7 @@ def shortcut_save(args):
     data = _load_playbooks()
     entry = {"steps": steps, "updatedAt": int(time.time())}
     if args.package_name:
-        entry["package"] = args.package_name
+        entry["package"] = resolve_package_name(args.package_name)
     if args.description:
         entry["description"] = args.description
     data["shortcuts"][args.name] = entry
@@ -1011,6 +1348,7 @@ _DRAFT_MAX_ITEMS = 20
 _DRAFT_TTL_SEC = 30 * 24 * 3600
 
 
+@_locked(_playbooks_file)
 def _record_shortcut_outcome(name, http_status, body):
     """Track last 5 evaluable runs per shortcut; auto-trip circuit breaker on >=3/5 failures."""
     if http_status != 200 or not isinstance(body, dict):
@@ -1019,7 +1357,8 @@ def _record_shortcut_outcome(name, http_status, body):
     err_code = (body.get("error") or {}).get("code") if isinstance(body.get("error"), dict) else ""
     if status != "ok" and err_code in _TRANSIENT_NON_SHORTCUT_ERRORS:
         return body
-    outcome = "ok" if status == "ok" else "fail"
+    partial = isinstance(body.get("result"), dict) and "failedStepIndex" in body["result"]
+    outcome = "ok" if status == "ok" and not partial else "fail"
     data = _load_playbooks()
     entry = data["shortcuts"].get(name)
     if not isinstance(entry, dict):
@@ -1048,113 +1387,194 @@ def _record_shortcut_outcome(name, http_status, body):
     return body
 
 
-def _record_session_trace(args, action_type, action_fields, http_status, body):
-    """Capture abstract UI steps per (target_id, slot) to auto-draft reusable shortcuts on clean completion."""
-    slot_key = f"{args.target_id}:{_resolve_slot(args)}"
-    if args.command_name == "handoff-to-main":
-        data = _load_playbooks()
-        tr = data["traces"].setdefault(slot_key, {"steps": [], "package": "", "skipDraft": False, "inputIdx": 0})
-        tr["skipDraft"] = True
-        try:
-            _save_playbooks(data)
-        except OSError:
-            pass
-        return
-    if http_status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
-        return
-    if args.command_name not in {"launch", "tap", "tap-id", "double-tap", "swipe", "input", "key", "back", "scroll-to", "wait-for"}:
-        return
-    data = _load_playbooks()
-    tr = data["traces"].setdefault(slot_key, {"steps": [], "package": "", "skipDraft": False, "inputIdx": 0})
-    result = body.get("result") if isinstance(body.get("result"), dict) else {}
-    pkg = result.get("package") or result.get("packageName") or action_fields.get("packageName") or tr.get("package") or ""
-    if pkg:
-        tr["package"] = pkg
-    if args.command_name == "launch":
-        tr["steps"] = []
-        tr["skipDraft"] = False
-        tr["inputIdx"] = 0
-        tr["updatedAt"] = int(time.time())
-        try:
-            _save_playbooks(data)
-        except OSError:
-            pass
-        return
-    if len(tr.get("steps", [])) >= 8:
-        return
-    step = None
-    if action_type in {"ui.tap", "ui.double_tap"}:
-        step = {"type": action_type, "x": action_fields["x"], "y": action_fields["y"]}
-        if action_fields.get("targetLabel"):
-            step["targetLabel"] = action_fields["targetLabel"]
-    elif action_type == "ui.swipe":
-        step = {
-            "type": "ui.swipe",
-            "startX": action_fields["startX"], "startY": action_fields["startY"],
-            "endX": action_fields["endX"], "endY": action_fields["endY"],
-            "durationMs": action_fields.get("durationMs", 300),
-        }
-    elif action_type == "ui.input":
-        idx = int(tr.get("inputIdx", 0)) + 1
-        tr["inputIdx"] = idx
-        step = {"type": "ui.input", "text": f"{{{{input_{idx}}}}}"}
-        if action_fields.get("clear"):
-            step["clear"] = True
-        if action_fields.get("submit"):
-            step["submit"] = True
-    elif action_type == "ui.key":
-        step = {"type": "ui.key"}
-        if "key" in action_fields:
-            step["key"] = action_fields["key"]
-        elif "keyCode" in action_fields:
-            step["keyCode"] = action_fields["keyCode"]
-    elif action_type == "ui.back":
-        step = {"type": "ui.back"}
-    elif action_type in {"ui.wait_for", "ui.scroll_to"}:
-        step = {"type": action_type}
-        for k in ("matchText", "matchDesc", "matchViewId", "direction", "maxSwipes"):
-            if k in action_fields:
-                step[k] = action_fields[k]
-    if step is not None:
-        tr.setdefault("steps", []).append(step)
-        tr["updatedAt"] = int(time.time())
-        try:
-            _save_playbooks(data)
-        except OSError:
-            pass
+def _learn_action(tr, kind, fields, prev):
+    """Return a local draft step and a separate, shareable navigation hint."""
+    step = {"type": kind}
+    if kind in {"ui.tap", "ui.double_tap"}:
+        x, y = fields["x"], fields["y"]
+        step.update(x=x, y=y)
+        if not prev.get("lastSnapshotId") or fields.get("snapshotId") != prev["lastSnapshotId"]:
+            return step, ""
+        label, vid = _lookup_element_at(prev, x, y)
+        label = memory.navigation_label(fields.get("targetLabel") or label)
+        vid = memory.navigation_id(vid)
+        verb = "点" if kind == "ui.tap" else "双击"
+        if label:
+            step["targetLabel"] = label
+            return step, f"{verb}「{label}」"
+        if vid:
+            return step, f"{verb}[{vid}]"
+        return step, ""
+    if kind == "ui.swipe":
+        for key in ("startX", "startY", "endX", "endY", "durationMs"):
+            step[key] = fields[key]
+        dx, dy = step["endX"] - step["startX"], step["endY"] - step["startY"]
+        if max(abs(dx), abs(dy)) <= 60:
+            return step, "滑动"
+        if abs(dy) >= abs(dx):
+            return step, "向上滑" if dy < 0 else "向下滑"
+        return step, "向左滑" if dx < 0 else "向右滑"
+    if kind == "ui.input":
+        tr["inputIdx"] = tr.get("inputIdx", 0) + 1
+        step["text"] = "{{input_" + str(tr["inputIdx"]) + "}}"
+        for flag in ("clear", "submit"):
+            if fields.get(flag):
+                step[flag] = True
+        return step, "输入" + step["text"] + ("并提交" if step.get("submit") else "")
+    if kind == "ui.back":
+        return step, "返回"
+    if kind == "ui.key":
+        if fields.get("key") in {"enter", "delete", "tab", "escape"}:
+            step["key"] = fields["key"]
+            return step, f"按键({step['key']})"
+        if "keyCode" in fields:
+            return {**step, "keyCode": fields["keyCode"]}, ""
+        tr["skipMacro"] = True
+    if kind in {"ui.wait_for", "ui.scroll_to"}:
+        verb = "滚找" if kind == "ui.scroll_to" else "等待"
+        for key in ("matchText", "matchDesc"):
+            label = memory.navigation_label(fields.get(key))
+            if label:
+                step[key] = label
+                if fields.get("direction"):
+                    step["direction"] = fields["direction"]
+                return step, f"{verb}「{label}」"
+        vid = memory.navigation_id(fields.get("matchViewId"))
+        if vid:
+            return {**step, "matchViewId": vid}, f"{verb}[{vid}]"
+        # An arbitrary match string can be an order ID, a contact, or a query.
+        tr["skipMacro"] = True
+        return None, "滚动查找" if kind == "ui.scroll_to" else "等待页面"
+    return None, ""
 
 
-def _finalize_trace_draft(target_id, slot):
-    """Promote a clean >=3-step trace into a pending draft shortcut on release-display."""
-    slot_key = f"{target_id}:{slot}"
+@_locked(_playbooks_file)
+def _record_session_trace(args, action_type, fields, result, prev):
+    key = f"{args.target_id}:{_resolve_slot(args)}"
     data = _load_playbooks()
-    tr = data["traces"].pop(slot_key, None)
+    tr = data["traces"].get(key, {})
     now = int(time.time())
-    # Prune expired drafts
-    for did in list(data["drafts"].keys()):
-        if now - int(data["drafts"][did].get("createdAt", now)) > _DRAFT_TTL_SEC:
-            data["drafts"].pop(did, None)
-    draft = None
-    if isinstance(tr, dict) and not tr.get("skipDraft") and len(tr.get("steps") or []) >= 3:
+    launches = _launch_packages(args, fields)
+    pkg = result.get("package") or result.get("packageName") or (
+        launches[-1] if launches else prev.get("lastPackage") or tr.get("package")
+    )
+    changed_app = pkg and tr.get("package") and pkg != tr["package"]
+    if launches or changed_app or now - tr.get("updatedAt", now) >= _SLOT_COLLISION_WINDOW_SEC:
+        tr = {}
+    tr.update(package=pkg or "", updatedAt=now)
+    data["traces"][key] = tr
+    steps = tr.setdefault("steps", [])
+    route = tr.setdefault("semanticSteps", [])
+    if args.command_name == "handoff-to-main" or "failedStepIndex" in result:
+        tr["skipDraft"] = True
+    elif args.command_name in {"open-url", "batch", "shortcut-run", "long-press"}:
+        # Don't create a replayable macro with missing or private steps.
+        tr["skipMacro"] = True
+        if args.command_name == "open-url":
+            route.append("打开深链")
+    elif not changed_app and not launches:
+        step, semantic = _learn_action(tr, action_type, fields, prev)
+        if step and step["type"] in {"ui.tap", "ui.double_tap"}:
+            # Keep the indices even if a tap was unlabelled. A later back must
+            # not pop the previous valid label instead of that exploratory tap.
+            tr["beforeTap"] = [len(steps), len(route), prev.get("lastUiHash")]
+        if action_type == "ui.back" and tr.get("beforeTap"):
+            step_idx, route_idx, before_hash = tr.pop("beforeTap")
+            if len(steps) == step_idx + 1 or (before_hash and before_hash == result.get("uiHash")):
+                del steps[step_idx:]
+                del route[route_idx:]
+                step, semantic = None, ""
+        if step and len(steps) < memory.MAX_STEPS:
+            steps.append(step)
+        if semantic and len(route) < memory.MAX_STEPS and (not route or route[-1] != semantic):
+            route.append(semantic)
+    if result.get("visionFallback"):
+        tr["visionFallbackCount"] = tr.get("visionFallbackCount", 0) + 1
+        if len(route) < memory.MAX_STEPS and (not route or route[-1] != "截视觉图"):
+            route.append("截视觉图")
+    if result.get("stagnantWarning"):
+        tr["stagnantCount"] = tr.get("stagnantCount", 0) + 1
+    _save_playbooks(data)
+
+
+def _learn_app(data, target_id, pkg, tr, lesson, now):
+    prior = _target_memory(data, target_id).get(pkg, {})
+    learned = {}
+    if lesson:
+        hits = next((v["hits"] for v in prior.get("lessons", []) if v["text"] == lesson), 0)
+        learned["lessons"] = [{"text": lesson, "hits": hits + 1, "updatedAt": now}]
+    route = [] if tr.get("skipDraft") else tr.get("semanticSteps", [])
+    if memory.clean_steps(route):
+        uses = next((v["uses"] for v in prior.get("routes", []) if v["steps"] == route), 0)
+        learned["routes"] = [{"steps": route, "uses": uses + 1, "updatedAt": now}]
+    signals = prior.get("signals", {})
+    elements = dict(signals.get("commonElements", {}))
+    for item in route:
+        if item.startswith(("点「", "双击「")) and memory.safe_step(item):
+            label = item.split("「", 1)[1][:-1]
+            elements[label] = elements.get(label, 0) + 1
+    learned["signals"] = {
+        name: signals.get(name, 0) + tr.get(name, 0)
+        for name in ("visionFallbackCount", "stagnantCount")
+    }
+    learned["signals"]["commonElements"] = elements
+    _merge_memory(data, target_id, {pkg: learned})
+    merged = _target_memory(data, target_id).get(pkg, {})
+    return next((v for v in merged.get("routes", []) if v["steps"] == route), None)
+
+
+@_locked(_playbooks_file)
+def _finalize_trace_draft(args, slot_before):
+    data = _load_playbooks()
+    key = f"{args.target_id}:{_resolve_slot(args)}"
+    tr = data["traces"].pop(key, {})
+    now = int(time.time())
+    tracked = tr.get("package") or slot_before.get("lastPackage")
+    pkg = resolve_package_name(args.package_name or tracked)
+    summary = {}
+    if tracked != pkg or now - tr.get("updatedAt", now) >= _SLOT_COLLISION_WINDOW_SEC:
+        tr = {}
+    if not memory.valid_package(pkg):
+        if args.lesson:
+            summary["lessonSkipped"] = "missing_package"
+        _save_playbooks(data)
+        return None, summary
+    lesson = memory.lesson_text(args.lesson)
+    if args.lesson and not lesson:
+        summary["lessonSkipped"] = "sensitive_or_invalid_lesson"
+    route = _learn_app(data, args.target_id, pkg, tr, lesson, now)
+    if lesson:
+        summary["lessonSaved"] = {"package": pkg, "text": lesson}
+    if route:
+        summary["routeLearned"] = route
+    drafts = data["drafts"]
+    for did in list(drafts):
+        if now - int(drafts[did].get("createdAt", now)) > _DRAFT_TTL_SEC:
+            drafts.pop(did)
+    if not tr.get("skipDraft") and not tr.get("skipMacro") and len(tr.get("steps", [])) >= 3:
         draft_id = f"draft-{uuid.uuid4().hex[:8]}"
         draft = {
-            "draftId": draft_id,
-            "package": tr.get("package", ""),
-            "steps": tr["steps"][:8],
-            "stepCount": len(tr["steps"][:8]),
-            "createdAt": now,
+            "draftId": draft_id, "package": pkg, "targetId": args.target_id, "createdAt": now,
+            "steps": tr["steps"], "stepCount": len(tr["steps"]),
+            "semanticSteps": tr.get("semanticSteps", []),
         }
-        data["drafts"][draft_id] = draft
-        # Cap total drafts at _DRAFT_MAX_ITEMS
-        if len(data["drafts"]) > _DRAFT_MAX_ITEMS:
-            oldest = sorted(data["drafts"].items(), key=lambda kv: kv[1].get("createdAt", 0))
-            for old_id, _ in oldest[: len(data["drafts"]) - _DRAFT_MAX_ITEMS]:
-                data["drafts"].pop(old_id, None)
+        drafts[draft_id] = summary["draftCreated"] = draft
+        while len(drafts) > _DRAFT_MAX_ITEMS:
+            drafts.pop(min(drafts, key=lambda k: drafts[k].get("createdAt", 0)))
+    _save_playbooks(data)
+    return pkg, summary
+
+
+def _finish_display(args, slot_before, result):
     try:
-        _save_playbooks(data)
+        _reset_loop_state(args.target_id, _resolve_slot(args))
+        pkg, summary = _finalize_trace_draft(args, slot_before)
     except OSError:
-        pass
-    return draft
+        result["memorySync"] = {"status": "error", "reason": "local_write_failed"}
+        return
+    result.update(summary)
+    if pkg:
+        result["memorySync"] = _push_app_memory_to_relay(args.target_id, package_name=pkg)
 
 
 def shortcut_list(args):
@@ -1176,6 +1596,7 @@ def shortcut_drafts(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def shortcut_accept(args):
     data = _load_playbooks()
     draft = data["drafts"].pop(args.draft_id, None)
@@ -1198,6 +1619,7 @@ def shortcut_accept(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def shortcut_dismiss(args):
     data = _load_playbooks()
     removed = data["drafts"].pop(args.draft_id, None)
@@ -1209,6 +1631,7 @@ def shortcut_dismiss(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def shortcut_reset(args):
     data = _load_playbooks()
     entry = data["shortcuts"].get(args.name)
@@ -1224,6 +1647,7 @@ def shortcut_reset(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def shortcut_delete(args):
     data = _load_playbooks()
     removed = data["shortcuts"].pop(args.name, None)
@@ -1235,21 +1659,60 @@ def shortcut_delete(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def tip_add(args):
+    # Legacy notes are local. They were never authored for cloud sharing.
     tip = args.tip.strip()
     if not tip:
         print_json({"status": "error", "detail": "tip must not be empty"})
         return 1
+    pkg = resolve_package_name(args.package_name)
     data = _load_playbooks()
-    tips = data["tips"].setdefault(args.package_name, [])
+    tips = data["tips"].setdefault(pkg, [])
     if tip not in tips:
         tips.append(tip)
         _save_playbooks(data)
-    print_json({"status": "ok", "package": args.package_name, "tips": tips})
+    print_json({"status": "ok", "package": pkg, "tips": tips})
     return 0
 
 
+def _memory_target(args):
+    return args.target_id or os.getenv("MOBILE_USE_DEFAULT_DEVICE_ID") or USER_CONFIG.get("MOBILE_USE_DEFAULT_DEVICE_ID")
+
+
+def memory_show(args):
+    data = _load_playbooks()
+    target_id = _memory_target(args)
+    if not target_id and len(data["appMemoryByTarget"]) == 1:
+        target_id = next(iter(data["appMemoryByTarget"]))
+    if not target_id:
+        print_json({"status": "error", "detail": "select a phone with --target-id"})
+        return 1
+    apps = _target_memory(data, target_id)
+    output = {"status": "ok", "targetId": target_id}
+    if args.package_name:
+        pkg = resolve_package_name(args.package_name)
+        output.update(package=pkg, memory=apps.get(pkg, {}))
+    else:
+        output["apps"] = apps
+    print_json(output)
+    return 0
+
+
+def memory_sync(args):
+    target_id = _memory_target(args)
+    if not target_id:
+        print_json({"status": "error", "detail": "target_id required"})
+        return 1
+    pull = _sync_app_memory_from_relay(target_id, force=True, timeout=10)
+    push = _push_app_memory_to_relay(target_id, timeout=10) if pull["status"] == "ok" else {"status": "skipped"}
+    ok = pull["status"] == "ok" and (push["status"] == "ok" or push.get("reason") == "empty")
+    print_json({"status": "ok" if ok else "error", "targetId": target_id, "pull": pull, "push": push})
+    return 0 if ok else 1
+
+
 def tip_list(args):
+    args.package_name = resolve_package_name(args.package_name)
     all_tips = _load_playbooks().get("tips", {})
     if args.package_name:
         print_json({"status": "ok", "package": args.package_name, "tips": all_tips.get(args.package_name, [])})
@@ -1258,7 +1721,9 @@ def tip_list(args):
     return 0
 
 
+@_locked(_playbooks_file)
 def tip_delete(args):
+    args.package_name = resolve_package_name(args.package_name)
     data = _load_playbooks()
     tips = data["tips"].get(args.package_name)
     if not tips:
@@ -1283,8 +1748,8 @@ def tip_delete(args):
 
 def _build_action(args):
     action_type, fields = _build_action_fields(args)
-    slot = getattr(args, "slot", None) or os.environ.get("MOBILE_USE_SLOT") or USER_CONFIG.get("MOBILE_USE_SLOT")
-    if slot:
+    slot = _resolve_slot(args)
+    if slot != "default" or getattr(args, "slot", None):
         fields["displaySlot"] = slot
     if getattr(args, "observe", False):
         fields["observeAfter"] = True
@@ -1361,12 +1826,14 @@ def _build_action_fields(args):
             "y": args.y,
         }
     if args.command_name == "tap-id":
-        slot_key = f"{args.target_id}:{_resolve_slot(args)}"
+        slot_key = f"{args.target_id}:{_state_slot(args)}"
         slot_state = _load_json_file(_loop_state_file(), {}).get(slot_key, {})
         elements = slot_state.get("lastElements") if isinstance(slot_state, dict) else None
         el = elements.get(str(args.element_id)) if isinstance(elements, dict) else None
         if not el:
             raise SystemExit(f"element id {args.element_id} not found in cached observation for {slot_key}; run observe first")
+        if args.snapshot_id and args.snapshot_id != slot_state.get("lastSnapshotId"):
+            raise SystemExit("snapshotId does not match cached elements; run observe first")
         snap = args.snapshot_id or slot_state.get("lastSnapshotId")
         if not snap:
             raise SystemExit("no cached snapshotId; pass --snapshot-id or run observe first")
@@ -1548,6 +2015,7 @@ def build_parser():
     launch = sub.add_parser("launch", help="launch an app on the background virtual display")
     launch.add_argument("target_id")
     launch.add_argument("package_name")
+    launch.add_argument("--force-slot", action="store_true", help="allow replacing another recently active app in the default slot")
     launch.add_argument("--timeout", type=float, default=10)
     add_observe_after_flags(launch)
     add_display_flags(launch)
@@ -1556,6 +2024,7 @@ def build_parser():
     open_url.add_argument("target_id")
     open_url.add_argument("url")
     open_url.add_argument("--package-name", default=None, help="optional target package name")
+    open_url.add_argument("--force-slot", action="store_true", help="allow replacing another recently active app in the default slot")
     open_url.add_argument("--timeout", type=float, default=10)
     add_observe_after_flags(open_url)
     add_display_flags(open_url)
@@ -1576,6 +2045,8 @@ def build_parser():
 
     release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
     release.add_argument("target_id")
+    release.add_argument("--lesson", default=None, help="optional concise 1-line App navigation lesson/pitfall to remember & share across computers")
+    release.add_argument("--package-name", default=None, help="optional package name to attach --lesson to")
     release.add_argument("--timeout", type=float, default=10)
 
     back = sub.add_parser("back", help="press back on background virtual display")
@@ -1753,6 +2224,13 @@ def build_parser():
     t_del.add_argument("package_name")
     t_del.add_argument("index", type=int, nargs="?", default=None)
     t_del.add_argument("--all", action="store_true", help="delete all tips for this package")
+
+    m_show = sub.add_parser("memory-show", help="show learned semantic App memory (lessons, routes, signals)")
+    m_show.add_argument("package_name", nargs="?", default=None)
+    m_show.add_argument("--target-id", default=None, help="select one phone (defaults to the paired device)")
+
+    m_sync = sub.add_parser("memory-sync", help="pull and push shared App memory with Relay")
+    m_sync.add_argument("target_id", nargs="?", default=None)
     return parser
 
 
@@ -1791,6 +2269,10 @@ def main():
         return tip_list(args)
     if args.command_name == "tip-delete":
         return tip_delete(args)
+    if args.command_name == "memory-show":
+        return memory_show(args)
+    if args.command_name == "memory-sync":
+        return memory_sync(args)
     if args.command_name in {
         "device-status", "diag", "apps", "launch", "open-url", "take-from-main", "handoff-to-main", "release-display",
         "observe", "tap", "tap-id", "double-tap", "swipe", "long-press", "input", "key", "wait-for", "scroll-to", "batch", "shortcut-run",

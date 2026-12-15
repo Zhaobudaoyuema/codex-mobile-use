@@ -1,6 +1,6 @@
 """mobile-use Relay FastAPI 服务入口。
 
-独立于 本地 三仓与 ClawSocial 现网;无 DB,relay 纯 in-memory。
+动作只在内存中中转，授权和按手机隔离的导航经验持久化到文件。
 启动:uvicorn server.main:app --port 8788
 """
 from __future__ import annotations
@@ -17,6 +17,8 @@ from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, W
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from cli.app_memory_rules import MAX_APPS
+from .app_memory import AppMemoryStore
 from .client_auth import ClientAuthError, ClientAuthStore
 from .relay import MobileRelay, RelayError
 
@@ -54,6 +56,10 @@ class ClientAuthRefreshIn(BaseModel):
     sig: str = Field(..., min_length=128, max_length=128)
 
 
+class AppMemoryMergeIn(BaseModel):
+    apps: dict[str, dict] = Field(max_length=MAX_APPS)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="mobile-use relay",
@@ -64,6 +70,7 @@ def create_app() -> FastAPI:
     )
     app.state.mobile_relay = MobileRelay()
     app.state.client_auth = ClientAuthStore()
+    app.state.app_memory = AppMemoryStore()
     app.include_router(router)
     app.include_router(ws_router)
 
@@ -95,7 +102,7 @@ def _list_skill_files(base: Path) -> dict[str, Path]:
     allowed: dict[str, Path] = {}
     if not base.is_dir():
         return allowed
-    for name in ("SKILL.md", "mobile_operator.py", "e2e_signer.py", "start_background_helper.py", "INSTALL.md"):
+    for name in ("SKILL.md", "app_memory_rules.py", "mobile_operator.py", "e2e_signer.py", "start_background_helper.py", "INSTALL.md"):
         p = base / name
         if p.is_file():
             allowed[name] = p
@@ -134,6 +141,17 @@ async def skill_file(
     if target is None or not target.is_file():
         raise HTTPException(status_code=404, detail="skill_file_not_found")
     return FileResponse(target, media_type="application/octet-stream", filename=None)
+
+
+def _require_target_access(client: dict | None, target_id: str) -> None:
+    if client is None:
+        return
+    bound_target = client.get("target_id")
+    if not bound_target or bound_target != target_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "forbidden_target", "message": "this computer is not authorized for the requested phone"},
+        )
 
 
 def _client_auth_from_request(request: Request) -> ClientAuthStore:
@@ -265,9 +283,12 @@ async def list_targets(
     request: Request,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization, request)
+    client = _require_operator_token(authorization, request)
     relay = _relay_from_request(request)
-    return {"targets": relay.list_targets()}
+    targets = relay.list_targets()
+    if client is not None:
+        targets = [t for t in targets if t.get("id") == client.get("target_id")]
+    return {"targets": targets}
 
 
 @router.get("/targets/{target_id}")
@@ -276,9 +297,46 @@ async def target_status(
     target_id: str,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization, request)
+    client = _require_operator_token(authorization, request)
+    _require_target_access(client, target_id)
     relay = _relay_from_request(request)
     return relay.target_status(target_id)
+
+
+def _memory_store(request: Request, authorization: str | None, target_id: str) -> AppMemoryStore:
+    client = _require_operator_token(authorization, request)
+    if client is None:
+        raise HTTPException(status_code=401, detail="client_auth_required")
+    _require_target_access(client, target_id)
+    return request.app.state.app_memory
+
+
+@router.get("/memory/{target_id}")
+async def get_app_memory(
+    request: Request,
+    target_id: str,
+    authorization: str | None = Header(default=None),
+):
+    store = _memory_store(request, authorization, target_id)
+    try:
+        return store.get_target_memory(target_id)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="app_memory_unavailable") from exc
+
+
+@router.post("/memory/{target_id}")
+async def merge_app_memory(
+    request: Request,
+    target_id: str,
+    payload: AppMemoryMergeIn,
+    authorization: str | None = Header(default=None),
+):
+    store = _memory_store(request, authorization, target_id)
+    try:
+        merged = store.merge_target_memory(target_id, payload.apps)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="app_memory_unavailable") from exc
+    return {"status": "ok", **merged}
 
 
 @router.post("/dispatch")
@@ -287,7 +345,8 @@ async def dispatch_action(
     payload: DispatchActionIn,
     authorization: str | None = Header(default=None),
 ):
-    _require_operator_token(authorization, request)
+    client = _require_operator_token(authorization, request)
+    _require_target_access(client, payload.target_id)
     relay = _relay_from_request(request)
     action = dict(payload.action)
     src_ip = _real_client_ip(request)

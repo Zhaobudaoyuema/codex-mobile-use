@@ -6,6 +6,8 @@
 """
 import asyncio
 import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -17,7 +19,7 @@ import pytest
 import uvicorn
 import websockets
 
-from server.main import app
+from server.main import app, create_app
 from server.relay import MobileRelay
 
 REPO = Path(__file__).resolve().parents[2]
@@ -30,8 +32,8 @@ def _free_port() -> int:
 
 
 class _Server:
-    def __init__(self, port):
-        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    def __init__(self, port, application=app):
+        config = uvicorn.Config(application, host="127.0.0.1", port=port, log_level="error")
         self.server = uvicorn.Server(config)
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
@@ -49,6 +51,17 @@ class _Server:
     def stop(self):
         self.server.should_exit = True
         self.thread.join(timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def isolate_cli(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("MOBILE_USE_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("MOBILE_USE_ALLOW_INSECURE_DEV", "1")
+    monkeypatch.setenv("MOBILE_USE_NO_AUTO_UPDATE", "1")
+    for name in ("CONFIG", "PLAYBOOKS", "SYNC_STATE", "STATE_FILE", "CLIENTS_FILE", "MEMORY_FILE"):
+        monkeypatch.setenv("MOBILE_USE_" + name, str(tmp_path / name))
 
 
 @pytest.mark.e2e
@@ -150,6 +163,107 @@ def test_e2e_roundtrip():
 
         dev.cancel()
 
+    try:
+        asyncio.run(inner())
+    finally:
+        srv.stop()
+
+
+@pytest.mark.e2e
+def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
+    """Two CLI processes race, then a second authorized PC reads the winner's lesson."""
+    from cli.e2e_signer import generate_keypair_hex
+
+    monkeypatch.delenv("MOBILE_USE_ALLOW_INSECURE_DEV")
+    application = create_app()
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    srv = _Server(port, application)
+    auth = application.state.client_auth
+    phone = "dev-parallel"
+    envs = []
+    for pc in ("alpha", "beta"):
+        _, pub = generate_keypair_hex()
+        code = f"FLY-TEST-{pc}"
+        auth.register_pairing_code(phone, code)
+        rid, _, _ = auth.submit_auth_request(
+            code=code, client_id=pc, name=pc, slot="cloud", pubkey=pub,
+            hostname=pc, os_info="Linux", username=pc, machine_fingerprint=pc, source_ip="127.0.0.1",
+        )
+        auth.decide_auth_request(phone, rid, approved=True, trusted=False)
+        envs.append(dict(
+            os.environ, MOBILE_USE_OPERATOR_TOKEN=auth.poll_auth_request(rid)["access_token"],
+            MOBILE_USE_PLAYBOOKS=str(tmp_path / (pc + ".json")),
+            MOBILE_USE_STATE_FILE=str(tmp_path / (pc + ".state")),
+            MOBILE_USE_SLOT="cloud",
+        ))
+    script = tmp_path / "skill" / "mobile_operator.py"
+    script.parent.mkdir()
+    for src in ("mobile_operator.py", "e2e_signer.py"):
+        shutil.copy(REPO / "cli" / src, script.parent)
+
+    async def cli(pc, *argv):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(script), "--base-url", base, *argv,
+            cwd=script.parent, env=envs[pc], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=12)
+        assert out, err.decode()
+        return proc.returncode, json.loads(out)
+
+    async def serve_phone(ws, launches):
+        async for wire in ws:
+            msg = json.loads(wire)
+            if msg.get("type") != "action":
+                continue
+            action = msg["action"]
+            if action["type"] == "app.launch":
+                launches.append(action["packageName"])
+                # Keep the first call in flight long enough for the second CLI to start.
+                await asyncio.sleep(0.2)
+                result = {"packageName": action["packageName"], "changed": True}
+            else:
+                assert action["type"] == "display.release"
+                result = {"released": True}
+            await ws.send(json.dumps({
+                "type": "result", "request_id": msg["request_id"], "status": "ok", "result": result,
+            }))
+
+    async def inner():
+        rc, update = await cli(0, "self-update")
+        assert rc == 0 and "app_memory_rules.py" in update["updated"]
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/mobile/target?id={phone}") as ws:
+            assert json.loads(await ws.recv())["type"] == "registered"
+            launches = []
+            device = asyncio.create_task(serve_phone(ws, launches))
+            try:
+                first, second = await asyncio.gather(
+                    cli(0, "launch", phone, "美团"), cli(0, "launch", phone, "淘宝"),
+                )
+                assert sorted([first[0], second[0]]) == [0, 1]
+                blocked = first if first[0] else second
+                assert blocked[1]["body"]["error"]["code"] == "slot_busy_other_app"
+                assert len(launches) == 1
+                winner = launches[0]
+                rc, release = await cli(0, "release-display", phone, "--lesson", "在首页打开搜索")
+                assert rc == 0 and release["body"]["result"]["memorySync"]["status"] == "ok"
+                rc, launch = await cli(1, "launch", phone, winner)
+                assert rc == 0
+                assert launch["body"]["result"]["appMemory"]["lessons"] == ["在首页打开搜索"]
+                # Concurrent writes to two distinct slots must both survive.
+                await asyncio.gather(
+                    cli(0, "--slot", "red", "launch", phone, "美团"),
+                    cli(0, "--slot", "blue", "launch", phone, "淘宝"),
+                )
+                state = json.loads((tmp_path / "alpha.state").read_text())
+                assert state[phone + ":red"]["lastPackage"] == "com.sankuai.meituan"
+                assert state[phone + ":blue"]["lastPackage"] == "com.taobao.taobao"
+                assert len(json.loads((tmp_path / "alpha.json").read_text())["traces"]) == 2
+            finally:
+                await ws.close()
+                await device
+
+    srv.start()
     try:
         asyncio.run(inner())
     finally:

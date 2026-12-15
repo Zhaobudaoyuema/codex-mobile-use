@@ -222,6 +222,8 @@ def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
                 # Keep the first call in flight long enough for the second CLI to start.
                 await asyncio.sleep(0.2)
                 result = {"packageName": action["packageName"], "changed": True}
+            elif action["type"] == "app.handoff_to_main":
+                result = {"takeoverId": "takeover-1"}
             else:
                 assert action["type"] == "display.release"
                 result = {"released": True}
@@ -250,6 +252,17 @@ def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
                 rc, launch = await cli(1, "launch", phone, winner)
                 assert rc == 0
                 assert launch["body"]["result"]["appMemory"]["lessons"] == ["在首页打开搜索"]
+                rc, _ = await cli(1, "handoff-to-main", phone, "--reason", "登录接管，不记录原文")
+                assert rc == 0
+                rc, report = await cli(1, "review", phone)
+                assert rc == 0 and report["review"]["authHandoff"]
+                rc, saved = await cli(1, "release-display", phone)
+                assert rc == 0 and saved["body"]["result"]["lessonSource"] == "automatic"
+                rc, recalled = await cli(0, "launch", phone, winner)
+                shared = recalled["body"]["result"]["appMemory"]
+                assert rc == 0 and report["review"]["suggestedLesson"] in shared["lessons"]
+                assert "不记录原文" not in str(shared) and "recentHandoffs" not in shared
+                assert (await cli(0, "release-display", phone))[0] == 0
                 # Concurrent writes to two distinct slots must both survive.
                 await asyncio.gather(
                     cli(0, "--slot", "red", "launch", phone, "美团"),

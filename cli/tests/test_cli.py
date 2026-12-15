@@ -833,3 +833,152 @@ def test_auto_hints_and_stale_element_eviction(monkeypatch, capsys):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.fixture
+def review_cli(monkeypatch, capsys):
+    """Each command reads the previous command's persisted state."""
+    import json
+
+    calls = []
+    page = [{"text": "商品详情"}]
+
+    def dispatch(target, action, **kwargs):
+        kind = action["type"]
+        calls.append(kind)
+        result = {"package": "com.taobao.taobao", "displayId": 11}
+        if kind == "ui.observe" or action.get("observeAfter"):
+            result.update(nodes=page, snapshotId="snap")
+        if kind == "app.handoff_to_main":
+            result["takeoverId"] = "t"
+        if kind == "device.status":
+            result["background"] = {"lastReturnedTakeoverId": "t"}
+        if kind == "display.release":
+            result["released"] = True
+        return 200, {"status": "ok", "result": result}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
+
+    def run(command, *args, slot="shop", phone="phone", rc=0):
+        monkeypatch.setattr(sys, "argv", ["cli", "--slot", slot, command, phone, *args])
+        assert mobile_operator.main() == rc
+        out = json.loads(capsys.readouterr().out)
+        if command == "review":
+            return out
+        return out["body"]["error" if rc else "result"]
+
+    return run, page, calls
+
+
+def test_review_taobao_handoff_replay_and_automatic_lesson(review_cli):
+    run, page, calls = review_cli
+    swipe = ("swipe", "405", "1400", "405", "450", "--snapshot-id", "snap")
+    run("launch", "淘宝", "--observe")
+    run("handoff-to-main", "--wait", "--reason", "拖放图片验证，私密信息13800000000")
+    run(*swipe)
+    page[:] = [{"text": "图文详情"}]
+    run("observe")
+    run(*swipe)
+    page[:] = [{"text": "本机号码一键登录"}, {"text": "其他登录方式"}]
+    assert run("observe", "--compact", "--match", "商品")["actionStop"] == "user_takeover_required"
+    before = len(calls)
+    for _ in range(10):
+        assert run(*swipe, rc=1)["code"] == "user_takeover_required"
+    assert len(calls) == before
+    page[:] = [{"text": "详情"}]
+    assert run("handoff-to-main", "--wait", "--reason", "请接管")["takeoverReturned"]
+    before = len(calls)
+    report = run("review")["review"]
+    assert run("review")["review"] == report
+    assert run("review", slot="other")["status"] == run("review", phone="other")["status"] == "empty"
+    assert len(calls) == before
+    assert report["recentHandoffs"] == [
+        {"category": "verification", "precedingSwipes": 0, "returned": True},
+        {"category": "login", "precedingSwipes": 2, "returned": True},
+    ]
+    assert report["swipes"] == report["maxSwipeRun"] == 2
+    assert "连续滑动" in report["suggestedLesson"]
+    assert "私密信息" not in str(mobile_operator._load_playbooks())
+    run(*swipe)
+    release = run("release-display")
+    assert "draftCreated" not in release and "routeLearned" not in release
+    assert release["lessonSource"] == "automatic"
+    assert run("review")["status"] == "empty"
+    assert run("launch", "淘宝")["appMemory"]["lessons"] == [report["suggestedLesson"]]
+
+
+def test_review_gesture_guard_ignores_reads_and_resets_on_change(review_cli):
+    run, page, calls = review_cli
+    page[:] = [{"text": "登录"}, {"text": "商品详情"}]
+    for _ in range(4):
+        assert "actionStop" not in run("observe")
+    tap = ("tap", "40", "50", "--snapshot-id", "snap", "--observe")
+    assert "actionStop" not in run(*tap)
+    assert run(*tap)["actionStop"] == "repeated_gesture"
+    run("observe")
+    before = len(calls)
+    assert run(*tap, rc=1)["code"] == "repeated_gesture"
+    assert len(calls) == before
+    run(*tap, slot="second")
+    page[:] = [{"text": "购物车"}]
+    run("observe")
+    assert "actionStop" not in run(*tap)
+    assert "重复手势" in run("review")["review"]["suggestedLesson"]
+    release = run("release-display", "--lesson", "点击无效时先检查遮挡")
+    assert release["lessonSource"] == "agent"
+    assert release["lessonSaved"]["text"] == "点击无效时先检查遮挡"
+
+
+def test_swipe_guard_across_commands_and_invalid_lesson(review_cli):
+    run, page, calls = review_cli
+    run("observe")
+    swipe = ("swipe", "45", "600", "45", "90", "--snapshot-id", "snap")
+    for _ in range(2):
+        run(*swipe)
+        run("observe")
+    assert run(*swipe, rc=1)["code"] == "repeated_gesture"
+    run("swipe", "45", "90", "45", "600", "--snapshot-id", "snap")
+    release = run("release-display", "--lesson", "验证码 123456")
+    assert "lessonSkipped" in release and "lessonSaved" not in release
+    run(*swipe)
+
+
+def test_review_expiration_and_no_unverified_success(review_cli, monkeypatch):
+    run, page, calls = review_cli
+    page[:] = [{"text": "请拖动滑块完成验证"}]
+    assert run("observe")["actionStop"] == "user_takeover_required"
+    run("handoff-to-main", "--reason", "请完成验证")
+    report = run("review")["review"]
+    assert report["recentHandoffs"][0]["returned"] is False
+    assert "验证通过" not in report["suggestedLesson"]
+    future = mobile_operator.time.time() + 181
+    monkeypatch.setattr(mobile_operator.time, "time", lambda: future)
+    assert run("review")["status"] == "empty"
+    assert "lessonSaved" not in run("release-display")
+
+
+def test_review_preserves_history_while_handoff_waits(review_cli, monkeypatch):
+    run, _, _ = review_cli
+    run("observe")
+    run("swipe", "45", "600", "45", "90", "--snapshot-id", "snap")
+    clock = [mobile_operator.time.time()]
+    monkeypatch.setattr(mobile_operator.time, "time", lambda: clock[0])
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 185))
+    run("handoff-to-main", "--reason", "请登录", "--wait", "--wait-timeout", "200")
+    assert run("review")["review"]["recentHandoffs"] == [
+        {"category": "login", "precedingSwipes": 1, "returned": True}
+    ]
+
+
+@pytest.mark.parametrize("pkg", ["com.taobao.taobao", "com.example.other"])
+def test_replaced_display_drops_old_review(review_cli, pkg):
+    run, _, _ = review_cli
+    run("observe")
+    run("handoff-to-main", "--reason", "登录")
+    assert run("review")["review"]["authHandoff"]
+    mobile_operator._remember_active_displays("phone", {"background": {
+        "displays": [{"slot": "shop", "displayId": 42, "package": pkg}],
+    }})
+    assert run("review")["status"] == "empty"
+    assert "lessonSaved" not in run("release-display")

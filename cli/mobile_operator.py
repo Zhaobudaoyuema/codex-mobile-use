@@ -548,6 +548,10 @@ def _dispatch_in_slot(args):
     if collision:
         print_json({"status": 409, "body": collision})
         return 1
+    stop = _action_stop(action_type, action_fields, slot_before)
+    if stop:
+        print_json({"status": 409, "body": {"status": "error", "error": stop}})
+        return 1
 
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
@@ -575,7 +579,7 @@ def _dispatch_in_slot(args):
                 result["slotStateWarning"] = "local_write_failed"
         elif args.command_name in _DISPLAY_SCOPED_COMMANDS | {"take-from-main", "handoff-to-main"}:
             try:
-                _record_slot_state(args, action_fields, result)
+                _record_slot_state(args, action_fields, result, action_type)
                 if not getattr(args, "foreground", False):
                     _record_session_trace(args, action_type, action_fields, result, slot_before)
             except OSError:
@@ -1195,8 +1199,81 @@ def _remember_active_displays(target_id, result):
     _save_json_file(_loop_state_file(), state)
 
 
+def _auth_screen(nodes):
+    # Only use specific, visible control combinations. A generic "登录" link,
+    # product review or a redacted WebView is not proof of a challenge.
+    labels = {s.strip() for node in _walk_nodes(nodes)
+              for s in (node.get("text"), node.get("contentDescription"))
+              if isinstance(s, str) and len(s) <= 48}
+    if "本机号码一键登录" in labels and labels & {"其他登录方式", "支付宝登录"}:
+        return "login"
+    if labels & {"请按住滑块，拖动到最右边", "请向右滑动完成验证", "请拖动滑块完成验证",
+                 "将满足描述的所有图片拖放到指定区域后提交"}:
+        return "verification"
+    return None
+
+
+def _gesture(kind, fields):
+    if kind == "ui.swipe":
+        dx = fields["endX"] - fields["startX"]
+        dy = fields["endY"] - fields["startY"]
+        if abs(dy) >= abs(dx):
+            return "up" if dy < 0 else "down"
+        return "left" if dx < 0 else "right"
+    if kind in {"ui.tap", "ui.double_tap"}:
+        return f"tap:{int(fields['x'])}:{int(fields['y'])}"
+    if kind == "ui.scroll_to":
+        return "scroll:" + str(fields.get("direction"))
+    return None
+
+
+def _action_stop(kind, fields, prev):
+    if kind in {"ui.observe", "ui.wait_for", "display.release", "app.handoff_to_main",
+                "device.status", "ui.back", "ui.clipboard_clear"}:
+        return None
+    if prev.get("authScreen") and (kind.startswith("ui.") or kind in {"app.launch", "app.open_url"}):
+        return {"code": "user_takeover_required", "category": prev["authScreen"],
+                "message": "检测到登录或验证页，请停止操作并使用 handoff-to-main --wait。"}
+    if prev.get("repeatCount", 0) >= _STAGNANT_THRESHOLD and (
+            kind == "ui.batch" or _gesture(kind, fields) == prev.get("lastGesture")):
+        return {"code": "repeated_gesture", "message": "连续同类操作后页面未变化，请查看截图、换入口或交给用户。"}
+    return None
+
+
+def _track_guard(prev, current, kind, fields, result):
+    # A swipe and its observation can be separate CLI processes. Count a
+    # gesture once, never count status polls or repeated reads as gestures.
+    if kind in {"ui.observe", "ui.wait_for"}:
+        gesture = prev.get("pendingGesture")
+        for key in ("lastGesture", "repeatCount"):
+            if key in prev:
+                current[key] = prev[key]
+    else:
+        gesture = _gesture(kind, fields)
+    if not isinstance(result.get("nodes"), (dict, list)):
+        if prev.get("authScreen"):
+            current["authScreen"] = prev["authScreen"]
+        if gesture:
+            current["pendingGesture"] = gesture
+            current["lastGesture"] = prev.get("lastGesture")
+            current["repeatCount"] = prev.get("repeatCount", 0)
+        return
+    auth = _auth_screen(result["nodes"])
+    if auth:
+        current["authScreen"] = auth
+        result["actionStop"] = "user_takeover_required"
+    if result.get("screenChanged") is not False:
+        current.pop("lastGesture", None)
+        current.pop("repeatCount", None)
+    elif gesture:
+        count = prev.get("repeatCount", 0) if prev.get("lastGesture") == gesture else 0
+        current.update(lastGesture=gesture, repeatCount=count + 1)
+        if not auth and count + 1 >= _STAGNANT_THRESHOLD:
+            result["actionStop"] = "repeated_gesture"
+
+
 @_locked(_loop_state_file)
-def _record_slot_state(args, fields, result):
+def _record_slot_state(args, fields, result, action_type):
     """Touch every successful background action, including launches without observe."""
     state_path = _loop_state_file()
     state = _load_json_file(state_path, {})
@@ -1231,6 +1308,9 @@ def _record_slot_state(args, fields, result):
                 current[key] = prev[key]
     if result.get("snapshotId"):
         current.update(lastSnapshotId=result["snapshotId"], lastElements=_cache_elements(result))
+    if not getattr(args, "foreground", False):
+        _track_guard(prev if same_display and not launches else {}, current,
+                     action_type, fields, result)
     state[slot_key] = current
     _save_json_file(state_path, state)
 
@@ -1448,6 +1528,84 @@ def _learn_action(tr, kind, fields, prev):
     return None, ""
 
 
+def _record_review(tr, kind, fields, result, prev):
+    # Bounded facts only. Never copy UI strings, reasons, inputs or coordinates.
+    facts = tr.setdefault("review", {})
+    if kind == "ui.swipe":
+        swipes = 1
+    elif kind == "ui.scroll_to" and type(result.get("swipes")) is int:
+        swipes = max(0, result["swipes"])
+    else:
+        swipes = 0
+    if swipes:
+        facts["swipes"] = facts.get("swipes", 0) + swipes
+        tr["swipeRun"] = tr.get("swipeRun", 0) + swipes
+        facts["maxSwipeRun"] = max(facts.get("maxSwipeRun", 0), tr["swipeRun"])
+    if kind == "app.handoff_to_main":
+        reason = fields.get("reason", "")
+        category = prev.get("authScreen")
+        if not category:
+            if re.search("验证|滑块|拼图|captcha", reason, re.I):
+                category = "verification"
+            elif re.search("登录|登陆|login|sign in", reason, re.I):
+                category = "login"
+            else:
+                category = "other"
+        facts["handoffCount"] = facts.get("handoffCount", 0) + 1
+        events = facts.setdefault("recentHandoffs", [])
+        events.append({"category": category, "precedingSwipes": tr.get("swipeRun", 0),
+                       "returned": result.get("takeoverReturned") is True})
+        del events[:-4]
+        if category != "other":
+            facts["authHandoff"] = True
+    if not swipes and kind not in {"ui.observe", "ui.wait_for"}:
+        tr["swipeRun"] = 0
+    if result.get("actionStop") in ("user_takeover_required", "repeated_gesture"):
+        tr["skipDraft"] = True
+        facts[result["actionStop"]] = True
+    if result.get("unchangedStreak"):
+        facts["maxUnchanged"] = max(facts.get("maxUnchanged", 0), result["unchangedStreak"])
+
+
+def _review_summary(tr):
+    facts = tr.get("review", {})
+    summary = dict(facts, stagnantWarnings=tr.get("stagnantCount", 0),
+                   visionFallbacks=tr.get("visionFallbackCount", 0))
+    if not tr.get("skipDraft") and memory.clean_steps(tr.get("semanticSteps")):
+        summary["navigation"] = tr["semanticSteps"]
+    if facts.get("authHandoff") or facts.get("user_takeover_required"):
+        if any(e["precedingSwipes"] >= 2 and e["category"] != "other"
+               for e in facts.get("recentHandoffs", [])):
+            summary["suggestedLesson"] = "曾在连续滑动后请求登录或验证接管。逐屏检查，遇到登录或验证立即停下交给用户，交还后先核对页面。"
+        else:
+            summary["suggestedLesson"] = "遇到登录或验证时停止自动操作并交给用户，交还后先核对当前页面，不要重新启动应用。"
+    elif facts.get("repeated_gesture"):
+        summary["suggestedLesson"] = "重复手势后页面没有变化，先看截图确认遮挡或页尾，再决定是否换入口。"
+    return summary
+
+
+def _fresh_trace(tr, now, slot):
+    return (0 <= now - tr.get("updatedAt", 0) < _SLOT_COLLISION_WINDOW_SEC
+            and (not slot.get("lastPackage") or slot["lastPackage"] == tr.get("package"))
+            and (slot.get("displayId") is None or tr.get("displayId") in (None, slot["displayId"])))
+
+
+def review(args):
+    """Read-only preview for the current agent. Never wait on the phone or Relay."""
+    slot = _resolve_slot(args)
+    key = f"{args.target_id}:{slot}"
+    with _file_lock(_loop_state_file(), key):
+        tr = _load_playbooks()["traces"].get(key, {})
+        state = _get_loop_slot_state(args.target_id, slot)
+    pkg = tr.get("package")
+    if not memory.valid_package(pkg) or not _fresh_trace(tr, int(time.time()), state):
+        print_json({"status": "empty", "next": "没有近期记录，直接释放虚拟屏。"})
+        return 0
+    print_json({"status": "ok", "package": pkg, "review": _review_summary(tr),
+                "next": "结合实际结果提炼一句可复用的经验，用 release-display --lesson 保存。没有新经验也请释放。"})
+    return 0
+
+
 @_locked(_playbooks_file)
 def _record_session_trace(args, action_type, fields, result, prev):
     key = f"{args.target_id}:{_resolve_slot(args)}"
@@ -1459,12 +1617,16 @@ def _record_session_trace(args, action_type, fields, result, prev):
         launches[-1] if launches else prev.get("lastPackage") or tr.get("package")
     )
     changed_app = pkg and tr.get("package") and pkg != tr["package"]
-    if launches or changed_app or now - tr.get("updatedAt", now) >= _SLOT_COLLISION_WINDOW_SEC:
+    # A blocking handoff can itself take the full slot timeout. Its lock held
+    # the slot throughout the wait, so check freshness at the start of the wait.
+    started = now - int(result.get("waitedSec", 0)) if args.command_name == "handoff-to-main" else now
+    if launches or changed_app or not _fresh_trace(tr, started, prev):
         tr = {}
-    tr.update(package=pkg or "", updatedAt=now)
+    tr.update(package=pkg or "", updatedAt=now, displayId=result.get("displayId", prev.get("displayId")))
     data["traces"][key] = tr
     steps = tr.setdefault("steps", [])
     route = tr.setdefault("semanticSteps", [])
+    _record_review(tr, action_type, fields, result, prev)
     if args.command_name == "handoff-to-main" or "failedStepIndex" in result:
         tr["skipDraft"] = True
     elif args.command_name in {"open-url", "batch", "shortcut-run", "long-press"}:
@@ -1529,22 +1691,26 @@ def _finalize_trace_draft(args, slot_before):
     key = f"{args.target_id}:{_resolve_slot(args)}"
     tr = data["traces"].pop(key, {})
     now = int(time.time())
-    tracked = tr.get("package") or slot_before.get("lastPackage")
+    tracked = slot_before.get("lastPackage") or tr.get("package")
     pkg = resolve_package_name(args.package_name or tracked)
     summary = {}
-    if tracked != pkg or now - tr.get("updatedAt", now) >= _SLOT_COLLISION_WINDOW_SEC:
+    if tracked != pkg or not _fresh_trace(tr, now, slot_before):
         tr = {}
     if not memory.valid_package(pkg):
         if args.lesson:
             summary["lessonSkipped"] = "missing_package"
         _save_playbooks(data)
         return None, summary
-    lesson = memory.lesson_text(args.lesson)
+    if tr:
+        summary["review"] = _review_summary(tr)
+    suggestion = summary.get("review", {}).get("suggestedLesson")
+    lesson = memory.lesson_text(args.lesson if args.lesson is not None else suggestion)
     if args.lesson and not lesson:
         summary["lessonSkipped"] = "sensitive_or_invalid_lesson"
     route = _learn_app(data, args.target_id, pkg, tr, lesson, now)
     if lesson:
         summary["lessonSaved"] = {"package": pkg, "text": lesson}
+        summary["lessonSource"] = "agent" if args.lesson is not None else "automatic"
     if route:
         summary["routeLearned"] = route
     drafts = data["drafts"]
@@ -2043,6 +2209,9 @@ def build_parser():
     handoff.add_argument("--match", default=None, help="regex filter for auto-observed page after return")
     handoff.add_argument("--timeout", type=float, default=10)
 
+    review_cmd = sub.add_parser("review", help="preview local session facts before release, without contacting the phone")
+    review_cmd.add_argument("target_id")
+
     release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
     release.add_argument("target_id")
     release.add_argument("--lesson", default=None, help="optional concise 1-line App navigation lesson/pitfall to remember & share across computers")
@@ -2271,6 +2440,8 @@ def main():
         return tip_delete(args)
     if args.command_name == "memory-show":
         return memory_show(args)
+    if args.command_name == "review":
+        return review(args)
     if args.command_name == "memory-sync":
         return memory_sync(args)
     if args.command_name in {

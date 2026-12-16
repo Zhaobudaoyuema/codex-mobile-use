@@ -44,6 +44,13 @@ object ActionValidator {
                     ErrorCode.INVALID_ACTION
                 } else null
             }
+            ActionType.UI_WATCH -> {
+                if (action.opt("display") != "background" || action.opt("timeout") !is Int || timeout > 30 ||
+                    action.optString("mode") !in setOf("changes", "video") ||
+                    !Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+").matches(action.optString("packageName")) ||
+                    !Regex("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}").matches(action.optString("displaySlot"))
+                ) ErrorCode.INVALID_ACTION else null
+            }
             ActionType.UI_OBSERVE -> {
                 if (action.has("includeScreenshot") && action.opt("includeScreenshot") !is Boolean) {
                     ErrorCode.INVALID_ACTION

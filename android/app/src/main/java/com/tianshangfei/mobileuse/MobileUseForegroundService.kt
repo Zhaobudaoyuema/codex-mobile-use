@@ -47,6 +47,8 @@ import com.tianshangfei.mobileuse.core.MutatingActionHandler
 import com.tianshangfei.mobileuse.core.PackageAllowlist
 import com.tianshangfei.mobileuse.core.SafetyGatePolicy
 import com.tianshangfei.mobileuse.core.SnapshotStore
+import com.tianshangfei.mobileuse.core.ClientAuthPolicy
+import com.tianshangfei.mobileuse.core.WatchPolicy
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
 import org.json.JSONArray
@@ -470,20 +472,31 @@ class MobileUseForegroundService : Service() {
         }
     }
 
-    fun onAction(requestId: String, action: JSONObject?) {
+    private val watches = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun cancelWatch(requestId: String) { watches.remove(requestId) }
+
+    fun onAction(requestId: String, action: JSONObject?, socket: okhttp3.WebSocket) {
         if (action == null) return
+        val watch = action.optString("type") == ActionType.UI_WATCH
+        if (watch && (watches.size >= 2 || !watches.add(requestId))) {
+            relay.send(errorResult(action, ErrorCode.CANCELLED, "watch busy").put("type", "result").put("request_id", requestId))
+            return
+        }
         actionPool.execute {
             val result = try {
-                handleAction(action)
+                handleAction(action, requestId, socket)
             } catch (_: Throwable) {
                 errorResult(action, ErrorCode.INTERNAL, "executor_failed")
+            } finally {
+                watches.remove(requestId)
             }
             result.put("type", "result").put("request_id", requestId)
             relay.send(result)
         }
     }
 
-    fun handleAction(rawAction: JSONObject): JSONObject {
+    private fun handleAction(rawAction: JSONObject, requestId: String, socket: okhttp3.WebSocket): JSONObject {
         val verified = envelopeVerifier.verifyMultiClient(
             targetId = deviceId(),
             rawAction = rawAction,
@@ -502,6 +515,9 @@ class MobileUseForegroundService : Service() {
             clientsStore.touchActivity(cid, rawAction.optString("_sourceIp", ""))
         }
         val action = verified.payload
+        if (action.optString("type") != rawAction.optString("type")) {
+            return errorResult(action, ErrorCode.INVALID_ACTION, "envelope type mismatch")
+        }
         val actionId = action.optString("actionId", "")
         idempotency.get(actionId)?.let { return it }
         ActionValidator.validate(action)?.let { code ->
@@ -563,6 +579,7 @@ class MobileUseForegroundService : Service() {
                             action.optString("packageName", ""),
                             target.slot,
                         )
+                        ActionType.UI_WATCH -> handleWatch(action, target.slot, requestId, socket, clientId)
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
                         ActionType.UI_BATCH -> handleBackgroundBatch(action, target.slot)
                         ActionType.UI_WAIT_FOR -> handleBackgroundWaitFor(action, target.slot)
@@ -1117,6 +1134,58 @@ class MobileUseForegroundService : Service() {
         }
     }
 
+    private fun handleWatch(
+        action: JSONObject, key: String, requestId: String, socket: okhttp3.WebSocket, clientId: String,
+    ): JSONObject {
+        val pkg = action.getString("packageName")
+        val slot = backgroundDisplay.getSlot(key)
+            ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inactive slot")
+        val id = slot.display.displayId ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no display")
+        val deadline = SystemClock.elapsedRealtime() + action.getInt("timeout") * 1000L
+        val video = action.getString("mode") == "video"
+        val policy = WatchPolicy(video)
+        var seq = 0
+        fun active() = requestId in watches && relay.isCurrent(socket) &&
+            backgroundDisplay.getSlot(key) === slot && slot.display.displayId == id &&
+            !isPaused() && !isKeyguardLocked() && activeTakeoverId == null &&
+            ClientAuthPolicy.checkAuthorization(clientsStore.getClient(clientId), System.currentTimeMillis()) is ClientAuthPolicy.CheckResult.Allowed &&
+            allowlist.isAllowed(pkg) && currentPackageOn(id) == pkg &&
+            SafetyGatePolicy.effectiveAppRule(pkg, safetyStore.rulesSnapshot()) == SafetyGatePolicy.AppRule.NORMAL
+        fun stop() = errorResult(action, ErrorCode.CANCELLED, "watch stopped")
+        while (SystemClock.elapsedRealtime() < deadline && requestId in watches) {
+            // Release the display between samples. A watch never refreshes its idle timer.
+            slot.lock.lockInterruptibly()
+            try {
+                if (!active()) return stop()
+                backgroundRejection(action, ActionType.UI_WATCH, true, pkg, id)?.let { return it }
+                val shell = helperHub.shellOrNull() ?: return stop()
+                val raw = shell.observeDisplay(id) ?: return stop()
+                val tree = JSONObject(raw)
+                val nodes = tree.optJSONArray("nodes") ?: return stop()
+                if (tree.optString("package") != pkg || tree.optBoolean("truncated") || WatchPolicy.blocked(nodes)) return stop()
+                if (policy.emit(raw.hashCode()) && socket.queueSize() < 512_000) {
+                    val msg = JSONObject().put("type", "watch").put("request_id", requestId)
+                        .put("seq", ++seq).put("displayId", id).put("nodeCount", tree.optInt("nodeCount"))
+                    if (video) {
+                        val shot = slot.display.capture(shell.getDisplayRotation(id)) as? CaptureResult.Success ?: return stop()
+                        try {
+                            msg.put("jpeg", encodeScreenshot(shot.bitmap, null, 720, 60).getString("base64"))
+                        } finally {
+                            shot.bitmap.recycle()
+                        }
+                    }
+                    if (!active()) return stop()
+                    if (SystemClock.elapsedRealtime() >= deadline) break
+                    if (!socket.send(msg.toString())) return stop()
+                }
+            } finally {
+                slot.lock.unlock()
+            }
+            Thread.sleep(policy.delayMs)
+        }
+        return okResult().put("result", JSONObject().put("samples", seq))
+    }
+
     private fun handleBackgroundObserve(
         action: JSONObject,
         slotKey: String = ExecutionTarget.DEFAULT_SLOT,
@@ -1178,13 +1247,14 @@ class MobileUseForegroundService : Service() {
         val prunedMode = action.optBoolean("pruned", false)
         val prunedNodes = pruneUiNodes(rawNodes)
         val outNodes = if (prunedMode) prunedNodes else rawNodes
-        val elements = extractInteractiveElements(rawNodes)
+        val elements = extractInteractiveElements(rawNodes, slot.display.width, slot.display.height)
         val sparseTree = prunedNodes.length() < 4 && elements.length() < 2
 
         val rotation = runCatching { shell.getDisplayRotation(displayId) }.getOrDefault(DisplayOrientationPolicy.ROTATION_0)
         val snapshotId = "snap-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
         val result = JSONObject()
             .put("snapshotId", snapshotId)
+            .put("watchAvailable", true)
             .put("package", observedPkg)
             .put("display", DisplayMode.BACKGROUND.wireValue)
             .put("displaySlot", slot.key)
@@ -1390,13 +1460,13 @@ class MobileUseForegroundService : Service() {
 
     private fun waitForBackgroundUiChange(displayId: Int?, beforeSig: String?, maxWaitMs: Long) {
         val deadline = System.currentTimeMillis() + maxWaitMs
+        var previous: String? = null
         runCatching { Thread.sleep(140L) }
         while (System.currentTimeMillis() < deadline) {
             val cur = backgroundTreeSignature(displayId)
-            if (cur != null && cur != beforeSig && !cur.endsWith("#0#0")) {
-                runCatching { Thread.sleep(120L) }
-                return
-            }
+            if (cur != null && cur != beforeSig && cur == previous &&
+                (cur.split('#').getOrNull(1)?.toIntOrNull() ?: 0) >= 8) return
+            previous = cur
             runCatching { Thread.sleep(120L) }
         }
     }
@@ -1600,6 +1670,9 @@ class MobileUseForegroundService : Service() {
             val pkg = currentPackageOn(displayId) ?: ""
             backgroundRejection(action, type, requireDisplay = true, targetPackage = pkg, displayIdOverride = displayId)
                 ?.let { return it }
+            if (action.has("guardPackage") && pkg != action.optString("guardPackage")) {
+                return errorResult(action, ErrorCode.STALE_REF, "navigation app changed")
+            }
             touchSlotActivity(slot)
             val observeAfter = action.optBoolean("observeAfter", false)
             val beforeSig = if (observeAfter) backgroundTreeSignature(displayId) else null
@@ -1673,6 +1746,8 @@ class MobileUseForegroundService : Service() {
                     }
                     if (node.optBoolean("clickable", false)) copy.put("clickable", true)
                     if (node.optBoolean("editable", false)) copy.put("editable", true)
+                    if (node.optBoolean("isPassword")) copy.put("isPassword", true)
+                    if (!node.optBoolean("enabled", true)) copy.put("enabled", false)
                     if (node.optBoolean("scrollable", false)) copy.put("scrollable", true)
                     if (node.optBoolean("checkable", false)) {
                         copy.put("checkable", true)
@@ -1689,7 +1764,7 @@ class MobileUseForegroundService : Service() {
         return out
     }
 
-    private fun extractInteractiveElements(nodes: JSONArray): JSONArray {
+    private fun extractInteractiveElements(nodes: JSONArray, width: Int, height: Int): JSONArray {
         val out = JSONArray()
         val seen = HashSet<Long>()
         fun walk(arr: JSONArray) {
@@ -1708,7 +1783,7 @@ class MobileUseForegroundService : Service() {
                             val cx = (x1 + x2) / 2
                             val cy = (y1 + y2) / 2
                             val bucket = ((cx / 16).toLong() shl 32) or ((cy / 16).toLong() and 0xFFFFFFFFL)
-                            if (seen.add(bucket)) {
+                            if (cx in 0 until width && cy in 0 until height && seen.add(bucket)) {
                                 val label = node.optString("text", "").ifBlank {
                                     node.optString("contentDescription", "").ifBlank {
                                         node.optString("hint", "").ifBlank {
@@ -1722,6 +1797,8 @@ class MobileUseForegroundService : Service() {
                                     .put("cy", cy)
                                 if (label.isNotEmpty()) el.put("label", label)
                                 if (node.optBoolean("editable", false)) el.put("editable", true)
+                                if (node.optBoolean("isPassword")) el.put("isPassword", true)
+                                if (!node.optBoolean("enabled", true)) el.put("enabled", false)
                                 if (node.optBoolean("checkable", false)) el.put("checked", node.optBoolean("checked", false))
                                 if (node.optBoolean("selected", false)) el.put("selected", true)
                                 out.put(el)

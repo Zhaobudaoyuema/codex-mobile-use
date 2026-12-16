@@ -227,6 +227,9 @@ class RelayClient(
         ws?.send(obj.toString())
     }
 
+    fun isCurrent(socket: WebSocket): Boolean =
+        socket === ws && connectionState == ConnectionState.CONNECTED
+
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (webSocket !== ws) return
@@ -252,10 +255,11 @@ class RelayClient(
                     }
                     "registered" -> service.onRegistered(obj.optString("device_key", ""))
                     "client_auth_request" -> service.onClientAuthRequest(obj.optJSONObject("request"))
+                    "cancel_watch" -> service.cancelWatch(obj.optString("request_id"))
                     "action" -> {
                         val requestId = obj.optString("request_id", "")
                         try {
-                            service.onAction(requestId, obj.optJSONObject("action"))
+                            service.onAction(requestId, obj.optJSONObject("action"), webSocket)
                         } catch (_: Throwable) {
                             sendExecutorFailure(requestId)
                         }

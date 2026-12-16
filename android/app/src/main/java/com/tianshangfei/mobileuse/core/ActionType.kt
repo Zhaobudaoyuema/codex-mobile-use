@@ -14,6 +14,7 @@ object ActionType {
     const val APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
     const val DISPLAY_RELEASE = "display.release"
     const val UI_OBSERVE = "ui.observe"
+    const val UI_WATCH = "ui.watch"
     const val UI_TAP = "ui.tap"
     const val UI_DOUBLE_TAP = "ui.double_tap"
     const val UI_SWIPE = "ui.swipe"
@@ -33,7 +34,7 @@ object ActionType {
 
     val ALL = setOf(
         DEVICE_STATUS, DEVICE_APPS, DEVICE_DIAGNOSTICS, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
-        DISPLAY_RELEASE, UI_OBSERVE, UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT,
+        DISPLAY_RELEASE, UI_OBSERVE, UI_WATCH, UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT,
         UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
         UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
         UI_BATCH, UI_KEY, UI_WAIT_FOR, UI_SCROLL_TO,

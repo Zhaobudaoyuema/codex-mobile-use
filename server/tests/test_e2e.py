@@ -172,6 +172,9 @@ def test_e2e_roundtrip():
 @pytest.mark.e2e
 def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
     """Two CLI processes race, then a second authorized PC reads the winner's lesson."""
+    from cli.mobile_operator import _THREAD_KEYS
+    for var in (*_THREAD_KEYS, "MOBILE_USE_TASK_ID"):
+        monkeypatch.delenv(var, raising=False)
     from cli.e2e_signer import generate_keypair_hex
 
     monkeypatch.delenv("MOBILE_USE_ALLOW_INSECURE_DEV")
@@ -222,6 +225,8 @@ def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
                 # Keep the first call in flight long enough for the second CLI to start.
                 await asyncio.sleep(0.2)
                 result = {"packageName": action["packageName"], "changed": True}
+                if action.get("taskKey"):
+                    result.update(displaySlot=action["displaySlot"], ownerHash=action["taskKey"])
             elif action["type"] == "app.handoff_to_main":
                 result = {"takeoverId": "takeover-1"}
             else:
@@ -272,6 +277,20 @@ def test_parallel_cli_and_shared_memory(tmp_path, monkeypatch):
                 assert state[phone + ":red"]["lastPackage"] == "com.sankuai.meituan"
                 assert state[phone + ":blue"]["lastPackage"] == "com.taobao.taobao"
                 assert len(json.loads((tmp_path / "alpha.json").read_text())["traces"]) == 2
+
+                # Two agents using one paired client and the same package must reach the
+                # device with different slot names AND task identities.
+                replies = await asyncio.gather(
+                    cli(0, "--task-id", "orders", "launch", phone, "淘宝"),
+                    cli(0, "--task-id", "products", "launch", phone, "淘宝"),
+                )
+                assert all(rc == 0 for rc, _ in replies)
+                jobs = [out["body"]["result"] for _, out in replies]
+                assert len({job["displaySlot"] for job in jobs}) == 2
+                assert len({job["ownerHash"] for job in jobs}) == 2
+                assert launches[-2:] == ["com.taobao.taobao"] * 2
+                traces = json.loads((tmp_path / "alpha.json").read_text())["traces"]
+                assert len(traces) == 4
             finally:
                 await ws.close()
                 await device

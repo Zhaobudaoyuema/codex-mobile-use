@@ -30,6 +30,8 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 ## 开始前
 
+为每个任务选一个不含个人信息的唯一短名，例如 `orders-7f32`。从 `device-status` 到启动、观察、导航、接管、复盘和释放，每次都在子命令前加同一个 `--task-id orders-7f32`。CLI 自动选槽位。同一任务续跑沿用原名，两个任务必须用不同名字。也可用环境变量 `MOBILE_USE_TASK_ID`，不要写进共享配置。
+
 1. 不知道设备时运行一次 `list`；已知设备先运行一次 `device-status <device_id>`，确认 `connected=true`、`paused=false`、`helperReady=true`。健康操作期间不要重复查状态，仅在连接错误后再查。
 2. 若 `paused=true`，提醒用户在手机通知栏或「天上飞」首页点 **「一键恢复后台运行」**。
 3. 若 `helperReady=false`，提醒用户在手机「天上飞」的 **「无线调试设置 / 连接」** 中点一键配对/重连（v0.9.2 支持 180 秒持续监听并自动拉起系统无线调试页，通知栏快捷回复支持直接填 `6位配对码` 或 `端口 配对码`，无需切屏）。`cli/start_background_helper.py` 仅作电脑 ADB 诊断兜底。
@@ -44,11 +46,11 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 ## 快速导航
 
-已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通导航可用 `--local-only`，不调用模型。仅当 `configured=true` 且用户允许使用外部模型时才可省略此参数。沿用已打开的 App 和槽位，仅在 App 尚未启动且槽位空闲时加 `--launch`。敏感任务沿用原操作循环。
+已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通导航可用 `--local-only`，不调用模型。仅当 `configured=true` 且用户允许使用外部模型时才可省略此参数。仅复用本任务已打开的窗口，未启动时加 `--launch`。敏感任务沿用原操作循环。
 
 ```bash
 python3 <skill目录>/mobile_operator.py jev-status
-python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --goal 待发货 --local-only
+python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_id> --app 淘宝 --goal 待发货 --local-only
 ```
 
 - `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
@@ -64,8 +66,9 @@ python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --ap
 
 对页面相关任务持续使用这一循环：
 
-1. **每个并行任务固定一个槽位**。先看 `device-status` 的 `background.displays`。目标 App 已在后台时，沿用它的 `slot` 直接 `observe`。否则给不同 App 分配独立槽位，比如 `--slot meituan` 和 `--slot taobao`，最多同时用 3 块虚拟屏。
-2. **把 `--slot` 放在子命令前**，从启动到释放都用同一个值。默认槽位 3 分钟内操作过其他 App 时，未指定槽位的启动请求可能返回 `slot_busy_other_app`。确认 `suggestedSlot` 空闲后改用它。不要为了重试强占其他任务的屏幕。
+1. **只操作自己的窗口**。看 `device-status` 的 `background.displays`，仅对本任务 `ownedByTask=true` 的槽位续跑。遇到 `slot_owned_by_other_task` 停止，不能抢占、观察或释放别人的屏。指定 `--slot` 时仍须带原任务标识。
+2. **同一 App 最多两个任务，全机最多三屏**。仅当 `background.maxInstancesPerApp=2` 才尝试同包并行。第二个任务用自己的 `--task-id` 和 `launch`，禁止用 `open-url` 绕过。两个窗口共享账号与数据，登录、验证、提交和付款等操作串行。旧版按单窗口排队，禁止释放不存在的槽位。
+   - `launch` 遇到明确占用时最多等待 60 秒，只查状态，空闲后最多再启动一次。返回占用、超时或落屏不明时停止，禁止换槽位循环重试。`routeUncertain=true` 时请用户检查手机并手动关闭异常屏。
 3. `observe <device_id> --no-screenshot --compact` 会自动开启手机端节点树剪枝（`pruned=true`），并附带已预计算中心点的 `elements` 列表、`snapshotId` 与结构指纹 `uiHash`；若遇到微信小程序/Flutter/自绘页等节点树稀疏页面，设备会自动回退截取视觉图并保存到 `screenshotPath`（`visionFallback=true`），直接读图定位即可。找页面下方元素直接用 `scroll-to <device_id> --match-text '关键词'`，等慢页面加载用 `wait-for <device_id> --match-text '关键词'`；需要高清局部细节时用 `observe <device_id> --crop x1,y1,x2,y2` 或 `--som /tmp/som.jpg`。
 4. **键盘增强**：搜索和填表直接用 `input <device_id> "关键词" --clear --submit --observe --snapshot-id <snap>`（一步清空、输入、回车提交并带回新页面）；独立按键用 `key <device_id> enter|delete|tab|escape`。
 5. **逐步核验**。每次翻页后检查返回的节点或截图。脚本也必须逐步检查退出码、`actionStop`、`stagnantWarning`，遇到任一异常立即停止循环，禁止整批滑完再看图。连续两次页面未变时检查遮挡、页尾或换入口。遇到 `repeated_gesture` 不要原样重试，遇到 `user_takeover_required` 按第 9 步处理。部分验证页只有图片，不能只依赖 CLI 检测。
@@ -77,9 +80,9 @@ python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --ap
 11. 没有新经验、摘要为空或复盘报错时直接 `release-display`，不要为补写经验重跑手机任务。除非明确等待用户继续操作，不要保留虚拟屏。
 
 ```bash
-python3 <skill目录>/mobile_operator.py --slot taobao review <device_id>
+python3 <skill目录>/mobile_operator.py --task-id orders-7f32 review <device_id>
 # 阅读上一步的输出后再执行，按实际情况写经验
-python3 <skill目录>/mobile_operator.py --slot taobao release-display <device_id> --lesson "浏览商品图文详情时逐屏检查，出现登录页立即暂停并交给用户，交还后先核对是否回到详情页。"
+python3 <skill目录>/mobile_operator.py --task-id orders-7f32 release-display <device_id> --lesson "浏览商品图文详情时逐屏检查，出现登录页立即暂停并交给用户，交还后先核对是否回到详情页。"
 ```
 
 同一部手机授权的电脑通过 Relay 共享路径和经验。只写通用操作建议，最多 160 字，禁止复制页面原文、姓名、地址、订单内容、账号、搜索词、链接或凭证。仅本机使用的提示用 `tip-add`。设置环境变量 `MOBILE_USE_NO_MEMORY_SYNC=1` 可关闭经验同步。检查释放结果的 `lessonSaved`、`lessonSkipped` 和 `memorySync`。未提供经验时，CLI 可对登录、验证接管或重复手势生成固定提示。

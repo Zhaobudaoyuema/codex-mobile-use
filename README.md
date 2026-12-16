@@ -33,7 +33,7 @@
 
 ## 核心特性
 
-- **多屏并发 & 低功耗**：最多 3 块独立虚拟屏隔离不同 AI（`--slot`），支持热切复用任务栈、悬浮画中画切屏；`0.7x` 缩放 + 零拷贝待机 + 3 分钟自动回收。
+- **多屏并发 & 低功耗**：最多 3 块虚拟屏，支持多窗口的 App 可并行 2 个任务（各用独立的 `--task-id`），共享账号数据。`0.7x` 缩放 + 零拷贝待机 + 3 分钟自动回收。
 - **一机一钥零信任**：Skill 包零密钥分发，每台电脑本地生成 Ed25519 私钥，手机端核对设备指纹批准，默认 7 天闲置自动失效，随时一键吊销。
 - **原生安全护栏 & 本地审计**：默认封禁 19 款金融应用与系统敏感页，支付/下单/卸载触发 30 秒手机原生确认卡；全量操作写入手机私有 `actions.jsonl`（绝不上云）。
 - **AI 操控闭环**：`--observe` 单次往返、稀疏页视觉回退、死循环检测、`handoff-to-main` 人工接管验证码、任务结束自动提炼 Shortcut 宏并在连续失败时自动熔断。
@@ -107,8 +107,8 @@ python3 cli/mobile_operator.py tap-id <id> 12 --observe --compact               
 python3 cli/mobile_operator.py input <id> "拿铁" --clear --submit --observe              # 清空输入并提交
 python3 cli/mobile_operator.py scroll-to <id> --match-text "立即结算" --compact          # 滚动查找
 python3 cli/mobile_operator.py handoff-to-main <id> --wait --reason "请完成验证"         # 交主屏人工接管
-python3 cli/mobile_operator.py --slot taobao launch <id> 淘宝 --observe --compact        # 每个并行任务固定一个槽位
-python3 cli/mobile_operator.py --slot taobao release-display <id> --lesson "从我的淘宝进入待发货"
+python3 cli/mobile_operator.py --task-id orders-7f32 launch <id> 淘宝 --observe --compact        # 同一任务沿用同一标识
+python3 cli/mobile_operator.py --task-id orders-7f32 release-display <id> --lesson "从我的淘宝进入待发货"
 python3 cli/mobile_operator.py memory-show 淘宝 --target-id <id>                         # 查看本机缓存
 python3 cli/mobile_operator.py shortcut-drafts / shortcut-list / shortcut-reset <name>   # 宏草稿与熔断管理
 python3 cli/mobile_operator.py diag <id>                                                 # 真机温度/CPU/WakeLock 诊断

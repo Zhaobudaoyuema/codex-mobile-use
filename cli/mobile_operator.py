@@ -568,7 +568,29 @@ def _perform_action(args):
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
     action.update(action_fields)
+    action.update(_task_fields(args))
+    if action_type == "display.release" and "taskKey" in action:
+        # Older APKs release ALL screens if a requested slot vanished. Check before sending.
+        bg = _task_status(args, action)
+        if bg is None:
+            return 409, {"status": "error", "error": {"code": "release_unconfirmed"}}, False
+        display = next((d for d in bg["displays"] if d.get("slot") == _resolve_slot(args)), None)
+        if not display:
+            if bg.get("activeTakeoverId"):
+                return 409, {"status": "error", "error": {"code": "release_unconfirmed"}}, False
+            result = {"released": True, "changed": False, "displaySlot": _resolve_slot(args)}
+            _finish_display(args, slot_before, result)
+            return 200, {"status": "ok", "result": result}, True
+        if display.get("routeUncertain"):
+            return 409, {"status": "error", "error": {"code": "display_unavailable",
+                         "message": "请在手机上检查并手动关闭异常屏。"}}, False
+        if display.get("ownedByTask") is not True and not (
+                "ownedByTask" not in display and len(bg["displays"]) == 1 and display.get("displayId") is not None
+                and display["displayId"] == slot_before.get("displayId")):
+            return 409, {"status": "error", "error": {"code": "slot_owned_by_other_task"}}, False
     status, body = _dispatch_raw(args.target_id, action, timeout=args.timeout + 10)
+    if action_type == "app.launch" and "taskKey" in action:
+        status, body = _wait_for_peer(args, action, status, body)
     if args.command_name == "handoff-to-main" and status == 200 and getattr(args, "wait", False):
         status, body = _wait_for_takeover_return(args, session_id, body)
     if args.command_name == "observe" and getattr(args, "som", None):
@@ -587,7 +609,7 @@ def _perform_action(args):
                 ok = False
         elif args.command_name == "device-status":
             try:
-                _remember_active_displays(args.target_id, result)
+                _remember_active_displays(args.target_id, result, _task_key(args))
             except OSError:
                 result["slotStateWarning"] = "local_write_failed"
         elif args.command_name in _DISPLAY_SCOPED_COMMANDS | {"take-from-main", "handoff-to-main"}:
@@ -608,6 +630,53 @@ def _perform_action(args):
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
     return status, body, ok
+
+
+def _task_status(args, action):
+    probe = dict(type="device.status", actionId="act-" + uuid.uuid4().hex[:12],
+                 sessionId=action["sessionId"], displaySlot=_resolve_slot(args), timeout=8, **_task_fields(args))
+    status, body = _dispatch_raw(args.target_id, probe, timeout=12)
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
+        return None
+    bg = body["result"].get("background") if isinstance(body.get("result"), dict) else None
+    if (isinstance(bg, dict) and isinstance(bg.get("displays"), list)
+            and all(isinstance(d, dict) and d.get("slot") for d in bg["displays"])):
+        return bg
+    return None
+
+
+_BUSY_CODES = {"app_instance_limit", "app_instance_unavailable", "app_busy_on_other_display", "display_pool_full"}
+
+
+def _wait_for_peer(args, action, status, body):
+    """Only retry an explicitly refused launch, once, after capacity is confirmed."""
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if status not in (200, 409) or code not in _BUSY_CODES or body.get("status") != "error":
+        return status, body
+    deadline = time.monotonic() + args.wait_slot
+    delay = 3
+    while time.monotonic() + delay <= deadline:
+        time.sleep(delay)
+        delay = min(delay * 2, 12)
+        bg = _task_status(args, action)
+        if (bg is None or time.monotonic() >= deadline or bg.get("activeTakeoverId")
+                or bg.get("paused") or bg.get("helperReady") is False):
+            break
+        displays = bg["displays"]
+        if any(d.get("routeUncertain") or (d["slot"] == _resolve_slot(args) and d.get("ownedByTask") is not True)
+               for d in displays):
+            break
+        pkg = action["packageName"]
+        peers = [d for d in displays if d["slot"] != _resolve_slot(args) and
+                 (d.get("package") == pkg or pkg in (d.get("tasks") or []))]
+        if len(displays) >= bg.get("maxDisplays", 3):
+            continue
+        if len(peers) >= (2 if code in {"app_instance_limit", "display_pool_full"} else 1):
+            continue
+        retry = dict(action, actionId="act-" + uuid.uuid4().hex[:12])
+        return _dispatch_raw(args.target_id, retry, timeout=args.timeout + 10)
+    return status, body
 
 
 def _dispatch_raw(target_id, action, timeout=20):
@@ -671,6 +740,7 @@ def _wait_for_takeover_return(args, session_id, handoff_body):
         }
         if slot != "default":
             st_action["displaySlot"] = slot
+        st_action.update(_task_fields(args))
         st_code, st_body = _dispatch_raw(args.target_id, st_action, timeout=15)
         bg = (st_body.get("result") or {}).get("background") if st_code == 200 and isinstance(st_body, dict) else None
         if isinstance(bg, dict) and bg.get("lastReturnedTakeoverId") == takeover_id:
@@ -702,6 +772,7 @@ def _wait_for_takeover_return(args, session_id, handoff_body):
     }
     if slot != "default":
         obs_action["displaySlot"] = slot
+    obs_action.update(_task_fields(args))
     obs_code, obs_body = _dispatch_raw(args.target_id, obs_action, timeout=25)
     if obs_code == 200 and isinstance(obs_body, dict) and isinstance(obs_body.get("result"), dict):
         obs_body["result"]["takeoverReturned"] = True
@@ -859,9 +930,32 @@ _DISPLAY_SCOPED_COMMANDS = {
 }
 
 
+_THREAD_KEYS = ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "NAMI_SESSION_ID", "CODEX_SESSION_ID")
+
+
+def _task_key(args):
+    # CLI sessionId is normally regenerated for each command. Never use it as a lease.
+    thread = next((os.environ[k] for k in _THREAD_KEYS if os.environ.get(k)), "")
+    task = getattr(args, "task_id", None)
+    if task is None:
+        task = os.environ.get("MOBILE_USE_TASK_ID")
+    if task is not None and (not task.strip() or len(task) > 128):
+        raise SystemExit("invalid --task-id: use a stable nonempty label of up to 128 characters")
+    if not thread and not task:
+        return ""
+    return hashlib.sha256((thread + "\0" + (task or "")).encode()).hexdigest()[:32]
+
+
+def _task_fields(args):
+    key = _task_key(args)
+    return {"taskKey": key} if key else {}
+
+
 def _resolve_slot(args):
+    key = _task_key(args)
     value = (
         getattr(args, "slot", None)
+        or ("job-" + key[:12] if key else None)
         or os.environ.get("MOBILE_USE_SLOT")
         or USER_CONFIG.get("MOBILE_USE_SLOT")
         or "default"
@@ -873,7 +967,9 @@ def _resolve_slot(args):
 
 
 def _state_slot(args):
-    return ("foreground:" if getattr(args, "foreground", False) else "") + _resolve_slot(args)
+    key = _task_key(args)
+    return (("foreground:" if getattr(args, "foreground", False) else "") + _resolve_slot(args)
+            + ("@" + key if key else ""))
 
 
 def _playbooks_file():
@@ -1192,7 +1288,7 @@ def _cache_elements(result):
 
 
 @_locked(_loop_state_file)
-def _remember_active_displays(target_id, result):
+def _remember_active_displays(target_id, result, task_key=""):
     bg = result.get("background")
     if not isinstance(bg, dict) or not isinstance(bg.get("displays"), list):
         return
@@ -1200,7 +1296,9 @@ def _remember_active_displays(target_id, result):
     for display in bg["displays"]:
         if not isinstance(display, dict) or not display.get("slot") or not display.get("package"):
             continue
-        key = f"{target_id}:{display['slot']}"
+        if display.get("ownedByTask") is False or (task_key and display.get("ownedByTask") is not True):
+            continue
+        key = f"{target_id}:{display['slot']}" + ("@" + task_key if task_key else "")
         previous = state.get(key, {})
         if previous.get("lastPackage") != display["package"] or previous.get("displayId") != display.get("displayId"):
             state[key] = {
@@ -1608,7 +1706,7 @@ def _fresh_trace(tr, now, slot):
 
 def review(args):
     """Read-only preview for the current agent. Never wait on the phone or Relay."""
-    slot = _resolve_slot(args)
+    slot = _state_slot(args)
     key = f"{args.target_id}:{slot}"
     with _file_lock(_loop_state_file(), key):
         tr = _load_playbooks()["traces"].get(key, {})
@@ -1624,7 +1722,7 @@ def review(args):
 
 @_locked(_playbooks_file)
 def _record_session_trace(args, action_type, fields, result, prev):
-    key = f"{args.target_id}:{_resolve_slot(args)}"
+    key = f"{args.target_id}:{_state_slot(args)}"
     data = _load_playbooks()
     tr = data["traces"].get(key, {})
     now = int(time.time())
@@ -1715,7 +1813,7 @@ def _learn_app(data, target_id, pkg, tr, lesson, now):
 @_locked(_playbooks_file)
 def _finalize_trace_draft(args, slot_before):
     data = _load_playbooks()
-    key = f"{args.target_id}:{_resolve_slot(args)}"
+    key = f"{args.target_id}:{_state_slot(args)}"
     tr = data["traces"].pop(key, {})
     now = int(time.time())
     tracked = slot_before.get("lastPackage") or tr.get("package")
@@ -1773,7 +1871,7 @@ def _finalize_trace_draft(args, slot_before):
 
 def _finish_display(args, slot_before, result):
     try:
-        _reset_loop_state(args.target_id, _resolve_slot(args))
+        _reset_loop_state(args.target_id, _state_slot(args))
         pkg, summary = _finalize_trace_draft(args, slot_before)
     except OSError:
         result["memorySync"] = {"status": "error", "reason": "local_write_failed"}
@@ -2458,6 +2556,7 @@ def _events(args, video=False, seconds=2):
                   timeout=seconds, display="background", displaySlot=_resolve_slot(args),
                   packageName=resolve_package_name(args.app))
     token = operator_token()
+    action.update(_task_fields(args))
     signed = _sign_action(args.target_id, action, operator_private_key(), client_id=operator_client_id())
     return _stream_module().frames(base_url_from_env(), token, args.target_id, signed)
 
@@ -2553,7 +2652,7 @@ def _jd_orders(page, actions, choices):
 def _stage_route(args, steps, page, arrived=False):
     # A model verdict or an ordinary session trace is never a verified path.
     data = _load_playbooks()
-    tr = data["traces"].get(f"{args.target_id}:{_resolve_slot(args)}", {})
+    tr = data["traces"].get(f"{args.target_id}:{_state_slot(args)}", {})
     if (not tr.get("skipDraft") and tr.get("displayId") == page["displayId"]
             and tr.get("package") == resolve_package_name(args.app)):
         tr["pendingRoute"] = {"steps": steps, "at": int(time.time()), "goal": args.goal,
@@ -2627,6 +2726,8 @@ def _navigate_locked(args, key, report):
     prefix = ["--session-id", session]
     if args.slot:
         prefix += ["--slot", args.slot]
+    if args.task_id is not None:
+        prefix += ["--task-id", args.task_id]
     expected = resolve_package_name(args.app)
     command = (["launch", args.target_id, expected, "--observe", "--compact"] if args.launch
                else ["observe", args.target_id, "--no-screenshot", "--compact"])
@@ -2659,7 +2760,8 @@ def _navigate_locked(args, key, report):
         if not ok or not isinstance(body, dict) or not isinstance(body.get("result"), dict):
             error = body.get("error") if isinstance(body, dict) else None
             code = error.get("code") if isinstance(error, dict) else None
-            raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture", "slot_busy_other_app"}
+            raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture", "slot_busy_other_app",
+                                                  "slot_owned_by_other_task", "display_unavailable"} | _BUSY_CODES
                                   else "batch_unconfirmed" if "batch" in report else "phone_action_failed")
         if pending:
             history.append(pending)
@@ -2785,7 +2887,7 @@ def navigate(args):
         key = "" if args.local_only else _jev_key()
         if not key and not args.local_only:
             raise _NavigationStop("jev_not_configured")
-        with _file_lock(_loop_state_file(), f"{args.target_id}:{_resolve_slot(args)}"):
+        with _file_lock(_loop_state_file(), f"{args.target_id}:{_state_slot(args)}"):
             try:
                 _navigate_locked(args, key, report)
             except _NavigationStop as exc:
@@ -2807,7 +2909,8 @@ def build_parser():
     parser = argparse.ArgumentParser(description="mobile-use operator (background virtual display default)")
     parser.add_argument("--base-url", default=None, help=f"default: {DEFAULT_BASE_URL}")
     parser.add_argument("--session-id", default=None, help="reuse a session id (default: new per call)")
-    parser.add_argument("--slot", default=None, help="virtual display slot name for multi-AI concurrency (e.g. codex, muse; default: default)")
+    parser.add_argument("--task-id", help="stable label per task (or MOBILE_USE_TASK_ID), auto-selects an isolated slot")
+    parser.add_argument("--slot", default=None, help="override the task's virtual display slot")
     sub = parser.add_subparsers(dest="command_name", required=True)
 
     sub.add_parser("list", help="list known devices")
@@ -2868,6 +2971,8 @@ def build_parser():
     launch.add_argument("package_name")
     launch.add_argument("--force-slot", action="store_true", help="allow replacing another recently active app in the default slot")
     launch.add_argument("--timeout", type=float, default=10)
+    launch.add_argument("--wait-slot", type=int, choices=range(0, 181), metavar="0..180", default=60,
+                        help="seconds to wait after a refused task launch, 0 disables waiting (default 60)")
     add_observe_after_flags(launch)
     add_display_flags(launch)
 

@@ -16,7 +16,7 @@ def isolated_mobile_config(monkeypatch, tmp_path):
     monkeypatch.setenv("MOBILE_USE_NO_AUTO_UPDATE", "1")
     monkeypatch.setenv("MOBILE_USE_STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setenv("MOBILE_USE_PLAYBOOKS", str(tmp_path / "playbooks.json"))
-    for key in ("MOBILE_USE_SLOT", "MOBILE_USE_OPERATOR_TOKEN", "MOBILE_USE_OPERATOR_PRIVATE_KEY",
+    for key in (*mobile_operator._THREAD_KEYS, "MOBILE_USE_TASK_ID", "MOBILE_USE_SLOT", "MOBILE_USE_OPERATOR_TOKEN", "MOBILE_USE_OPERATOR_PRIVATE_KEY",
                 "MOBILE_USE_CLIENT_ID", "MOBILE_USE_DEFAULT_DEVICE_ID", "MOBILE_USE_NO_MEMORY_SYNC"):
         monkeypatch.delenv(key, raising=False)
 
@@ -1510,3 +1510,139 @@ def test_verified_batch_fallback(verified_shop, mode):
         assert j.run(rc=0, flags=flags)["status"] == "needs_verification"
         assert len(j.actions) == 3
     assert all(a["type"] != "ui.batch" for a in j.actions) and not j.sent
+
+
+def test_task_identity_separates_threads_and_scopes_local_cache(monkeypatch):
+    monkeypatch.setenv("T3CODE_THREAD_ID", "thread-a")
+    a = _parse(["--task-id", "orders", "launch", "phone", "淘宝"])
+    b = _parse(["--task-id", "items", "observe", "phone"])
+    key = mobile_operator._task_key(a)
+    slot = mobile_operator._resolve_slot(a)
+    assert slot != mobile_operator._resolve_slot(b)
+    assert "orders" not in slot and len(key) == 32
+    monkeypatch.setenv("MOBILE_USE_TASK_ID", "orders")
+    assert mobile_operator._resolve_slot(_parse(["release-display", "phone"])) == slot
+    assert mobile_operator._task_key(_parse(["--session-id", "other", "device-status", "phone"])) == key
+    a.slot = b.slot = "shop"
+    assert mobile_operator._state_slot(a) != mobile_operator._state_slot(b)
+    mobile_operator._remember_active_displays("phone", {"background": {"displays": [
+        {"slot": "shop", "package": "com.demo", "displayId": 7, "ownedByTask": False}]}}, key)
+    assert not mobile_operator._get_loop_slot_state("phone", mobile_operator._state_slot(a))
+    monkeypatch.setenv("T3CODE_THREAD_ID", "thread-b")
+    assert mobile_operator._task_key(a) != key
+
+
+@pytest.mark.parametrize("code, retry", [
+    ("app_instance_unavailable", True), ("app_instance_limit", True),
+    ("app_busy_on_other_display", True), ("slot_owned_by_other_task", False),
+    ("timeout", False), ("display_unavailable", False), ("stale_ref", False),
+])
+def test_task_launch_waits_only_after_clean_refusal(monkeypatch, code, retry):
+    sent = []
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda delay: None)
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+
+    def respond(_, action, timeout):
+        sent.append(action)
+        if action["type"] == "device.status":
+            peers = [{"slot": name, "tasks": ["com.taobao.taobao"]} for name in ("a", "b")]
+            return 200, {"status": "ok", "result": {"background": {"displays": peers if len(sent) == 2 else []}}}
+        if len(sent) == 1:
+            return 200, {"status": "error", "error": {"code": code}}
+        return 200, {"status": "ok", "result": {"packageName": "com.taobao.taobao", "displayId": 8}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "shop", "launch", "phone", "淘宝"])
+    assert mobile_operator._perform_action(args)[2] == retry
+    assert [a["type"] for a in sent] == ["app.launch"] + (
+        ["device.status", "device.status", "app.launch"] if retry else [])
+    assert len({a["actionId"] for a in sent}) == len(sent)
+    assert len({(a["taskKey"], a["displaySlot"]) for a in sent}) == 1
+
+
+@pytest.mark.parametrize("owner, expected", [(False, False), (True, True), (None, False)])
+def test_task_release_checks_owner_even_with_explicit_slot(monkeypatch, owner, expected):
+    sent = []
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+
+    def respond(_, action, timeout):
+        sent.append(action)
+        d = {"slot": "shop", "displayId": 5}
+        if owner is not None:
+            d["ownedByTask"] = owner
+        result = {"background": {"displays": [d]}} if action["type"] == "device.status" else {"released": True}
+        return 200, {"status": "ok", "result": result}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "other", "--slot", "shop", "release-display", "phone"])
+    assert mobile_operator._perform_action(args)[2] == expected
+    assert [a["type"] for a in sent] == ["device.status"] + (["display.release"] if expected else [])
+
+
+def test_task_wait_timeout_never_relaunches_while_busy(monkeypatch):
+    clock = [0]
+    sent = []
+    monkeypatch.setattr(mobile_operator.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
+
+    def respond(_, action, timeout):
+        sent.append(action["type"])
+        if action["type"] == "app.launch":
+            return 200, {"status": "error", "error": {"code": "app_instance_unavailable"}}
+        return 200, {"status": "ok", "result": {"background": {"displays": [
+            {"slot": "peer", "package": "com.taobao.taobao"}]}}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "second", "launch", "phone", "淘宝", "--wait-slot", "10"])
+    assert not mobile_operator._perform_action(args)[2]
+    assert sent == ["app.launch", "device.status", "device.status"]
+
+
+def test_task_key_signed_in_handoff_wait_and_resume(monkeypatch):
+    import json
+    from e2e_signer import generate_keypair_hex, ed25519_verify
+    private, public = generate_keypair_hex()
+    monkeypatch.setenv("MOBILE_USE_OPERATOR_PRIVATE_KEY", private)
+    monkeypatch.setenv("MOBILE_USE_CLIENT_ID", "vm")
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
+    args = _parse(["--task-id", "private-label", "handoff-to-main", "phone", "--wait"])
+    sent = []
+
+    def request(method, path, body, timeout):
+        act = body["action"]
+        env = act["_e2e"]
+        payload = json.loads(env["payload"])
+        data = f"v2|phone|vm|{env['ts']}|{env['nonce']}|{env['payload']}".encode()
+        assert ed25519_verify(bytes.fromhex(public), data, bytes.fromhex(env["sig"]))
+        assert "private-label" not in str(body)
+        assert payload["taskKey"] == mobile_operator._task_key(args)
+        assert payload["displaySlot"] == mobile_operator._resolve_slot(args)
+        sent.append(payload["type"])
+        results = [{"takeoverId": "tk"}, {"background": {"lastReturnedTakeoverId": "tk"}}, {"package": "com.demo"}]
+        return 200, {"status": "ok", "result": results[len(sent) - 1]}
+
+    monkeypatch.setattr(mobile_operator, "_request_authed_json", request)
+    assert mobile_operator._perform_action(args)[2]
+    assert sent == ["app.handoff_to_main", "device.status", "ui.observe"]
+
+
+def test_task_navigation_preserves_identity(jev_cli):
+    j = jev_cli
+    j.page("首页", "我的淘宝")
+    j.page("待发货", "我的订单")
+    j.page("全部", "筛选", "待发货", elements=[])
+    args = _parse(["--task-id", "orders", "--slot", "shop", "navigate", "phone", "--app", "淘宝",
+                   "--launch", "--goal", "待发货", "--via", "我的淘宝", "--local-only"])
+    assert mobile_operator.navigate(args) == 0
+    assert [a["type"] for a in j.actions] == ["app.launch", "ui.tap", "ui.tap"]
+    assert {a["taskKey"] for a in j.actions} == {mobile_operator._task_key(args)}
+
+
+@pytest.mark.parametrize("displays", [[], [{"slot": "shop", "ownedByTask": True, "routeUncertain": True}]])
+def test_missing_or_unconfirmed_display_is_never_closed(monkeypatch, displays):
+    def respond(_, action, timeout):
+        assert action["type"] == "device.status"
+        return 200, {"status": "ok", "result": {"background": {"displays": displays}}}
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "a", "--slot", "shop", "release-display", "phone"])
+    assert mobile_operator._perform_action(args)[2] == (not displays)

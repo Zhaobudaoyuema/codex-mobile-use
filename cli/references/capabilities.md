@@ -1,4 +1,16 @@
-# 执行器能力（v0.9.2 纯后台虚拟屏）
+# 执行器能力（v0.16.0 纯后台虚拟屏）
+
+## 同一 App 并行
+
+```bash
+python3 mobile_operator.py --task-id orders-7f32 launch <id> 淘宝 --observe --compact
+python3 mobile_operator.py --task-id items-0d87 launch <id> 淘宝 --observe --compact
+```
+
+- 先用各自的任务名查 `device-status`。仅 `background.maxInstancesPerApp=2` 时尝试同包双开。两个任务的 `displaySlot` 和 `displayId` 必须都不同，每个任务只观察、操作和释放自己的窗口。总计最多三屏。账号、购物车和登录状态仍可能共享。
+- `--task-id` 或 `MOBILE_USE_TASK_ID` 和当前会话标识一起生成摘要。相同会话和任务名可跨命令复用。未指定任务名时尝试从会话推断，无会话则沿用旧版槽位。手动指定 `--slot` 只改变屏幕名称。
+- 任务启动遇到 `app_instance_limit`、`app_instance_unavailable`、`app_busy_on_other_display` 或 `display_pool_full` 时，逐渐延长状态查询间隔，确认有空位后只再启动一次。`launch --wait-slot 0` 关闭等待，默认 60 秒，最长 180 秒。超时、落屏不明、批量动作和点击不自动重发。
+- `slot_owned_by_other_task` 表示其他任务占用，`--force-slot` 无法覆盖。遇到 `release_unconfirmed` 先核实状态。若 `routeUncertain=true`，手机会暂停该屏的远程操作及自动回收，需用户检查后在手机上手动关闭。
 
 ## 架构与状态归属
 

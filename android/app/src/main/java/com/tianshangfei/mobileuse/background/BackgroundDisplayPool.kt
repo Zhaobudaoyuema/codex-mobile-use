@@ -1,6 +1,7 @@
 package com.tianshangfei.mobileuse.background
 
 import android.content.Context
+import com.tianshangfei.mobileuse.core.TaskOwner
 import android.os.SystemClock
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import java.util.concurrent.locks.ReentrantLock
@@ -11,7 +12,7 @@ import java.util.concurrent.locks.ReentrantLock
  * 并发保证：
  * - 不同 AI（如 Codex 用 slot="codex"、Muse 用 slot="muse"）各自持有独立 VirtualDisplay、独立 ImageReader 与独立 ReentrantLock，可真正并行操作不同 App。
  * - 同一 slot 的并发请求经 slot.lock 串行化，避免状态竞争。
- * - 同一个 App 包名同一时间只能运行在一个 slot 上，防止两个 AI 争抢同一 App。
+ * - 槽位创建时即绑定任务，只有同一任务可以复用；同包多屏由 shell 启动锁内校验。
  * - 悬浮小窗只订阅当前 focusedSlotKey 的帧，其余屏零预览开销。
  */
 class BackgroundDisplayPool(
@@ -22,9 +23,11 @@ class BackgroundDisplayPool(
 ) {
     class Slot(
         val key: String,
+        val owner: TaskOwner,
         val display: BackgroundDisplayController,
     ) {
         val lock = ReentrantLock()
+        @Volatile var handedOff = false
         @Volatile
         var lastActivityMs: Long = SystemClock.elapsedRealtime()
         @Volatile
@@ -66,7 +69,7 @@ class BackgroundDisplayPool(
     /**
      * 获取或分配指定 slot 的虚拟屏槽位；若已达并发上限（默认 3 块）返回 null。
      */
-    fun getOrCreateSlot(slotKey: String): Slot? = synchronized(poolLock) {
+    fun getOrCreateSlot(slotKey: String, owner: TaskOwner): Slot? = synchronized(poolLock) {
         slots[slotKey]?.let {
             if (focusedSlotKey == null) {
                 focusedSlotKey = slotKey
@@ -74,10 +77,9 @@ class BackgroundDisplayPool(
             }
             return@synchronized it
         }
-        val active = slots.values.count { it.display.displayId != null }
-        if (active >= maxDisplays) return@synchronized null
+        if (slots.size >= maxDisplays) return@synchronized null
         val controller = BackgroundDisplayController(app, hub, diagnostics)
-        val slot = Slot(slotKey, controller)
+        val slot = Slot(slotKey, owner, controller)
         slots[slotKey] = slot
         focusedSlotKey = slotKey
         syncPreviewSinkLocked()
@@ -154,8 +156,10 @@ class BackgroundDisplayPool(
         return null
     }
 
-    fun releaseSlot(slotKey: String): Boolean {
+    fun releaseSlot(slot: Slot): Boolean {
+        val slotKey = slot.key
         val removed = synchronized(poolLock) {
+            if (slots[slotKey] !== slot) return false
             val s = slots.remove(slotKey)
             if (focusedSlotKey == slotKey) {
                 focusedSlotKey = slots.values.firstOrNull { it.display.displayId != null }?.key
@@ -168,14 +172,16 @@ class BackgroundDisplayPool(
     }
 
     fun releaseIdleSlots(nowMs: Long, idleTimeoutMs: Long): List<String> {
-        val idleKeys = synchronized(poolLock) {
-            slots.values
-                .filter { it.display.displayId != null && (nowMs - it.lastActivityMs) >= idleTimeoutMs }
-                .map { it.key }
-        }
         val released = mutableListOf<String>()
-        for (key in idleKeys) {
-            if (releaseSlot(key)) released.add(key)
+        for (slot in activeSlots()) {
+            if (!slot.lock.tryLock()) continue
+            try {
+                if (!slot.handedOff && nowMs - slot.lastActivityMs >= idleTimeoutMs && releaseSlot(slot)) {
+                    released.add(slot.key)
+                }
+            } finally {
+                slot.lock.unlock()
+            }
         }
         return released
     }

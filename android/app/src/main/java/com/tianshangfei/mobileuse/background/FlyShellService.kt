@@ -11,6 +11,7 @@ import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -99,7 +100,8 @@ class FlyShellService(
         }
     }
 
-    override fun releaseDisplay(displayId: Int) {
+    override fun releaseDisplay(displayId: Int) = synchronized(launchLock) {
+        if (!ownDisplay(displayId)) return@synchronized
         // 先清理挂在虚拟屏上的残留任务，避免销毁虚拟屏后在系统多任务留下无法点开的空白僵尸卡片。
         removeTasksOnDisplay(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
@@ -155,11 +157,21 @@ class FlyShellService(
         } catch (_: Throwable) {
             return START_ROUTE_UNVERIFIED
         }
+        val peers = LaunchRoutePolicy.peers(before, displayId, ::ownDisplay)
+        if (LaunchRoutePolicy.atLimit(peers)) return START_INSTANCE_LIMIT
+        val parallel = peers.isNotEmpty()
         val intent = try {
             context.packageManager.getLaunchIntentForPackage(packageName)
         } catch (_: Throwable) {
             null
         } ?: return START_NOT_FOUND
+
+        if (parallel) {
+            val mode = runCatching { intent.resolveActivityInfo(context.packageManager, 0)?.launchMode }.getOrNull()
+            if (mode != ActivityInfo.LAUNCH_MULTIPLE && mode != ActivityInfo.LAUNCH_SINGLE_TOP &&
+                mode != ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK) return START_INSTANCE_UNAVAILABLE
+            intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        }
 
         // 启动前即静音，避免开屏广告或视频声打扰主屏用户；启动失败时还原。
         audioMute.muteIfEligible(packageName, mainVis)
@@ -187,6 +199,8 @@ class FlyShellService(
             ) as Int
             result >= 0
         } catch (_: Throwable) {
+            // Never retry a possibly delivered second launch with a plain am start.
+            if (parallel) return START_ROUTE_UNVERIFIED
             val component = intent.component?.flattenToShortString() ?: run {
                 audioMute.unmutePackage(packageName)
                 return START_NOT_FOUND
@@ -194,24 +208,42 @@ class FlyShellService(
             runCommandSuccess("am", "start", "--display", displayId.toString(), "-n", component)
         }
         if (!started) {
+            if (parallel) return START_INSTANCE_UNAVAILABLE
             audioMute.unmutePackage(packageName)
             return START_ERROR
         }
 
+        var stableTask: Int? = null
+        var samples = 0
         repeat(ROUTE_VERIFY_ATTEMPTS) {
             val after = try {
                 taskRoutes(packageName)
             } catch (_: Throwable) {
-                audioMute.unmutePackage(packageName)
+                if (!parallel) audioMute.unmutePackage(packageName)
                 return START_ROUTE_UNVERIFIED
             }
-            if (LaunchRoutePolicy.verified(before, after, displayId)) {
-                syncDisplayOrientation(displayId)
-                return START_OK
+            val displaced = peers.filter { peer ->
+                after.any { it.taskId == peer.taskId && it.displayId == displayId }
             }
+            if (displaced.isNotEmpty()) {
+                // Only restore a known peer moved onto our own new display. Never move a main-screen task.
+                for (peer in displaced) {
+                    if (ownDisplay(peer.displayId)) moveTaskToDisplay(peer.taskId, peer.displayId)
+                }
+                return START_ROUTE_UNVERIFIED
+            }
+            if (LaunchRoutePolicy.verified(before, after, displayId, peers)) {
+                val id = after.firstOrNull { it.displayId == displayId && it.isVisible }?.taskId
+                samples = if (id == stableTask) samples + 1 else 1
+                stableTask = id
+                if (!parallel || samples >= 4) {
+                    syncDisplayOrientation(displayId)
+                    return START_OK
+                }
+            } else samples = 0
             SystemClock.sleep(ROUTE_VERIFY_INTERVAL_MS)
         }
-        audioMute.unmutePackage(packageName)
+        if (!parallel) audioMute.unmutePackage(packageName)
         START_ROUTE_UNVERIFIED
     }
 
@@ -219,7 +251,15 @@ class FlyShellService(
         if (!ownDisplay(displayId)) return START_DISPLAY_INVALID
         if (url.isBlank() || url.length > 2048) return START_ERROR
         val pkg = packageName?.trim().orEmpty()
+        // VIEW intents may be redirected to a running task. No implicit routing across slots.
+        if (pkg.isEmpty() && synchronized(displays) { displays.keys.any { it != displayId } }) {
+            return START_INSTANCE_UNAVAILABLE
+        }
         if (pkg.isNotEmpty()) {
+            val routes = runCatching { taskRoutes(pkg) }.getOrNull() ?: return START_ROUTE_UNVERIFIED
+            if (LaunchRoutePolicy.peers(routes, displayId, ::ownDisplay).isNotEmpty()) {
+                return START_INSTANCE_UNAVAILABLE
+            }
             when (visibleOnMainScreen(pkg)) {
                 BackgroundPolicy.MAIN_VISIBLE -> return START_IN_USE_ON_MAIN
                 BackgroundPolicy.MAIN_UNKNOWN -> return START_MAIN_UNKNOWN
@@ -465,6 +505,10 @@ class FlyShellService(
         val pkg = taskPackageName(candidate) ?: return START_NOT_FOUND
         if (taskId < 0) return START_ERROR
 
+        val routes = runCatching { taskRoutes(pkg) }.getOrNull() ?: return START_ROUTE_UNVERIFIED
+        if (LaunchRoutePolicy.atLimit(LaunchRoutePolicy.peers(routes, targetDisplayId, ::ownDisplay))) {
+            return START_INSTANCE_LIMIT
+        }
         val moved = moveTaskToDisplay(taskId, targetDisplayId)
         if (!moved) return START_ERROR
 
@@ -507,6 +551,8 @@ class FlyShellService(
             return START_OK
         }
         if (!pkg.isNullOrBlank()) {
+            val routes = runCatching { taskRoutes(pkg) }.getOrNull() ?: return START_ROUTE_UNVERIFIED
+            if (LaunchRoutePolicy.peers(routes, sourceDisplayId, ::ownDisplay).isNotEmpty()) return START_INSTANCE_UNAVAILABLE
             bringPackageToMainFront(pkg)
             return START_OK
         }
@@ -936,6 +982,8 @@ class FlyShellService(
         const val START_DISPLAY_INVALID = 4
         const val START_MAIN_UNKNOWN = 5
         const val START_ROUTE_UNVERIFIED = 6
+        const val START_INSTANCE_LIMIT = 7
+        const val START_INSTANCE_UNAVAILABLE = 8
         private const val USER_CURRENT = -2
         private const val PER_USER_RANGE = 100_000
         private const val MAX_TASKS = 100

@@ -28,6 +28,19 @@ class MultiDisplaySlotTest {
     }
 
     @Test
+    fun slotIdentityBindsVerifiedClientAndTaskAcrossActions() {
+        val a = JSONObject().put("taskKey", "a".repeat(32)).put("displaySlot", "shop")
+        val owner = TaskOwner.from("vm", a)
+        assertEquals(TaskOwner("vm", "a".repeat(32)), owner)
+        assertEquals(owner, TaskOwner.from("vm", a.put("sessionId", "next-command")))
+        org.junit.Assert.assertNotEquals(owner, TaskOwner.from("mac", a))
+        org.junit.Assert.assertNotEquals(owner, TaskOwner.from("vm", a.put("taskKey", "b".repeat(32))))
+        org.junit.Assert.assertNotEquals(owner, TaskOwner.from("vm", JSONObject()))
+        assertNull(TaskOwner.from("vm", a.put("taskKey", "")))
+        assertNull(TaskOwner.from("vm", JSONObject().put("displaySlot", "bad/slot")))
+    }
+
+    @Test
     fun normalizesInvalidOrBlankSlotToDefault() {
         assertEquals(ExecutionTarget.DEFAULT_SLOT, ExecutionTarget.normalizeSlot(""))
         assertEquals(ExecutionTarget.DEFAULT_SLOT, ExecutionTarget.normalizeSlot("bad slot/name"))

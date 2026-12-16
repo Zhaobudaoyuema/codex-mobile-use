@@ -36,5 +36,31 @@ class LaunchRoutePolicyTest {
         assertFalse(LaunchRoutePolicy.verified(before, after, 7))
     }
 
+    @Test
+    fun parallelRequiresDistinctVisibleTaskAndIntactPeer() {
+        val peer = LaunchRoutePolicy.TaskRoute(1, 7, true)
+        val target = LaunchRoutePolicy.TaskRoute(2, 8, true)
+        val before = listOf(peer, task(3, 0))
+        val peers = LaunchRoutePolicy.peers(before, 8) { it in 7..9 }
+        fun check(vararg after: LaunchRoutePolicy.TaskRoute) =
+            LaunchRoutePolicy.verified(before, after.toList(), 8, peers)
+        assertTrue(check(peer, target))
+        assertFalse(check(peer, target.copy(isVisible = false)))
+        assertFalse(check(peer.copy(isVisible = false), target))
+        assertFalse(check(target))
+        assertFalse(check(peer.copy(displayId = 8)))
+        assertFalse(check(peer, target.copy(taskId = 3)))
+        assertFalse(check(peer, target, task(3, 8)))
+        assertFalse(check(peer, target, task(4, 0)))
+    }
+
+    @Test
+    fun countDistinctOwnedDisplaysIncludingHiddenAppsButExcludeTargetAndMain() {
+        val routes = listOf(task(1, 7), task(2, 7), task(3, 0), task(4, 8))
+        fun full(target: Int) = LaunchRoutePolicy.atLimit(LaunchRoutePolicy.peers(routes, target) { it in 7..9 })
+        assertFalse(full(8))
+        assertTrue(full(9))
+    }
+
     private fun task(id: Int, display: Int) = LaunchRoutePolicy.TaskRoute(id, display)
 }

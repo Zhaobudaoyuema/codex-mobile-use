@@ -40,6 +40,9 @@ import com.tianshangfei.mobileuse.core.DisplayOrientationPolicy
 import com.tianshangfei.mobileuse.core.ErrorCode
 import com.tianshangfei.mobileuse.core.ExecuteResult
 import com.tianshangfei.mobileuse.core.ExecutionTarget
+import com.tianshangfei.mobileuse.core.TaskOwner
+import com.tianshangfei.mobileuse.core.LaunchRoutePolicy
+import kotlin.concurrent.withLock
 import com.tianshangfei.mobileuse.core.InputResult
 import com.tianshangfei.mobileuse.core.IdempotencyStore
 import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
@@ -184,6 +187,8 @@ class MobileUseForegroundService : Service() {
 
     @Volatile
     private var lastTakeoverSlotKey: String = ExecutionTarget.DEFAULT_SLOT
+    private val takeoverLock = Any()
+    @Volatile private var takeoverSlot: BackgroundDisplayPool.Slot? = null
 
     @Volatile
     private var activeTakeoverId: String? = null
@@ -233,6 +238,7 @@ class MobileUseForegroundService : Service() {
         helperHub.lossListener = {
             diagnostics.recordEvent(System.currentTimeMillis(), "helper_lost")
             backgroundDisplay.onHelperLost()
+            clearClosedTakeover()
             previewController.hide()
             snapshots.clear(BACKGROUND)
             updateNotification()
@@ -520,13 +526,61 @@ class MobileUseForegroundService : Service() {
             return errorResult(action, ErrorCode.INVALID_ACTION, "envelope type mismatch")
         }
         val actionId = action.optString("actionId", "")
-        idempotency.get(actionId)?.let { return it }
+        val owner = TaskOwner.from(verified.clientId.orEmpty(), action)
+            ?: return errorResult(action, ErrorCode.INVALID_ACTION, "invalid taskKey or displaySlot")
+        val cacheKey = "${owner.clientId}:${owner.taskKey}:$actionId"
+        idempotency.get(cacheKey)?.let { return it }
         ActionValidator.validate(action)?.let { code ->
             return errorResult(action, code, "invalid action: $code")
         }
         val target = ExecutionTarget.from(action)
         val type = action.optString("type")
-        val clientId = verified.clientId.orEmpty()
+        val result = withTaskSlot(action, type, target.slot, owner) {
+            dispatchAction(action, requestId, socket, target, type, owner)
+        }
+        idempotency.put(cacheKey, result)
+        return result
+    }
+
+    private fun withTaskSlot(
+        action: JSONObject, type: String, key: String, owner: TaskOwner, run: () -> JSONObject,
+    ): JSONObject {
+        if (type == ActionType.DEVICE_STATUS || type == ActionType.DEVICE_APPS ||
+            type == ActionType.DEVICE_DIAGNOSTICS) return run()
+        if (type == ActionType.DISPLAY_RELEASE && action.optBoolean("all", false)) {
+            return errorResult(action, ErrorCode.INVALID_ACTION, "release one owned slot at a time")
+        }
+        val create = type == ActionType.APP_LAUNCH || type == ActionType.APP_OPEN_URL ||
+            type == ActionType.APP_TAKE_FROM_MAIN || (type == ActionType.UI_BATCH && !action.has("verifiedBatch"))
+        val slot = if (create) backgroundDisplay.getOrCreateSlot(key, owner) else backgroundDisplay.getSlot(key)
+        if (slot == null) {
+            if (type == ActionType.DISPLAY_RELEASE) return releaseResult(key, false)
+            if (create) return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "background displays are busy")
+            return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inactive slot")
+        }
+        if (slot.owner != owner) return errorResult(action, ErrorCode.SLOT_OWNED, "slot belongs to another task")
+        // Watches recheck the immutable owner under the slot lock on every sample.
+        if (type == ActionType.UI_WATCH) return run()
+        return slot.lock.withLock {
+            if (backgroundDisplay.getSlot(key) !== slot || slot.handedOff) {
+                return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "slot closed or handed to user")
+            }
+            val fresh = slot.display.displayId == null
+            try {
+                run()
+            } finally {
+                if (fresh && slot.lastPackage == null && backgroundDisplay.getSlot(key) === slot) {
+                    releaseOwnedSlot(slot)
+                }
+            }
+        }
+    }
+
+    private fun dispatchAction(
+        action: JSONObject, requestId: String, socket: okhttp3.WebSocket,
+        target: ExecutionTarget, type: String, owner: TaskOwner,
+    ): JSONObject {
+        val clientId = owner.clientId
         val clientName = clientId.takeIf { it.isNotBlank() }?.let { clientsStore.getClient(it)?.name } ?: "未知终端"
         val startedMs = SystemClock.elapsedRealtime()
         val gateTargetPkg = resolveSafetyTargetPackage(action, type, target.slot)
@@ -558,10 +612,10 @@ class MobileUseForegroundService : Service() {
             return gateResult
         }
         val result = when (type) {
-            ActionType.DEVICE_STATUS -> handleStatus(target.slot)
+            ActionType.DEVICE_STATUS -> handleStatus(target.slot, owner)
             ActionType.DEVICE_APPS -> handleApps()
             ActionType.DEVICE_DIAGNOSTICS -> handleDeviceDiagnostics(action)
-            ActionType.DISPLAY_RELEASE -> handleDisplayRelease(target.slot, action.optBoolean("all", false))
+            ActionType.DISPLAY_RELEASE -> handleDisplayRelease(target.slot, owner)
             ActionType.APP_TAKE_FROM_MAIN -> handleTakeFromMain(action, target.slot)
             ActionType.APP_HANDOFF_TO_MAIN -> handleHandoffToMain(action, target.slot)
             else -> {
@@ -580,7 +634,7 @@ class MobileUseForegroundService : Service() {
                             action.optString("packageName", ""),
                             target.slot,
                         )
-                        ActionType.UI_WATCH -> handleWatch(action, target.slot, requestId, socket, clientId)
+                        ActionType.UI_WATCH -> handleWatch(action, target.slot, requestId, socket, owner)
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
                         ActionType.UI_BATCH -> if (action.has("verifiedBatch")) {
                             handleVerifiedBatch(action, target.slot, clientId, socket)
@@ -620,7 +674,6 @@ class MobileUseForegroundService : Service() {
                 costMs = costMs,
             )
         }
-        idempotency.put(actionId, result)
         return result
     }
 
@@ -743,7 +796,8 @@ class MobileUseForegroundService : Service() {
         )
     }
 
-    private fun handleStatus(slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
+    private fun handleStatus(slotKey: String, owner: TaskOwner): JSONObject {
+        clearClosedTakeover()
         val activeSlots = backgroundDisplay.activeSlots()
         val selectedSlot = backgroundDisplay.getSlot(slotKey) ?: activeSlots.firstOrNull()
         val selectedDisplayId = selectedSlot?.display?.displayId
@@ -768,6 +822,7 @@ class MobileUseForegroundService : Service() {
             displaysJson.put(
                 JSONObject()
                     .put("slot", slot.key)
+                    .put("ownedByTask", slot.owner == owner)
                     .put("displayId", id)
                     .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL)
                     .put("tasks", slotTasks),
@@ -789,6 +844,7 @@ class MobileUseForegroundService : Service() {
             .put("displaySlot", selectedSlot?.key ?: slotKey)
             .put("activeDisplayCount", activeSlots.size)
             .put("maxDisplays", backgroundDisplay.maxDisplays)
+            .put("maxInstancesPerApp", LaunchRoutePolicy.MAX_INSTANCES)
             .put("displays", displaysJson)
             .put("state", backgroundState)
             .put("package", bgPkg ?: JSONObject.NULL)
@@ -829,27 +885,24 @@ class MobileUseForegroundService : Service() {
         )
     }
 
-    private fun handleDisplayRelease(slotKey: String = ExecutionTarget.DEFAULT_SLOT, releaseAll: Boolean = false): JSONObject {
-        val hadDisplay = backgroundDisplay.activeCount() > 0
-        if (releaseAll || backgroundDisplay.getSlot(slotKey) == null) {
-            releaseVirtualDisplay("动作已释放后台屏")
-        } else {
-            val slot = backgroundDisplay.getSlot(slotKey)
-            if (slot != null) {
-                slot.lock.lock()
-                try {
-                    backgroundDisplay.releaseSlot(slotKey)
-                    snapshots.clear(ExecutionTarget(DisplayMode.BACKGROUND, slotKey))
-                    if (::safetyStore.isInitialized) safetyStore.clearSlotSessionAllows(slotKey)
-                } finally {
-                    slot.lock.unlock()
-                }
-            }
-            syncPreviewUi()
-            syncActiveTaskWakeLock()
-            updateNotification()
-        }
-        return okResult().put("result", JSONObject().put("changed", hadDisplay).put("released", true).put("displaySlot", slotKey))
+    private fun releaseResult(key: String, changed: Boolean) = okResult().put(
+        "result", JSONObject().put("changed", changed).put("released", true).put("displaySlot", key),
+    )
+
+    private fun releaseOwnedSlot(slot: BackgroundDisplayPool.Slot): Boolean {
+        if (!backgroundDisplay.releaseSlot(slot)) return false
+        clearClosedTakeover()
+        snapshots.clear(slotTarget(slot.key))
+        if (::safetyStore.isInitialized) safetyStore.clearSlotSessionAllows(slot.key)
+        syncPreviewUi()
+        syncActiveTaskWakeLock()
+        updateNotification()
+        return true
+    }
+
+    private fun handleDisplayRelease(key: String, owner: TaskOwner): JSONObject {
+        val slot = lockedSlot(key)
+        return releaseResult(key, slot != null && slot.owner == owner && releaseOwnedSlot(slot))
     }
 
     @Suppress("DEPRECATION")
@@ -881,6 +934,11 @@ class MobileUseForegroundService : Service() {
         )
     }
 
+    // A user close or helper restart may replace the key during a consent prompt.
+    // Only the exact reservation locked by withTaskSlot can be used by this request.
+    private fun lockedSlot(key: String) =
+        backgroundDisplay.getSlot(key)?.takeIf { it.lock.isHeldByCurrentThread }
+
     private fun slotTarget(slotKey: String) = ExecutionTarget(DisplayMode.BACKGROUND, slotKey)
 
     private fun slotExecutor(slot: BackgroundDisplayPool.Slot) = ActionExecutor(
@@ -906,14 +964,14 @@ class MobileUseForegroundService : Service() {
             return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $packageName")
         }
         backgroundRejection(action, ActionType.APP_LAUNCH, requireDisplay = false)?.let { return it }
-        backgroundDisplay.findConflictingSlot(packageName, slotKey) { id -> currentPackageOn(id) }?.let { conflict ->
+        if (!action.has("taskKey")) backgroundDisplay.findConflictingSlot(packageName, slotKey) { id -> currentPackageOn(id) }?.let { conflict ->
             return errorResult(
                 action,
                 ErrorCode.APP_BUSY_ON_OTHER_DISPLAY,
                 "package $packageName is already running on displaySlot=${conflict.key}",
             )
         }
-        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(
                 action,
                 ErrorCode.DISPLAY_POOL_FULL,
@@ -964,6 +1022,8 @@ class MobileUseForegroundService : Service() {
                 FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
                     action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
                 )
+                FlyShellService.START_INSTANCE_LIMIT -> errorResult(action, ErrorCode.INSTANCE_LIMIT, "two displays already use this app")
+                FlyShellService.START_INSTANCE_UNAVAILABLE -> errorResult(action, ErrorCode.INSTANCE_UNAVAILABLE, "wait for peer to release app")
                 FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "package is not launchable: $packageName")
                 FlyShellService.START_MAIN_UNKNOWN -> errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "cannot verify main-display app occupancy")
                 FlyShellService.START_DISPLAY_INVALID -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "helper rejected target display")
@@ -999,7 +1059,7 @@ class MobileUseForegroundService : Service() {
                 )
             }
         }
-        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
         slot.lock.lock()
         try {
@@ -1016,7 +1076,7 @@ class MobileUseForegroundService : Service() {
             return when (code) {
                 FlyShellService.START_OK -> {
                     val livePkg = currentPackageOn(displayId) ?: pkg.ifEmpty { null }
-                    if (livePkg != null) slot.lastPackage = livePkg
+                    slot.lastPackage = livePkg.orEmpty()
                     snapshots.clear(slotTarget(slot.key))
                     touchSlotActivity(slot)
                     backgroundDisplay.focusSlot(slot.key)
@@ -1038,6 +1098,7 @@ class MobileUseForegroundService : Service() {
                 FlyShellService.START_IN_USE_ON_MAIN -> errorResult(
                     action, ErrorCode.APP_IN_USE_ON_MAIN, "target app is visible on the main display",
                 )
+                FlyShellService.START_INSTANCE_UNAVAILABLE -> errorResult(action, ErrorCode.APP_BUSY_ON_OTHER_DISPLAY, "use a named package without another instance")
                 else -> errorResult(action, ErrorCode.EXEC_FAILED, "failed to open url on background display")
             }
         } finally {
@@ -1047,7 +1108,7 @@ class MobileUseForegroundService : Service() {
 
     private fun handleTakeFromMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
         backgroundRejection(action, ActionType.APP_TAKE_FROM_MAIN, requireDisplay = false)?.let { return it }
-        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
         slot.lock.lock()
         try {
@@ -1079,6 +1140,7 @@ class MobileUseForegroundService : Service() {
                             .put("displayId", displayId),
                     )
                 }
+                FlyShellService.START_INSTANCE_LIMIT -> errorResult(action, ErrorCode.INSTANCE_LIMIT, "two displays already use this app")
                 FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "no user app visible on main display")
                 FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "task move to background display not verified")
                 else -> errorResult(action, ErrorCode.EXEC_FAILED, "failed to move main-display app to background display")
@@ -1096,7 +1158,7 @@ class MobileUseForegroundService : Service() {
      *   验证完点「✓ 交还 AI」立即收回原槽位并唤醒等待中的 Agent 自动续跑。
      */
     private fun handleHandoffToMain(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
-        val slot = backgroundDisplay.getSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
         slot.lock.lock()
         try {
@@ -1109,10 +1171,17 @@ class MobileUseForegroundService : Service() {
             val packageName = action.optString("packageName", "").ifBlank { currentPackageOn(displayId) ?: slot.lastPackage ?: "" }
             val takeoverId = "tk-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
             val reason = action.optString("reason", "").trim()
-            lastTakeoverSlotKey = slot.key
-            activeTakeoverId = takeoverId
-            activeTakeoverPackage = packageName
-            activeTakeoverReason = reason
+            clearClosedTakeover()
+            synchronized(takeoverLock) {
+                if (activeTakeoverId != null || takeoverSlot != null) {
+                    return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "another handoff is pending")
+                }
+                lastTakeoverSlotKey = slot.key
+                takeoverSlot = slot
+                activeTakeoverId = takeoverId
+                activeTakeoverPackage = packageName
+                activeTakeoverReason = reason
+            }
             snapshots.clear(slotTarget(slot.key))
             touchSlotActivity(slot)
             backgroundDisplay.focusSlot(slot.key)
@@ -1138,8 +1207,9 @@ class MobileUseForegroundService : Service() {
     }
 
     private fun handleWatch(
-        action: JSONObject, key: String, requestId: String, socket: okhttp3.WebSocket, clientId: String,
+        action: JSONObject, key: String, requestId: String, socket: okhttp3.WebSocket, owner: TaskOwner,
     ): JSONObject {
+        val clientId = owner.clientId
         val pkg = action.getString("packageName")
         val slot = backgroundDisplay.getSlot(key)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inactive slot")
@@ -1149,7 +1219,7 @@ class MobileUseForegroundService : Service() {
         val policy = WatchPolicy(video)
         var seq = 0
         fun active() = requestId in watches && relay.isCurrent(socket) &&
-            backgroundDisplay.getSlot(key) === slot && slot.display.displayId == id &&
+            slot.owner == owner && backgroundDisplay.getSlot(key) === slot && slot.display.displayId == id &&
             !isPaused() && !isKeyguardLocked() && activeTakeoverId == null &&
             ClientAuthPolicy.checkAuthorization(clientsStore.getClient(clientId), System.currentTimeMillis()) is ClientAuthPolicy.CheckResult.Allowed &&
             allowlist.isAllowed(pkg) && currentPackageOn(id) == pkg &&
@@ -1193,7 +1263,7 @@ class MobileUseForegroundService : Service() {
         action: JSONObject,
         slotKey: String = ExecutionTarget.DEFAULT_SLOT,
     ): JSONObject {
-        val slot = backgroundDisplay.getSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
         slot.lock.lock()
         try {
@@ -1304,7 +1374,7 @@ class MobileUseForegroundService : Service() {
     ): JSONObject {
         val steps = VerifiedBatch.parse(action)
             ?: return errorResult(action, ErrorCode.INVALID_ACTION, "invalid verified route")
-        val slot = backgroundDisplay.getSlot(key)
+        val slot = lockedSlot(key)
             ?: return errorResult(action, ErrorCode.STALE_REF, "no active display")
         val pkg = action.getString("guardPackage")
         val id = action.getInt("guardDisplayId")
@@ -1368,7 +1438,7 @@ class MobileUseForegroundService : Service() {
     private fun handleBackgroundBatch(action: JSONObject, slotKey: String = ExecutionTarget.DEFAULT_SLOT): JSONObject {
         val steps = action.optJSONArray("steps")
             ?: return errorResult(action, ErrorCode.INVALID_ACTION, "ui.batch requires steps array")
-        val slot = backgroundDisplay.getOrCreateSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "max ${backgroundDisplay.maxDisplays} concurrent displays reached")
         slot.lock.lock()
         try {
@@ -1473,7 +1543,7 @@ class MobileUseForegroundService : Service() {
                 }
 
                 if (!stepOk) {
-                    if (optional) continue
+                    if (optional && stepType != ActionType.APP_LAUNCH && stepType != ActionType.APP_OPEN_URL) continue
                     failedStepIndex = i
                     failedReason = "batch step $i ($stepType) failed"
                     break
@@ -1606,7 +1676,7 @@ class MobileUseForegroundService : Service() {
         action: JSONObject,
         slotKey: String = ExecutionTarget.DEFAULT_SLOT,
     ): JSONObject {
-        val slot = backgroundDisplay.getSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
         slot.lock.lock()
         try {
@@ -1643,7 +1713,7 @@ class MobileUseForegroundService : Service() {
         action: JSONObject,
         slotKey: String = ExecutionTarget.DEFAULT_SLOT,
     ): JSONObject {
-        val slot = backgroundDisplay.getSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
         slot.lock.lock()
         try {
@@ -1728,7 +1798,7 @@ class MobileUseForegroundService : Service() {
         type: String,
         slotKey: String = ExecutionTarget.DEFAULT_SLOT,
     ): JSONObject {
-        val slot = backgroundDisplay.getSlot(slotKey)
+        val slot = lockedSlot(slotKey)
             ?: return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "no active background display for slot=$slotKey")
         slot.lock.lock()
         try {
@@ -1991,6 +2061,7 @@ class MobileUseForegroundService : Service() {
             IdleDisplayPolicy.DEFAULT_IDLE_TIMEOUT_MS,
         )
         if (released.isNotEmpty()) {
+            clearClosedTakeover()
             diagnostics.recordEvent(System.currentTimeMillis(), "idle_teardown", released.joinToString(","))
             for (slotKey in released) {
                 snapshots.clear(slotTarget(slotKey))
@@ -2141,8 +2212,10 @@ class MobileUseForegroundService : Service() {
             releaseVirtualDisplay("已手动停止后台屏")
             return
         }
-        backgroundDisplay.releaseSlot(info.slotKey)
+        backgroundDisplay.getSlot(info.slotKey)?.let { if (it.display.displayId == info.displayId) backgroundDisplay.releaseSlot(it) }
+        clearClosedTakeover()
         snapshots.clear(slotTarget(info.slotKey))
+        if (::safetyStore.isInitialized) safetyStore.clearSlotSessionAllows(info.slotKey)
         syncPreviewUi()
         syncActiveTaskWakeLock()
         updateNotification()
@@ -2157,12 +2230,21 @@ class MobileUseForegroundService : Service() {
     fun acceptTakeoverToMain(slotKeyArg: String? = null) {
         val slotKey = slotKeyArg?.takeIf { it.isNotBlank() } ?: lastTakeoverSlotKey.ifBlank { ExecutionTarget.DEFAULT_SLOT }
         val slot = backgroundDisplay.getSlot(slotKey) ?: return
-        val id = slot.display.displayId ?: return
-        val pkg = currentPackageOn(id) ?: slot.lastPackage ?: activeTakeoverPackage
-        lastTakeoverSlotKey = slotKey
-        runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, pkg) }
-        if (::backgroundDisplay.isInitialized) backgroundDisplay.releaseSlot(slotKey)
-        snapshots.clear(slotTarget(slotKey))
+        val pkg = slot.lock.withLock {
+            synchronized(takeoverLock) {
+                if (backgroundDisplay.getSlot(slotKey) !== slot || (takeoverSlot != null && takeoverSlot !== slot)) return
+                val id = slot.display.displayId ?: return
+                val app = currentPackageOn(id) ?: slot.lastPackage ?: activeTakeoverPackage
+                if (runCatching { helperHub.shellOrNull()?.handoffToMainScreen(id, app) }.getOrNull() != FlyShellService.START_OK) return
+                lastTakeoverSlotKey = slotKey
+                takeoverSlot = slot
+                slot.handedOff = true
+                slot.display.release()
+                snapshots.clear(slotTarget(slotKey))
+                app
+            }
+        }
+        syncActiveTaskWakeLock()
         postTakeoverActiveNotification(pkg)
         updateNotification("主屏验证中：${resolveAppLabel(pkg)}")
         if (::previewController.isInitialized) {
@@ -2192,13 +2274,17 @@ class MobileUseForegroundService : Service() {
             if (::previewController.isInitialized) previewController.hide()
             return
         }
-        val targetSlotKey = lastTakeoverSlotKey.ifBlank { ExecutionTarget.DEFAULT_SLOT }
-        val slot = backgroundDisplay.getOrCreateSlot(targetSlotKey)
-        val displayId = slot?.let { runCatching { it.display.ensureDisplay() }.getOrNull() }
-        if (slot == null || displayId == null) {
-            if (::previewController.isInitialized) previewController.hide()
-            return
+        val slot = takeoverSlot ?: return
+        slot.lock.withLock {
+            if (backgroundDisplay.getSlot(slot.key) !== slot || !slot.handedOff) return
+            val displayId = runCatching { slot.display.ensureDisplay() }.getOrNull() ?: return
+            returnToSlot(shell, slot, displayId)
         }
+    }
+
+    private fun returnToSlot(
+        shell: com.tianshangfei.mobileuse.background.IFlyShell, slot: BackgroundDisplayPool.Slot, displayId: Int,
+    ) {
         val pkgOut = arrayOfNulls<String>(1)
         val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
         if (code == FlyShellService.START_OK) {
@@ -2207,6 +2293,8 @@ class MobileUseForegroundService : Service() {
             snapshots.clear(slotTarget(slot.key))
             touchSlotActivity(slot)
             backgroundDisplay.focusSlot(slot.key)
+            slot.handedOff = false
+            takeoverSlot = null
             val returnedId = activeTakeoverId
             if (returnedId != null) {
                 lastReturnedTakeoverId = returnedId
@@ -2222,7 +2310,8 @@ class MobileUseForegroundService : Service() {
             updateNotification()
         } else {
             cancelTakeoverNotification()
-            backgroundDisplay.releaseSlot(slot.key)
+            backgroundDisplay.releaseSlot(slot)
+            clearClosedTakeover()
             if (backgroundDisplay.activeCount() == 0 && ::previewController.isInitialized) {
                 previewController.hide()
             }
@@ -2230,8 +2319,18 @@ class MobileUseForegroundService : Service() {
         }
     }
 
+    private fun clearClosedTakeover() = synchronized(takeoverLock) {
+        val slot = takeoverSlot ?: return@synchronized
+        if (backgroundDisplay.getSlot(slot.key) !== slot) {
+            takeoverSlot = null
+            activeTakeoverId = null
+            cancelTakeoverNotification()
+        }
+    }
+
     fun releaseVirtualDisplay(reason: String = "") {
         if (::backgroundDisplay.isInitialized) backgroundDisplay.release()
+        clearClosedTakeover()
         if (::previewController.isInitialized) previewController.hide()
         if (::safetyStore.isInitialized) safetyStore.clearAllSessionAllows()
         snapshots.clear(BACKGROUND)

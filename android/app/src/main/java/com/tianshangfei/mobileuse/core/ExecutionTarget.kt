@@ -53,3 +53,18 @@ class SnapshotStore {
         bindings.remove(target.snapshotKey)
     }
 }
+
+
+/** Only the signed action and its verified client may identify a task. */
+data class TaskOwner(val clientId: String, val taskKey: String) {
+    companion object {
+        private val keyPattern = Regex("[0-9a-f]{32}")
+        fun from(clientId: String, action: JSONObject): TaskOwner? {
+            val key = action.opt("taskKey")
+            if (action.has("taskKey") && (key !is String || !keyPattern.matches(key))) return null
+            val slot = action.opt("displaySlot")
+            if (action.has("displaySlot") && (slot !is String || ExecutionTarget.normalizeSlot(slot) != slot)) return null
+            return TaskOwner(clientId, key as? String ?: "")
+        }
+    }
+}

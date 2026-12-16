@@ -49,6 +49,7 @@ import com.tianshangfei.mobileuse.core.SafetyGatePolicy
 import com.tianshangfei.mobileuse.core.SnapshotStore
 import com.tianshangfei.mobileuse.core.ClientAuthPolicy
 import com.tianshangfei.mobileuse.core.WatchPolicy
+import com.tianshangfei.mobileuse.core.VerifiedBatch
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
 import org.json.JSONArray
@@ -581,7 +582,9 @@ class MobileUseForegroundService : Service() {
                         )
                         ActionType.UI_WATCH -> handleWatch(action, target.slot, requestId, socket, clientId)
                         ActionType.UI_OBSERVE -> handleBackgroundObserve(action, target.slot)
-                        ActionType.UI_BATCH -> handleBackgroundBatch(action, target.slot)
+                        ActionType.UI_BATCH -> if (action.has("verifiedBatch")) {
+                            handleVerifiedBatch(action, target.slot, clientId, socket)
+                        } else handleBackgroundBatch(action, target.slot)
                         ActionType.UI_WAIT_FOR -> handleBackgroundWaitFor(action, target.slot)
                         ActionType.UI_SCROLL_TO -> handleBackgroundScrollTo(action, target.slot)
                         else -> handleBackgroundMutating(action, type, target.slot)
@@ -1255,6 +1258,7 @@ class MobileUseForegroundService : Service() {
         val result = JSONObject()
             .put("snapshotId", snapshotId)
             .put("watchAvailable", true)
+            .put("verifiedBatchVersion", if (rawNodes.length() == 1 && treeObj?.optBoolean("truncated") == false) 1 else 0)
             .put("package", observedPkg)
             .put("display", DisplayMode.BACKGROUND.wireValue)
             .put("displaySlot", slot.key)
@@ -1293,6 +1297,68 @@ class MobileUseForegroundService : Service() {
         snapshots.put(slotTarget(slot.key), snapshotId, displayId)
         if (observedPkg.isNotBlank()) showPreviewIfEnabled("后台运行：$observedPkg")
         return okResult().put("result", result)
+    }
+
+    private fun handleVerifiedBatch(
+        action: JSONObject, key: String, clientId: String, socket: okhttp3.WebSocket,
+    ): JSONObject {
+        val steps = VerifiedBatch.parse(action)
+            ?: return errorResult(action, ErrorCode.INVALID_ACTION, "invalid verified route")
+        val slot = backgroundDisplay.getSlot(key)
+            ?: return errorResult(action, ErrorCode.STALE_REF, "no active display")
+        val pkg = action.getString("guardPackage")
+        val id = action.getInt("guardDisplayId")
+        val target = slotTarget(key)
+        val started = SystemClock.elapsedRealtime()
+        val deadline = started + minOf(30000L, action.getLong("timeout") * 1000L)
+        slot.lock.lockInterruptibly()
+        try {
+            if (slot.display.displayId != id || snapshots.currentId(target, id) != action.getString("snapshotId")) {
+                return errorResult(action, ErrorCode.STALE_REF, "stale route snapshot")
+            }
+            fun active() = relay.isCurrent(socket) && backgroundDisplay.getSlot(key) === slot &&
+                slot.display.displayId == id && !isKeyguardLocked() && !isPaused() && activeTakeoverId == null &&
+                ClientAuthPolicy.checkAuthorization(clientsStore.getClient(clientId), System.currentTimeMillis()) is ClientAuthPolicy.CheckResult.Allowed &&
+                allowlist.isAllowed(pkg) && SafetyGatePolicy.effectiveAppRule(pkg, safetyStore.rulesSnapshot()) == SafetyGatePolicy.AppRule.NORMAL &&
+                currentPackageOn(id) == pkg && SystemClock.elapsedRealtime() < deadline
+            val executor = slotExecutor(slot)
+            var before: String? = null
+            val outcome = VerifiedBatch.execute(steps, { SystemClock.elapsedRealtime() }, { Thread.sleep(110L) },
+                inspect = inspect@{ step, last ->
+                    if (!active()) return@inspect VerifiedBatch.Match(stop = "route_interrupted")
+                    val raw = helperHub.shellOrNull()?.observeDisplay(id)
+                        ?: return@inspect VerifiedBatch.Match(stop = "visual_review_required")
+                    val tree = JSONObject(raw)
+                    before = "$pkg#${tree.optInt("nodeCount")}#${raw.length}"
+                    VerifiedBatch.match(tree, pkg, slot.display.width, slot.display.height, step, action.getString("routeGoal"), last)
+                },
+                tap = tap@{ point ->
+                    if (backgroundRejection(action, ActionType.UI_TAP, true, pkg, id) != null || !active()) return@tap false
+                    snapshots.clear(target)
+                    touchSlotActivity(slot)
+                    executor.tap(point.x.toFloat(), point.y.toFloat()) is ExecuteResult.Completed
+                },
+            )
+            val result = JSONObject().put("verifiedBatch", 1).put("displaySlot", key).put("displayId", id)
+                .put("totalSteps", steps.size).put("completedSteps", outcome.completed)
+            if (outcome.stop != null) {
+                result.put("failedStepIndex", outcome.completed).put("batchStop", outcome.stop)
+            } else {
+                waitForBackgroundUiChange(id, before, 1000L)
+                if (active()) {
+                    val obs = handleBackgroundObserveLocked(JSONObject().put("includeScreenshot", false)
+                        .put("autoVisionFallback", false).put("pruned", true), slot).optJSONObject("result")
+                    if (obs != null && obs.optString("package") == pkg && obs.optInt("displayId") == id) {
+                        for (k in obs.keys()) result.put(k, obs.get(k))
+                    }
+                }
+                if (!result.has("snapshotId")) result.put("batchStop", "route_interrupted")
+            }
+            result.put("elapsedMs", SystemClock.elapsedRealtime() - started)
+            return okResult().put("result", result)
+        } finally {
+            slot.lock.unlock()
+        }
     }
 
     /**

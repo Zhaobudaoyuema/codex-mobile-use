@@ -32,6 +32,7 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
 | `jev-status` | 本地 | 查看是否配置 Jev 及允许的导航目标，不显示密钥 |
 | `watch <设备码> --app 淘宝` | `ui.watch` | 默认仅推送虚拟屏节点变化信息。`--seconds` 取 1 至 30，默认 5。经用户明确授权后可加 `--video` 输出 MJPEG 到管道 |
 | `navigate <设备码> --app 淘宝 --via 我的淘宝 --goal 待发货 --local-only` | 本地决策 | 不调用模型。可重复指定中间入口，每步用最新页面定位，路径不符时停止 |
+| `navigate <设备码> --app 淘宝 --goal 待发货 --local-only` | 已验证路径加速 | 0.15.1 起，当前页面匹配、路径有 2 至 8 步且未超步数限制时，可合并为一次 `ui.batch`。返回 `batch.planned` 和 `batch.completed`，仍需检查终点。加 `--no-batch` 可逐步执行。中断后重新观察，不重放 |
 | `navigate <设备码> --app 淘宝 --goal 待发货` | 本地循环及 OpenRouter Decisions API | 未启动时可加 `--launch`。先匹配当前入口及本机已验证路径，未命中再调用 Jev。默认 4 步，上限 8 步。动作或目标置信度低于 0.85、判断冲突、页面重复或应用变化时停止。用 `lastObservation` 核对结果 |
 | `observe` | `ui.observe` | 按需挂载 `UiAutomation`（`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`）获取虚拟屏脱敏节点树、尺寸、`snapshotId`，可选截图；CLI 支持 `--compact` / `--match` |
 | `tap` | `ui.tap` | 在后台虚拟屏指定坐标注入点击 |

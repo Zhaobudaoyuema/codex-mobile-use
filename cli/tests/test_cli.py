@@ -1006,9 +1006,11 @@ def jev_cli(monkeypatch, capsys):
 
     def dispatch(target, action, timeout):
         assert target == "phone" and action["displaySlot"] == "shop"
-        assert action["type"] in {"ui.observe", "ui.tap", "ui.swipe", "app.launch"}
+        assert action["type"] in {"ui.observe", "ui.tap", "ui.swipe", "app.launch", "ui.batch"}
         assert ctx.key not in str(action)
         ctx.actions.append(action)
+        if action["type"] == "ui.batch" and getattr(ctx, "lose_reply", False):
+            raise TimeoutError()
         return 200, {"status": "ok", "result": ctx.pages.pop(0)}
 
     class FakeOpenRouter:
@@ -1408,3 +1410,103 @@ def test_verified_route_does_not_accept_private_repair(jev_cli):
     args = _parse(["--slot","shop","tap-id","phone","2","--snapshot-id","snap-1","--observe"])
     assert mobile_operator._perform_action(args)[2]
     assert "pendingRoute" not in mobile_operator._load_playbooks()["traces"]["phone:shop"]
+
+
+@pytest.fixture
+def verified_shop(jev_cli):
+    j = jev_cli
+    j.page("首页", "我的淘宝")
+    j.pages[0]["elements"][0]["selected"] = True
+    j.page("我的淘宝", "待发货2", "我的订单")
+    j.pages[1]["elements"][0]["selected"] = True
+    j.page("订单详情")
+    assert j.run(flags=["--via", "我的淘宝", "--local-only"], rc=0)["requests"] == 0
+    args = _parse(["--slot", "shop", "release-display", "phone", "--verified-goal", "待发货"])
+    summary = {}
+    mobile_operator._finish_display(args, mobile_operator._get_loop_slot_state("phone", "shop"), summary)
+    assert summary["verifiedRoute"] == ["我的淘宝", "待发货"]
+    j.actions.clear()
+    j.page("我的淘宝", "首页", "联系人姓名", verifiedBatchVersion=1)
+    j.pages[0]["elements"][1]["selected"] = True
+    return j
+
+
+def test_verified_batch_rejects_reused_snapshot(verified_shop):
+    j = verified_shop
+    j.page("订单详情", snapshotId="snap-1", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    assert j.run()["reason"] == "missing_snapshot"
+    assert len(j.actions) == 2 and not j.sent
+
+
+def test_verified_batch_sends_one_guarded_command_and_requires_confirmation(verified_shop):
+    from protocol import validate_action
+    j = verified_shop
+    j.page("订单详情", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    report = j.run(rc=0, flags=["--local-only"])
+    assert not j.sent and [a["type"] for a in j.actions] == ["ui.observe", "ui.batch"]
+    batch = j.actions[1]
+    assert not validate_action(batch)
+    assert batch["verifiedBatch"] == 1 and batch["guardPackage"] == "com.taobao.taobao"
+    assert batch["snapshotId"] == "snap-1" and batch["guardDisplayId"] == 42
+    assert all(set(s) == {"type", "targetLabel", "selected", "visible"} for s in batch["steps"])
+    assert "联系人姓名" not in str(batch) and "待发货2" not in str(batch)
+    assert report["status"] == "needs_verification" and report["batch"] == {"planned": 2, "completed": 2}
+    assert [a["source"] for a in report["actions"]] == ["verified_batch"] * 2
+    assert report["lastObservation"]["visible"] == ["订单详情"]
+    trace = mobile_operator._load_playbooks()["traces"]["phone:shop"]
+    assert trace["pendingRoute"]["arrived"]
+    assert trace["semanticSteps"] == ["点「我的淘宝」", "点「待发货」"]
+
+
+@pytest.mark.parametrize("stop", ["plan_mismatch", "user_takeover_required", "tap_unconfirmed",
+                                  "unexpected_app_or_slot", "route_interrupted", "ambiguous_goal"])
+def test_partial_batch_never_replays_or_learns(verified_shop, stop):
+    j = verified_shop
+    j.page(verifiedBatch=1, completedSteps=1, totalSteps=2, failedStepIndex=1, batchStop=stop)
+    report = j.run()
+    assert report["reason"] == stop and report["batch"]["completed"] == 1
+    assert "snapshotId" not in report and len(report["actions"]) == 1
+    assert not j.sent and len(j.actions) == 2
+    trace = mobile_operator._load_playbooks()["traces"]["phone:shop"]
+    assert "pendingRoute" not in trace and trace["skipDraft"]
+    if stop == "user_takeover_required":
+        assert mobile_operator._get_loop_slot_state("phone", "shop")["authScreen"]
+
+
+@pytest.mark.parametrize("bad", [dict(verifiedBatch=0), dict(completedSteps=True), dict(completedSteps=3),
+                                dict(displayId=99), dict(totalSteps=3), dict(failedStepIndex=1), None])
+def test_verified_batch_uncertain_result_never_retries(verified_shop, bad):
+    j = verified_shop
+    j.lose_reply = bad is None
+    j.page("订单详情", **{**dict(verifiedBatch=1, completedSteps=2, totalSteps=2), **(bad or {})})
+    result = j.run()
+    assert result["reason"] == "batch_unconfirmed" and len(j.actions) == 2 and not j.sent
+    assert "pendingRoute" not in mobile_operator._load_playbooks()["traces"]["phone:shop"]
+
+
+@pytest.mark.parametrize("mode", ["old", "via", "no_batch", "limit", "expired", "malformed"])
+def test_verified_batch_fallback(verified_shop, mode):
+    j = verified_shop
+    if mode in ("expired", "malformed"):
+        data = mobile_operator._load_playbooks()
+        route = next(iter(data["verifiedRoutes"].values()))
+        if mode == "expired":
+            route["at"] -= 31 * 86400
+        else:
+            route["steps"][1]["visible"].append("私人字段")
+        mobile_operator._save_playbooks(data)
+        assert j.run(flags=["--local-only"])["reason"] == "local_only"
+        assert len(j.actions) == 1
+        return
+    if mode == "old":
+        j.pages[0].pop("verifiedBatchVersion")
+    flags = {"via": ["--via", "我的淘宝"], "no_batch": ["--no-batch"]}.get(mode, [])
+    j.page("待发货")
+    j.page("订单详情")
+    if mode == "limit":
+        assert j.run(limit=1)["reason"] == "step_limit"
+        assert len(j.actions) == 2
+    else:
+        assert j.run(rc=0, flags=flags)["status"] == "needs_verification"
+        assert len(j.actions) == 3
+    assert all(a["type"] != "ui.batch" for a in j.actions) and not j.sent

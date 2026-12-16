@@ -48,11 +48,12 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 ```bash
 python3 <skill目录>/mobile_operator.py jev-status
-python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --via 我的淘宝 --goal 待发货 --local-only
+python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --goal 待发货 --local-only
 ```
 
 - `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
-- 已知路径可按顺序重复传入 `--via`，中间入口不匹配就停。省略时优先匹配唯一入口和本机已核实路径，每步重新定位。页面加载时最多等待两轮，新版手机可通知节点变化，旧版短暂等待后重读。
+- 优先直接点唯一目标。命中本机已核实的多步路径时，天上飞 0.15.1 起可一次下发，手机每步核对应用、页面和唯一按钮。旧版自动逐步执行。首次需要指定中间入口可加 `--via 我的淘宝`，这会跳过历史路径。排查时用 `--no-batch` 禁用批量执行。
+- `batch.completed` 只统计已确认的点击。若为空、出现 `batch_unconfirmed` 或 `tap_unconfirmed`，先重新观察实际页面，禁止重发或按步数盲目续跑。
 - 允许使用 Jev 时，本地未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
 - `needs_verification` 仍需核实。先看 `lastObservation` 的选中项和页面特征，证据充分就省去重复观察。仅看到入口或点过按钮不代表到达，必要时用 `observe --crop` 看目标标签是否高亮。
 - 若返回 `stopped`，检查 `actions`，不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 观察处理，禁止循环调用 `navigate`。

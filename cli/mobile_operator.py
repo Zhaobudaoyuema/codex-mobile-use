@@ -1252,6 +1252,10 @@ def _action_stop(kind, fields, prev):
 
 
 def _track_guard(prev, current, kind, fields, result):
+    if kind == "ui.batch" and result.get("batchStop") == "user_takeover_required":
+        current["authScreen"] = "verification"
+        result["actionStop"] = "user_takeover_required"
+        return
     # A swipe and its observation can be separate CLI processes. Count a
     # gesture once, never count status polls or repeated reads as gestures.
     if kind in {"ui.observe", "ui.wait_for"}:
@@ -1644,13 +1648,19 @@ def _record_session_trace(args, action_type, fields, result, prev):
     steps = tr.setdefault("steps", [])
     route = tr.setdefault("semanticSteps", [])
     _record_review(tr, action_type, fields, result, prev)
-    if args.command_name == "handoff-to-main" or "failedStepIndex" in result:
+    if args.command_name == "handoff-to-main" or "failedStepIndex" in result or result.get("batchStop"):
         tr["skipDraft"] = True
     elif args.command_name in {"open-url", "batch", "shortcut-run", "long-press"}:
         # Don't create a replayable macro with missing or private steps.
         tr["skipMacro"] = True
         if args.command_name == "open-url":
             route.append("打开深链")
+        elif (fields.get("verifiedBatch") == 1 and result.get("verifiedBatch") == 1
+              and result.get("completedSteps") == len(fields["steps"]) == result.get("totalSteps")
+              and not result.get("actionStop")):
+            for item in fields["steps"]:
+                if len(route) < memory.MAX_STEPS:
+                    route.append(f"点「{item['targetLabel']}」")
     elif not changed_app and not launches:
         step, semantic = _learn_action(tr, action_type, fields, prev)
         if step and step["type"] in {"ui.tap", "ui.double_tap"}:
@@ -2119,6 +2129,8 @@ def _build_action_fields(args):
             "steps": steps,
             "observeAfter": not args.no_observe,
         }
+        if getattr(args, "_route_goal", None):
+            fields.update(verifiedBatch=1, guardDisplayId=args._route_display, routeGoal=args._route_goal)
         if args.snapshot_id:
             fields["snapshotId"] = args.snapshot_id
         return "ui.batch", fields
@@ -2549,6 +2561,66 @@ def _stage_route(args, steps, page, arrived=False):
         _save_playbooks(data)
 
 
+def _verified_steps(args, expected):
+    if args.via:
+        return []
+    route = _load_playbooks()["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}")
+    if not isinstance(route, dict) or type(route.get("at")) not in (int, float) or not 0 <= time.time() - route["at"] < 30 * 86400:
+        return []
+    saved = route.get("steps")
+    if not isinstance(saved, list) or not 1 <= len(saved) <= 8:
+        return []
+    steps = []
+    for s in saved:
+        if not isinstance(s, dict) or not isinstance(s.get("label"), str) or s["label"] not in _JEV_LABELS:
+            return []
+        for field in ("selected", "visible"):
+            values = s.get(field, [])
+            if (not isinstance(values, list) or len(values) > len(_JEV_LABELS)
+                    or any(not isinstance(x, str) or x not in _JEV_LABELS for x in values)
+                    or values != sorted(set(values))):
+                return []
+        # Only send public navigation words. Never forward arbitrary playbook fields.
+        steps.append({"label": s["label"], "selected": s.get("selected", []), "visible": s.get("visible", [])})
+    return steps if len({s["label"] for s in steps}) == len(steps) else []
+
+
+def _batch_plan(args, page, route, expected):
+    if (args.no_batch or type(page.get("verifiedBatchVersion")) is not int or page["verifiedBatchVersion"] != 1
+            or type(page.get("displayId")) is not int or page["displayId"] <= 0 or not 2 <= len(route) <= args.max_steps):
+        return None
+    if route[-1]["label"] != args.goal and not (
+            expected == "com.jingdong.app.mall" and args.goal in ("我的订单", "全部订单", "订单")
+            and route[-1]["label"] == "全部" and "我的" in route[-1]["selected"]
+            and args.goal not in route[-1]["visible"]):
+        return None
+    plan = []
+    for i, step in enumerate(route):
+        selected, visible = step["selected"], step["visible"]
+        if (step["label"] not in visible or step["label"] in selected or not set(selected) <= set(visible)
+                or i < len(route)-1 and (args.goal in visible or not selected and len(visible) < 3)):
+            return None
+        # No x/y or matchText: even an older generic batch executor cannot tap.
+        plan.append(dict(type="ui.tap", targetLabel=step["label"], selected=selected, visible=visible))
+    return plan
+
+
+def _batch_result(report, page, route, display_id, slot):
+    n = page.get("completedSteps")
+    count = len(route)
+    if (page.get("verifiedBatch") != 1 or page.get("displayId") != display_id or page.get("displaySlot") != slot
+            or page.get("totalSteps") != count or type(n) is not int or not 0 <= n <= count):
+        raise _NavigationStop("batch_unconfirmed")
+    report["batch"]["completed"] = n
+    report["actions"].extend({"action": "tap", "label": s["label"], "source": "verified_batch"}
+                             for s in route[:n])
+    if n != count or "failedStepIndex" in page or "batchStop" in page:
+        reason = page.get("batchStop")
+        raise _NavigationStop(reason if reason in ("plan_mismatch", "user_takeover_required", "tap_unconfirmed",
+                              "ambiguous_goal", "visual_review_required", "route_interrupted",
+                              "unexpected_app_or_slot") else "batch_unconfirmed")
+
+
 def _navigate_locked(args, key, report):
     parser = build_parser()
     session = args.session_id or new_session_id()
@@ -2558,8 +2630,7 @@ def _navigate_locked(args, key, report):
     expected = resolve_package_name(args.app)
     command = (["launch", args.target_id, expected, "--observe", "--compact"] if args.launch
                else ["observe", args.target_id, "--no-screenshot", "--compact"])
-    route = _load_playbooks()["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}", {})
-    replay = route.get("steps", []) if not args.via and 0 <= time.time() - route.get("at", 0) < 30 * 86400 else []
+    replay = _verified_steps(args, expected)
     steps = []
     seen = set()
     history = report["actions"]
@@ -2577,20 +2648,29 @@ def _navigate_locked(args, key, report):
             step._navigation = True  # Inspect password/disabled flags before compacting.
             step._guard = expected
             step._nav_label = pending["label"] if pending else None
+            if step.command_name == "batch":
+                step._route_goal = args.goal
+                step._route_display = display_id
             _, body, ok = _perform_action(step)
         except SystemExit:
             raise _NavigationStop("stale_ref") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise _NavigationStop("batch_unconfirmed" if "batch" in report else "phone_action_failed") from None
         if not ok or not isinstance(body, dict) or not isinstance(body.get("result"), dict):
             error = body.get("error") if isinstance(body, dict) else None
             code = error.get("code") if isinstance(error, dict) else None
             raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture", "slot_busy_other_app"}
-                                  else "phone_action_failed")
+                                  else "batch_unconfirmed" if "batch" in report else "phone_action_failed")
         if pending:
             history.append(pending)
             last_action = pending
             pending = None
             waited = 0
         page = body["result"]
+        if step.command_name == "batch":
+            _batch_result(report, page, replay, display_id, _resolve_slot(args))
+            steps = replay
+            target_tapped = True
         if display_id is None:
             display_id = page.get("displayId")
         if (page.get("package") != expected or page.get("displaySlot") != _resolve_slot(args)
@@ -2598,6 +2678,7 @@ def _navigate_locked(args, key, report):
             raise _NavigationStop("unexpected_app_or_slot")
         snap = page.get("snapshotId")
         if (not isinstance(snap, str) or not snap.startswith("snap-") or not page.get("uiHash")
+                or step.command_name == "batch" and snap == step.snapshot_id
                 or page.get("memoryWarning") or snap == report.get("snapshotId")):
             raise _NavigationStop("missing_snapshot")
         report["snapshotId"] = snap
@@ -2670,6 +2751,14 @@ def _navigate_locked(args, key, report):
                 return
             if args.goal in labels:
                 raise _NavigationStop("ambiguous_goal")
+        if source == "verified" and not history and actions[choice][0] == "tap-id":
+            plan = _batch_plan(args, page, replay, expected)
+            if plan:
+                report.pop("snapshotId", None)  # The phone may consume it even if its reply is lost.
+                report["batch"] = {"planned": len(plan), "completed": None}
+                command = ["batch", args.target_id, "--steps", json.dumps(plan, ensure_ascii=False),
+                           "--snapshot-id", snap, "--compact"]
+                continue
         verb, *params = actions[choice]
         if last_action and last_action["label"] == options[choice] and verb != "swipe":
             raise _NavigationStop("stalled")
@@ -2814,6 +2903,7 @@ def build_parser():
     nav.add_argument("--launch", action="store_true", help="start a new app and use its first observation directly")
     nav.add_argument("--via", action="append", default=[], help="ordered public navigation waypoint, repeatable")
     nav.add_argument("--local-only", action="store_true", help="never send a decision to OpenRouter")
+    nav.add_argument("--no-batch", action="store_true", help="execute even verified routes one tap at a time")
     stream = sub.add_parser("watch", help="watch changes to an already open background app")
     stream.add_argument("target_id")
     stream.add_argument("--app", required=True)

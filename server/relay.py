@@ -105,6 +105,7 @@ class MobileRelay:
         self._grants: dict[str, DeviceGrant] = {}
         self._sessions: dict[str, DeviceSession] = {}
         self._pending: dict[tuple[str, str], asyncio.Future] = {}
+        self._watches: dict[tuple[str, str], asyncio.Queue] = {}
         # Action and request IDs are meaningful only within the target phone.
         self._idempotency: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._idempotency_capacity = idempotency_capacity
@@ -208,12 +209,72 @@ class MobileRelay:
                     grant.disconnected_at = now
                     grant.last_seen_at = now
                 self._sessions.pop(tid, None)
+            for (target_id, _), queue in self._watches.items():
+                if target_id in ids:
+                    self._offer_latest(queue, {"type": "error"})
             for (target_id, _), fut in self._pending.items():
                 if target_id in ids and not fut.done():
                     fut.set_exception(RelayError(503, ErrorCode.TARGET_OFFLINE, "target_disconnected"))
 
-    async def handle_message(self, raw: dict[str, Any]) -> None:
+    @staticmethod
+    def _offer_latest(queue: asyncio.Queue, event: dict) -> None:
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(event)
+
+    async def watch(self, target_id, action):
+        session = self._sessions.get(target_id)
+        if not session or time.time() >= session.expires_at:
+            yield {"error": "target_offline"}
+            return
+        request_id = "watch-" + uuid.uuid4().hex
+        key = (target_id, request_id)
+        queue = self._watches[key] = asyncio.Queue(maxsize=2)
+        deadline = time.monotonic() + action["timeout"] + 4
+        seq = 0
+        try:
+            await session.ws.send_json({"type": "action", "request_id": request_id, "action": action})
+            while self._sessions.get(target_id) is session and time.time() < session.expires_at:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                raw = await asyncio.wait_for(queue.get(), remaining)
+                if raw.get("type") != "watch":
+                    if raw.get("status") == "ok" and not raw.get("error"):
+                        yield {"done": True}
+                    else:
+                        yield {"error": "watch_stopped"}
+                    return
+                if type(raw.get("seq")) is not int or raw["seq"] <= seq:
+                    continue
+                seq = raw["seq"]
+                if not all(type(raw.get(k)) is int for k in ("nodeCount", "displayId")):
+                    continue
+                event = {k: raw[k] for k in ("seq", "nodeCount", "displayId")}
+                if action["mode"] == "video":
+                    jpeg = raw.get("jpeg")
+                    if not isinstance(jpeg, str) or not 1 <= len(jpeg) <= 800000:
+                        continue
+                    event["jpeg"] = jpeg
+                yield event
+            yield {"error": "target_offline"}
+        except asyncio.TimeoutError:
+            yield {"error": "watch_timeout"}
+        finally:
+            self._watches.pop(key, None)
+            if self._sessions.get(target_id) is session:
+                await self.send_control(target_id, {"type": "cancel_watch", "request_id": request_id})
+
+    async def handle_message(self, raw: dict[str, Any], ws=None) -> None:
         msg_type = raw.get("type")
+        target_id = raw.get("target_id")
+        session = self._sessions.get(target_id)
+        if ws is not None and (not session or session.ws is not ws):
+            return
+        queue = self._watches.get((target_id, str(raw.get("request_id") or "")))
+        if queue is not None and msg_type in {"watch", "result", "error"}:
+            self._offer_latest(queue, raw)
+            return
         if msg_type == "hello":
             await self._update_metadata(raw)
             return
@@ -266,6 +327,8 @@ class MobileRelay:
     # ------------------------------------------------------------------
 
     async def dispatch_action(self, *, target_id: str, action: dict[str, Any]) -> dict[str, Any]:
+        if action.get("type") == ActionType.UI_WATCH:
+            raise RelayError(400, ErrorCode.INVALID_ACTION, "use stream endpoint")
         # 协议校验(设备端也会校验,这里做第一道,避免把非法动作路由到设备)。
         invalid = validate_action(action)
         if invalid:

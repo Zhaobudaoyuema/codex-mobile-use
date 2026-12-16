@@ -42,20 +42,22 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 - 优先读取 `~/.config/mobile-use/operator.env` 中的 `MOBILE_USE_DEFAULT_DEVICE_ID`；未配置时先运行 `list` 获取当前在线设备 ID。用户另行指定设备时以本次指定为准。
 
-## Jev 快速导航（可选）
+## 快速导航
 
-已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通的多步找入口任务，若 `configured=true` 且用户允许使用外部模型，优先调用一次 `navigate`。沿用已打开的 App 和槽位。仅在 App 尚未启动且槽位空闲时加 `--launch`，直接复用启动后的页面。未配置、用户要求本地处理或任务涉及敏感信息时沿用原操作循环。
+已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通导航可用 `--local-only`，不调用模型。仅当 `configured=true` 且用户允许使用外部模型时才可省略此参数。沿用已打开的 App 和槽位，仅在 App 尚未启动且槽位空闲时加 `--launch`。敏感任务沿用原操作循环。
 
 ```bash
 python3 <skill目录>/mobile_operator.py jev-status
-python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --goal 待发货 --max-steps 4
+python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --via 我的淘宝 --goal 待发货 --local-only
 ```
 
 - `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
-- 唯一同名入口直接点，部分订单角标会在本地去掉。否则先按当前选中标签和可点击按钮匹配本机已核实路径，每步重新定位。未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
+- 已知路径可按顺序重复传入 `--via`，中间入口不匹配就停。省略时优先匹配唯一入口和本机已核实路径，每步重新定位。页面加载时最多等待两轮，新版手机可通知节点变化，旧版短暂等待后重读。
+- 允许使用 Jev 时，本地未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
 - `needs_verification` 仍需核实。先看 `lastObservation` 的选中项和页面特征，证据充分就省去重复观察。仅看到入口或点过按钮不代表到达，必要时用 `observe --crop` 看目标标签是否高亮。
 - 若返回 `stopped`，检查 `actions`，不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 观察处理，禁止循环调用 `navigate`。
-- 结束时先 `review` 再释放。只有核实本次导航直接到达目标，才在 `release-display` 后加同名参数（如 `--verified-goal 待发货`）。`verifiedRoute` 表示已记录到本机，按设备、应用和目标区分，30 天内可复用。跨电脑共享的普通路径和经验只供参考。
+- 若需纠正普通导航，可核实当前页面后用 `tap-id ... --snapshot-id <snap> --observe` 补点唯一的白名单入口。结束时先 `review` 再释放。只有独立核实已到达目标，才在 `release-display` 后加 `--verified-goal 待发货`。`verifiedRoute` 表示路径已记录到本机，按设备、应用和目标区分，30 天内可复用。
+- `watch <device_id> --app 淘宝 --seconds 5` 只返回虚拟屏的变化序号、屏幕编号和节点数。仅在用户明确要求查看实时画面时加 `--video` 并将输出管道接入 MJPEG 播放器。禁止用于敏感页面。
 
 ## 操作循环
 

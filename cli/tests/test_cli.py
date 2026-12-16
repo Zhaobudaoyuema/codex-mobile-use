@@ -1043,9 +1043,9 @@ def jev_cli(monkeypatch, capsys):
         def close(self):
             pass
 
-    def run(goal="待发货", limit=4, rc=1, launch=False):
-        monkeypatch.setattr(sys, "argv", ["cli", "--slot", "shop", "navigate", "phone", "--app", "淘宝",
-                                          "--goal", goal, "--max-steps", str(limit)] + (["--launch"] if launch else []))
+    def run(goal="待发货", limit=4, rc=1, launch=False, app="淘宝", flags=()):
+        monkeypatch.setattr(sys, "argv", ["cli", "--slot", "shop", "navigate", "phone", "--app", app,
+                                          "--goal", goal, "--max-steps", str(limit)] + (["--launch"] if launch else []) + list(flags))
         assert mobile_operator.main() == rc
         out = capsys.readouterr()
         assert ctx.key not in out.out + out.err
@@ -1294,3 +1294,117 @@ def test_jev_password_flag_survives_pruning(jev_cli):
     j.page("我的淘宝", nodes=[{"text": "我的淘宝"}, {"isPassword": True}])
     assert j.run()["reason"] == "user_takeover_required"
     assert not j.sent
+
+
+def test_navigation_plan_is_local_and_uses_latest_frame(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.page("首页", "待发货2")
+    j.page("订单详情")
+    result = j.run(flags=["--via", "我的淘宝", "--local-only"], rc=0)
+    assert not j.sent
+    assert [a["source"] for a in result["actions"]] == ["plan", "exact"]
+    assert j.actions[-1]["snapshotId"] == "snap-2" and j.actions[-1]["x"] == 200
+    assert j.actions[-1]["guardPackage"] == "com.taobao.taobao"
+
+
+def test_plan_drift_no_blind_replay(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.page("首页", "订单")
+    assert j.run(flags=["--via", "我的淘宝", "--via", "我的订单"])["reason"] == "plan_mismatch"
+    assert not j.sent and len(j.actions) == 2
+
+
+def test_sparse_page_gets_one_bounded_refresh(jev_cli, monkeypatch):
+    j = jev_cli
+    j.page("加载中", treeAvailable=True, watchAvailable=True)
+    j.page("待发货")
+    j.page("订单详情")
+    def changes(*a, **kw):
+        yield {"displayId":42, "nodeCount":25}
+    monkeypatch.setattr(mobile_operator, "_events", changes)
+    assert j.run(rc=0)["waits"] == 1
+    assert j.actions[2]["snapshotId"] == "snap-2" and not j.sent
+
+
+def test_repair_requires_confirmed_fresh_snapshot(jev_cli):
+    j = jev_cli
+    j.page("首页", "我的淘宝")
+    j.pages[0]["elements"][0]["selected"] = True
+    j.page("全部", "待收货")
+    j.page("订单详情")
+    j.responses.extend([("tap_0", .96), ("tap_1", .50)])
+    assert j.run()["reason"] == "low_confidence"
+    args = _parse(["--slot", "shop", "tap-id", "phone", "1", "--snapshot-id", "snap-2", "--observe"])
+    assert mobile_operator._perform_action(args)[2]
+    args = _parse(["--slot", "shop", "release-display", "phone", "--verified-goal", "待发货"])
+    result = {}
+    mobile_operator._finish_display(args, mobile_operator._get_loop_slot_state("phone", "shop"), result)
+    assert result["verifiedRoute"] == ["我的淘宝", "全部"]
+    routes = mobile_operator._load_playbooks()["verifiedRoutes"]
+    assert "snapshot" not in str(routes) and "targets" not in str(routes)
+
+
+def test_known_modules_and_rail_tabs(jev_cli):
+    j = jev_cli
+    box = dict(x1=40,y1=240,x2=160,y2=360)
+    vid = "atom_alexhome_youth_mod_flight"
+    j.page(vid, package="com.Qunar", nodes=[{"viewId":"com.Qunar:id/"+vid,"clickable":True,"bounds":box}])
+    j.page("单程", "往返", package="com.Qunar")
+    assert j.run(goal="机票", app="去哪儿", rc=0)["actions"][0]["label"] == "机票"
+    assert not j.sent
+
+
+@pytest.mark.parametrize("app,allowed", [("com.MobileTicket", True), ("com.other", False)])
+def test_only_known_order_tab_accepts_checked(jev_cli, app, allowed):
+    j = jev_cli
+    box = dict(x1=40,y1=1440,x2=160,y2=1560)
+    j.page("订单", package=app, nodes=[{"text":"首页"},{"text":"订单","checkable":True,"checked":False,
+        "clickable": True,"bounds":box}])
+    j.pages[0]["elements"][0].update(cy=1500, checked=False)
+    j.page("订单详情",package=app)
+    result = j.run("订单", app=app, rc=0 if allowed else 1)
+    assert bool(result["actions"]) == allowed and not j.sent
+
+
+@pytest.mark.parametrize("unsafe", [{"enabled": False}, {"checked": False}, {"editable": True}])
+def test_landmark_cannot_override_excluded_element(jev_cli, unsafe):
+    j = jev_cli
+    j.page("分类", package="com.yaya.zone", nodes=[{"text": "首页"},
+        {"text": "分类", "bounds": dict(x1=40, y1=1440, x2=160, y2=1560)}])
+    j.pages[0]["elements"][0].update(cy=1500, **unsafe)
+    result = j.run("分类", app="com.yaya.zone", flags=["--local-only"])
+    assert result["reason"] == "no_safe_candidates" and not result["actions"]
+
+
+def test_order_alias_requires_same_row(jev_cli):
+    j = jev_cli
+    pkg = "com.jingdong.app.mall"
+    j.page("我的","待付款","待收货","全部",package=pkg)
+    j.pages[0]["elements"][0]["selected"] = True
+    j.pages[0]["elements"][-1]["cx"] = 740
+    j.page("订单详情",package=pkg)
+    assert j.run("我的订单",app=pkg,rc=0)["actions"][0]["source"] == "order_row"
+    assert not j.sent
+
+
+def test_plan_waits_for_loading_but_not_after_final_target(jev_cli, monkeypatch):
+    j = jev_cli
+    j.page(*(["加载"]*13),treeAvailable=True)
+    j.page("待发货", treeAvailable=True)
+    j.page("空白", treeAvailable=True)
+    monkeypatch.setattr(mobile_operator, "_wait_for_page",lambda *a:None)
+    result = j.run(rc=0)
+    assert result["waits"] == 1 and len(j.actions) == 3
+
+
+def test_verified_route_does_not_accept_private_repair(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝", "联系人姓名")
+    j.page("订单详情")
+    j.responses.append(("tap_0", .12))
+    assert j.run()["reason"] == "low_confidence"
+    args = _parse(["--slot","shop","tap-id","phone","2","--snapshot-id","snap-1","--observe"])
+    assert mobile_operator._perform_action(args)[2]
+    assert "pendingRoute" not in mobile_operator._load_playbooks()["traces"]["phone:shop"]

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
@@ -554,6 +554,10 @@ def _perform_action(args):
     slot = _state_slot(args)
     slot_before = _get_loop_slot_state(args.target_id, slot)
     action_type, action_fields = _build_action(args)
+    if getattr(args, "_guard", None):
+        action_fields["guardPackage"] = args._guard
+        if action_type == "ui.tap" and getattr(args, "_nav_label", None):
+            action_fields.setdefault("targetLabel", args._nav_label)
     collision = _check_slot_collision(args, action_fields, slot_before)
     if collision:
         return 409, collision, False
@@ -569,7 +573,8 @@ def _perform_action(args):
         status, body = _wait_for_takeover_return(args, session_id, body)
     if args.command_name == "observe" and getattr(args, "som", None):
         body = _render_som_overlay(body, args.som)
-    body = _save_vision_fallback_screenshot(args, body)
+    if not getattr(args, "_navigation", False):
+        body = _save_vision_fallback_screenshot(args, body)
     ok = status == 200 and isinstance(body, dict) and body.get("status") == "ok"
     result = body.get("result") if ok else None
     if args.command_name == "shortcut-run":
@@ -1631,9 +1636,11 @@ def _record_session_trace(args, action_type, fields, result, prev):
         tr = {}
     tr.update(package=pkg or "", updatedAt=now, displayId=result.get("displayId", prev.get("displayId")))
     data["traces"][key] = tr
-    if (args.command_name != "observe" or result.get("actionStop") or result.get("stagnantWarning")
-            or getattr(args, "_navigation", False)):
+    if (result.get("actionStop") or result.get("stagnantWarning") or getattr(args, "_navigation", False)
+            or (args.command_name != "observe" and not _extend_navigation(tr, fields, prev, action_type, result))):
         tr.pop("pendingRoute", None)
+    elif args.command_name == "observe" and tr.get("pendingRoute"):
+        tr["pendingRoute"]["page"] = _repair_page(result)
     steps = tr.setdefault("steps", [])
     route = tr.setdefault("semanticSteps", [])
     _record_review(tr, action_type, fields, result, prev)
@@ -1726,10 +1733,11 @@ def _finalize_trace_draft(args, slot_before):
     goal = getattr(args, "verified_goal", None)
     if goal:
         pending = tr.get("pendingRoute")
-        if (pending and pending["steps"][-1]["label"] == goal and not tr.get("skipDraft")
+        if (pending and pending.get("goal") == goal and pending["steps"] and not tr.get("skipDraft")
+                and (pending.get("arrived") or pending.get("corrected"))
                 and 0 <= now - pending["at"] < _SLOT_COLLISION_WINDOW_SEC):
             routes = data["verifiedRoutes"]
-            routes[f"{args.target_id}:{pkg}:{goal}"] = pending
+            routes[f"{args.target_id}:{pkg}:{goal}"] = {"steps": pending["steps"], "at": now}
             while len(routes) > memory.MAX_APPS * memory.MAX_ROUTES:
                 routes.pop(min(routes, key=lambda k: routes[k]["at"]))
             summary["verifiedRoute"] = [s["label"] for s in pending["steps"]]
@@ -2298,30 +2306,37 @@ def _jev_child_label(el, nodes, width, height):
 def _jev_options(page):
     labels, selected, targets, nodes = set(), set(), {}, []
     scrollable = False
-    sensitive = re.compile(r"验证码|滑块验证|安全验证|一键登录|其他登录方式|输入密码|指纹验证|人脸识别|确认支付|确认下单|提交订单")
+    sensitive = re.compile(r"验证码|滑块验证|安全验证|一键登录|其他登录方式|输入密码|指纹验证|人脸识别|确认支付|确认下单|提交订单|登录立享|登录即享|请先登录|登录领取")
+    pkg = page.get("package")
+    w, h = page.get("displayWidth"), page.get("displayHeight")
+    if type(w) is not int or type(h) is not int or min(w, h) <= 100:
+        raise _NavigationStop("missing_snapshot")
     for node in _walk_nodes(page.get("nodes")):
         if node.get("isPassword"):
             raise _NavigationStop("user_takeover_required")
         bounds = _jev_bounds(node)
+        if bounds and not (0 <= (bounds[0]+bounds[2])//2 < w and 0 <= (bounds[1]+bounds[3])//2 < h):
+            continue
         if bounds:
             nodes.append((node, bounds))
         scrollable |= node.get("scrollable") is True
-        for field in ("text", "contentDescription"):
+        for field in ("text", "contentDescription", "hint"):
             value = node.get(field)
             if not isinstance(value, str):
                 continue
             if sensitive.search(value):
                 raise _NavigationStop("user_takeover_required")
             name = _jev_label(value)
-            if name and not node.get("editable"):
+            if name and not node.get("editable") and field != "hint":
                 labels.add(name)
                 if node.get("selected"):
                     selected.add(name)
     # Keep the element IDs, coordinates, phone identity and all other UI content local.
     ids = set()
-    w, h = page.get("displayWidth"), page.get("displayHeight")
-    if type(w) is not int or type(h) is not int or min(w, h) <= 100:
-        raise _NavigationStop("missing_snapshot")
+    by_center = {}
+    for node, (l, t, r, b) in nodes:
+        if node.get("clickable"):
+            by_center.setdefault(((l+r)//2, (t+b)//2), []).append(node)
     for el in page.get("elements") or []:
         if not isinstance(el, dict) or type(el.get("id")) is not int or el["id"] in ids:
             raise _NavigationStop("invalid_elements")
@@ -2329,13 +2344,37 @@ def _jev_options(page):
         raw = el.get("label") or ""
         if el.get("isPassword") or (isinstance(raw, str) and sensitive.search(raw)):
             raise _NavigationStop("user_takeover_required")
-        if (el.get("editable") or el.get("checkable") or "checked" in el
-                or el.get("enabled") is False or not isinstance(raw, str)
+        if (el.get("editable") or el.get("enabled") is False or not isinstance(raw, str)
                 or not all(type(el.get(k)) is int for k in ("cx", "cy"))):
             continue
         if not (0 <= el["cx"] < w and 0 <= el["cy"] < h):
             continue
-        label = _jev_label(raw) if raw.strip() else _jev_child_label(el, nodes, w, h)
+        matches = by_center.get((el["cx"], el["cy"]), [])
+        if any(n.get("editable") or n.get("enabled") is False for n in matches):
+            continue
+        # A RadioButton in the known bottom tab bar is a navigation control.
+        # Do not generalize this to ordinary toggles or consent checkboxes.
+        if el.get("checkable") or "checked" in el or any(n.get("checkable") for n in matches):
+            if not (pkg == "com.MobileTicket" and raw in {"首页", "订单", "我的"}
+                    and el["cy"] > h * .85 and len(matches) == 1
+                    and matches[0].get("checkable") and isinstance(el.get("checked"), bool)
+                    and matches[0].get("checked") == el.get("checked")):
+                continue
+            if el.get("checked"):
+                selected.add(raw)
+                labels.add(raw)
+                continue
+        label = _jev_label(raw)
+        if not label and len(matches) == 1:
+            node = matches[0]
+            vid = str(node.get("viewId") or "").rsplit("/", 1)[-1]
+            if pkg == "com.Qunar":
+                label = {"atom_alexhome_youth_mod_flight": "机票",
+                         "atom_alexhome_youth_mod_train": "火车票"}.get(vid)
+            if not label and (not raw.strip() or raw == vid):
+                label = _jev_child_label(el, nodes, w, h)
+        if not label and not raw.strip():
+            label = _jev_child_label(el, nodes, w, h)
         if not label:
             continue
         labels.add(label)
@@ -2350,20 +2389,163 @@ def _jev_options(page):
             name = f"tap_{len(options)}"
             options[name] = label
             actions[name] = ["tap-id", str(el["id"])]
+    # Some apps expose a caption but omit its numbered parent. Only admit
+    # scoped, unique navigation landmarks. Recompute each center per snapshot.
+    landmarks = {
+        "com.dianping.v1": ("美食", 0, .46),
+        "com.yaya.zone": ("分类", .88, 1),
+        "com.autonavi.minimap": ("路线", .15, .86),
+        "com.MobileTicket": ("订单", .85, 1),
+    }
+    if pkg in landmarks:
+        label, top, bottom = landmarks[pkg]
+        points = set()
+        blocked = {(e.get("cx"), e.get("cy")) for e in page.get("elements") or []
+                   if e.get("editable") or e.get("enabled") is False or e.get("checkable") or "checked" in e}
+        for node, (l, t, r, b) in nodes:
+            x, y = (l+r)//2, (t+b)//2
+            if (label in targets or label in selected or not top*h <= y <= bottom*h
+                    or (x, y) in blocked or node.get("editable") or node.get("enabled") is False
+                    or node.get("checked") or (node.get("checkable") and pkg != "com.MobileTicket")
+                    or r-l > w*.4 or b-t > h*.16 or l < 0 or r > w or t < 0 or b > h):
+                continue
+            words = [str(node.get(k) or "").strip() for k in ("text", "contentDescription")]
+            if pkg == "com.autonavi.minimap":
+                if (x < .75*w or not node.get("clickable") or "maphome_searchbar_bg" not in
+                        {str(n.get("viewId", "")).split("/")[-1] for n, _ in nodes}
+                        or not any(re.fullmatch("查路线|路线(?:规划|按钮|,按钮|，按钮)?", v) for v in words)):
+                    continue
+            elif label not in words or "首页" not in labels:
+                continue
+            points.add((x, y))
+        if len(points) == 1:
+            x, y = points.pop()
+            name = f"tap_{len(options)}"
+            options[name] = label
+            actions[name] = ["tap", str(x), str(y)]
+            labels.add(label)
     if labels and scrollable:
         options["scroll"] = "向下浏览"
         actions["scroll"] = ["swipe", str(w // 2), str(h * 3 // 4), str(w // 2), str(h // 3)]
     return sorted(labels), sorted(selected), options, actions
 
 
+def _stream_module():
+    if __package__:
+        from . import mobile_stream
+    else:
+        import mobile_stream
+    return mobile_stream
+
+
+def _events(args, video=False, seconds=2):
+    if not operator_private_key() or not operator_client_id():
+        raise ValueError("pairing required")
+    action = dict(type="ui.watch", mode="video" if video else "changes",
+                  actionId="watch-" + uuid.uuid4().hex, sessionId=args.session_id or new_session_id(),
+                  timeout=seconds, display="background", displaySlot=_resolve_slot(args),
+                  packageName=resolve_package_name(args.app))
+    token = operator_token()
+    signed = _sign_action(args.target_id, action, operator_private_key(), client_id=operator_client_id())
+    return _stream_module().frames(base_url_from_env(), token, args.target_id, signed)
+
+
+def watch(args):
+    if args.video and sys.stdout.isatty():
+        print("Pipe --video to an MJPEG reader", file=sys.stderr)
+        return 1
+    try:
+        with closing(_events(args, args.video, args.seconds)) as frames:
+            for event in frames:
+                if args.video:
+                    sys.stdout.buffer.write(event)
+                    sys.stdout.buffer.flush()
+                else:
+                    print(json.dumps(event), flush=True)
+    except (ImportError, ValueError, OSError, http.client.HTTPException, KeyboardInterrupt):
+        print("watch stopped or unavailable", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _wait_for_page(args, page):
+    if page.get("watchAvailable"):
+        try:
+            with closing(_events(args, seconds=1)) as events:
+                for event in events:
+                    if event["displayId"] != page["displayId"]:
+                        raise _NavigationStop("unexpected_app_or_slot")
+                    if event["nodeCount"] >= 12:
+                        return
+            return
+        except (ImportError, ValueError, OSError, http.client.HTTPException):
+            pass
+    time.sleep(.95)
+
+
+def _repair_page(page):
+    """Store only local, named targets bound to this frame for a supervised correction."""
+    if (not page.get("snapshotId") or page.get("actionStop") or page.get("stagnantWarning")
+            or page.get("truncated") or page.get("visionFallback") or page.get("treeAvailable") is False):
+        return {}
+    try:
+        labels, selected, options, actions = _jev_options(page)
+    except _NavigationStop:
+        return {}
+    ids = {str(e["id"]): e for e in page.get("elements") or []}
+    targets = []
+    for name, action in actions.items():
+        if action[0] == "tap-id":
+            e = ids[action[1]]
+            x, y = e["cx"], e["cy"]
+        elif action[0] == "tap":
+            x, y = map(int, action[1:])
+        else:
+            continue
+        targets.append([x, y, options[name]])
+    return {"snapshot": page["snapshotId"], "selected": selected, "visible": labels, "targets": targets}
+
+
+def _extend_navigation(tr, fields, prev, kind, result):
+    pending = tr.get("pendingRoute")
+    if not pending or kind != "ui.tap" or not result.get("snapshotId") or result.get("screenChanged") is not True:
+        return False
+    page = pending.get("page", {})
+    if not fields.get("snapshotId") or fields["snapshotId"] != page.get("snapshot") or fields["snapshotId"] != prev.get("lastSnapshotId"):
+        return False
+    names = [label for x, y, label in page["targets"] if (x, y) == (fields["x"], fields["y"])]
+    steps = pending["steps"]
+    if len(names) != 1 or len(steps) >= 8 or any(s["label"] == names[0] for s in steps):
+        return False
+    current = _repair_page(result)
+    if not current:
+        return False
+    steps.append({"label": names[0], "selected": page["selected"], "visible": page["visible"]})
+    pending.update(page=current, corrected=True)
+    return True
+
+
+def _jd_orders(page, actions, choices):
+    # "全部" also occurs in product feeds. Require the order-status row on 我的.
+    group = ["待付款", "待收货", "全部"]
+    if not all(k in choices and actions[choices[k]][0] == "tap-id" for k in group):
+        return False
+    items = {str(e["id"]): e for e in page["elements"]}
+    row = [items[actions[choices[k]][1]] for k in group]
+    ys = [e["cy"] for e in row]
+    return (max(ys)-min(ys) < page["displayHeight"]*.055 and
+            row[0]["cx"] < row[1]["cx"] < row[2]["cx"] and row[2]["cx"] > page["displayWidth"]*.7)
+
+
 @_locked(_playbooks_file)
-def _stage_route(args, steps, display_id):
+def _stage_route(args, steps, page, arrived=False):
     # A model verdict or an ordinary session trace is never a verified path.
     data = _load_playbooks()
     tr = data["traces"].get(f"{args.target_id}:{_resolve_slot(args)}", {})
-    if (not tr.get("skipDraft") and tr.get("displayId") == display_id
+    if (not tr.get("skipDraft") and tr.get("displayId") == page["displayId"]
             and tr.get("package") == resolve_package_name(args.app)):
-        tr["pendingRoute"] = {"steps": steps, "at": int(time.time())}
+        tr["pendingRoute"] = {"steps": steps, "at": int(time.time()), "goal": args.goal,
+                              "page": _repair_page(page), "arrived": arrived}
         _save_playbooks(data)
 
 
@@ -2377,17 +2559,24 @@ def _navigate_locked(args, key, report):
     command = (["launch", args.target_id, expected, "--observe", "--compact"] if args.launch
                else ["observe", args.target_id, "--no-screenshot", "--compact"])
     route = _load_playbooks()["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}", {})
-    replay = route.get("steps", []) if 0 <= time.time() - route.get("at", 0) < 30 * 86400 else []
+    replay = route.get("steps", []) if not args.via and 0 <= time.time() - route.get("at", 0) < 30 * 86400 else []
     steps = []
     seen = set()
     history = report["actions"]
     pending = None
     display_id = None
+    via = list(args.via)
+    waited = 0
+    target_tapped = False
+    last_action = None
     while True:
+        args._repair = None
         report.pop("lastObservation", None)
         try:
             step = parser.parse_args(prefix + command)
             step._navigation = True  # Inspect password/disabled flags before compacting.
+            step._guard = expected
+            step._nav_label = pending["label"] if pending else None
             _, body, ok = _perform_action(step)
         except SystemExit:
             raise _NavigationStop("stale_ref") from None
@@ -2398,6 +2587,9 @@ def _navigate_locked(args, key, report):
                                   else "phone_action_failed")
         if pending:
             history.append(pending)
+            last_action = pending
+            pending = None
+            waited = 0
         page = body["result"]
         if display_id is None:
             display_id = page.get("displayId")
@@ -2413,37 +2605,62 @@ def _navigate_locked(args, key, report):
             raise _NavigationStop("user_takeover_required")
         if page.get("actionStop") or page.get("stagnantWarning") or page["uiHash"] in seen:
             raise _NavigationStop("stalled")
-        if page.get("visionFallback") or page.get("treeAvailable") is False or page.get("truncated"):
+        if page.get("truncated"):
             raise _NavigationStop("visual_review_required")
-        seen.add(page["uiHash"])
         labels, selected, options, actions = _jev_options(page)
+        if (not target_tapped and waited < 2 and page.get("treeAvailable") is not None
+                and (page.get("visionFallback") or page.get("treeAvailable") is False
+                     or not actions and (not labels or len(page.get("nodes", [])) < 12))):
+            _wait_for_page(args, page)
+            waited += 1
+            report["waits"] = report.get("waits", 0) + 1
+            command = ["observe", args.target_id, "--no-screenshot", "--compact"]
+            continue
+        if page.get("visionFallback") or page.get("treeAvailable") is False:
+            raise _NavigationStop("visual_review_required")
         report["lastObservation"] = {"visible": labels, "selected": selected,
                                      "buttons": [v for k, v in options.items() if k != "scroll"]}
-        if (pending and pending["label"] == args.goal) or args.goal in selected:
+        if target_tapped or args.goal in selected:
             report["status"] = "needs_verification"
-            if (steps and steps[-1]["label"] == args.goal and len(steps) == len(history)
+            if (steps and target_tapped and len(steps) == len(history)
                     and len({s["label"] for s in steps}) == len(steps)):
                 try:
-                    _stage_route(args, steps, display_id)
+                    _stage_route(args, steps, page, arrived=True)
                 except OSError:
                     report["memoryWarning"] = "local_write_failed"
             return
-        if not actions:
-            raise _NavigationStop("no_safe_candidates")
+        if len(steps) == len(history) and len({s["label"] for s in steps}) == len(steps):
+            args._repair = (steps, page)
         if len(history) >= args.max_steps:
             raise _NavigationStop("step_limit")
-        # An exact, unique visible target needs no remote decision.
+        while via and via[0] in selected:
+            via.pop(0)
+        target = via[0] if via else args.goal
         choices = {v: k for k, v in options.items() if k != "scroll"}
-        choice = choices.get(args.goal)
-        source = "exact"
+        choice = choices.get(target)
+        source = "plan" if via else "exact"
         confidence = None
-        if choice is None and args.goal not in labels and len(history) < len(replay):
+        if (not choice and not via and expected == "com.jingdong.app.mall"
+                and target in ("我的订单", "全部订单", "订单") and "我的" in selected
+                and _jd_orders(page, actions, choices)):
+            choice, source = choices["全部"], "order_row"
+        if choice is None and not via and args.goal not in labels and len(history) < len(replay):
             # Match the page again at every step. No stored IDs or coordinates.
             saved = replay[len(history)]
-            if selected and saved["selected"] == selected:
+            same_context = (saved["selected"] == selected and
+                            (bool(selected) or len(labels) >= 3 and saved.get("visible") == labels))
+            alias = len(history) + 1 == len(replay) and saved["label"] != target
+            if same_context and (not alias or saved.get("visible") == labels):
                 choice = choices.get(saved["label"])
                 source = "verified"
+        seen.add(page["uiHash"])
+        if choice is None and via:
+            raise _NavigationStop("plan_mismatch")
+        if not actions:
+            raise _NavigationStop("no_safe_candidates")
         if choice is None:
+            if not key:
+                raise _NavigationStop("local_only")
             replay = []
             source = "jev"
             report["requests"] += 1
@@ -2454,9 +2671,16 @@ def _navigate_locked(args, key, report):
             if args.goal in labels:
                 raise _NavigationStop("ambiguous_goal")
         verb, *params = actions[choice]
+        if last_action and last_action["label"] == options[choice] and verb != "swipe":
+            raise _NavigationStop("stalled")
+        if via:
+            via.pop(0)
+        elif (options[choice] == args.goal or source == "order_row"
+              or source == "verified" and len(history)+1 == len(replay)):
+            target_tapped = True
         command = [verb, args.target_id, *params, "--snapshot-id", snap, "--observe", "--compact"]
-        if verb == "tap-id":
-            steps.append({"label": options[choice], "selected": selected})
+        if verb in ("tap-id", "tap"):
+            steps.append({"label": options[choice], "selected": selected, "visible": labels})
         pending = {"action": verb, "label": options[choice], "source": source}
         if confidence is not None:
             pending["confidence"] = confidence
@@ -2465,13 +2689,25 @@ def _navigate_locked(args, key, report):
 def navigate(args):
     report = {"status": "stopped", "model": _JEV_MODEL, "actions": [], "requests": 0}
     try:
-        if args.goal not in _JEV_LABELS:
+        if args.goal not in _JEV_LABELS or any(x not in _JEV_LABELS for x in args.via):
             raise _NavigationStop("unsupported_goal")
-        key = _jev_key()
-        if not key:
+        if len(set(args.via + [args.goal])) != len(args.via)+1 or len(args.via) >= args.max_steps:
+            raise _NavigationStop("invalid_plan")
+        key = "" if args.local_only else _jev_key()
+        if not key and not args.local_only:
             raise _NavigationStop("jev_not_configured")
         with _file_lock(_loop_state_file(), f"{args.target_id}:{_resolve_slot(args)}"):
-            _navigate_locked(args, key, report)
+            try:
+                _navigate_locked(args, key, report)
+            except _NavigationStop as exc:
+                if getattr(args, "_repair", None) and str(exc) in {
+                        "no_safe_candidates", "plan_mismatch", "local_only", "low_confidence",
+                        "step_limit", "ambiguous_goal", "inconsistent_decision"}:
+                    try:
+                        _stage_route(args, *args._repair)
+                    except OSError:
+                        report["memoryWarning"] = "local_write_failed"
+                raise
     except _NavigationStop as exc:
         report["reason"] = str(exc)
     print_json(report)
@@ -2576,6 +2812,13 @@ def build_parser():
     nav.add_argument("--goal", required=True, help="public navigation label, e.g. 待发货")
     nav.add_argument("--max-steps", type=int, choices=range(1, 9), default=4)
     nav.add_argument("--launch", action="store_true", help="start a new app and use its first observation directly")
+    nav.add_argument("--via", action="append", default=[], help="ordered public navigation waypoint, repeatable")
+    nav.add_argument("--local-only", action="store_true", help="never send a decision to OpenRouter")
+    stream = sub.add_parser("watch", help="watch changes to an already open background app")
+    stream.add_argument("target_id")
+    stream.add_argument("--app", required=True)
+    stream.add_argument("--seconds", type=int, choices=range(1, 31), default=5)
+    stream.add_argument("--video", action="store_true", help="write MJPEG to stdout instead of change events")
 
     review_cmd = sub.add_parser("review", help="preview local session facts before release, without contacting the phone")
     review_cmd.add_argument("target_id")
@@ -2816,6 +3059,8 @@ def main():
         return 0
     if args.command_name == "navigate":
         return navigate(args)
+    if args.command_name == "watch":
+        return watch(args)
     if args.command_name == "memory-sync":
         return memory_sync(args)
     if args.command_name in {

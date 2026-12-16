@@ -24,6 +24,7 @@ class ActionType:
     APP_HANDOFF_TO_MAIN = "app.handoff_to_main"
     DISPLAY_RELEASE = "display.release"
     UI_OBSERVE = "ui.observe"
+    UI_WATCH = "ui.watch"
     UI_TAP = "ui.tap"
     UI_DOUBLE_TAP = "ui.double_tap"
     UI_SWIPE = "ui.swipe"
@@ -52,6 +53,7 @@ class ActionType:
             APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE,
             UI_OBSERVE,
+            UI_WATCH,
             UI_TAP,
             UI_DOUBLE_TAP,
             UI_SWIPE,
@@ -184,6 +186,15 @@ def validate_action(action: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[str, Any]:
+    if action_type == ActionType.UI_WATCH:
+        if (action.get("display") != "background" or action.get("mode") not in ("changes", "video")
+                or type(action["timeout"]) is not int or action["timeout"] > 30
+                or not isinstance(action.get("packageName"), str)
+                or not re.fullmatch(r"[a-zA-Z][\w]*(?:\.[a-zA-Z0-9_]+)+", action["packageName"], re.ASCII)
+                or not isinstance(action.get("displaySlot"), str)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", action["displaySlot"])):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "invalid background watch"}
+        return {}
     if action_type == ActionType.APP_LAUNCH:
         package_name = action.get("packageName")
         if not isinstance(package_name, str) or not package_name.strip() or len(package_name) > 255:

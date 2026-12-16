@@ -213,3 +213,45 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_watch_scoped_and_cancelled():
+    async def run():
+        relay, ws = MobileRelay(), _FakeWS()
+        await relay.attach(ws, "dev-watch", None)
+        stream = relay.watch("dev-watch", {"mode": "changes", "timeout": 1})
+        event = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        rid = ws.sent[-1]["request_id"]
+        data = dict(type="watch", request_id=rid, target_id="dev-watch", seq=1, nodeCount=20, displayId=8,
+                    jpeg="never", text="never")
+        await relay.handle_message(data, _FakeWS())
+        await relay.handle_message(dict(data, target_id="dev-other"), ws)
+        assert relay._watches["dev-watch", rid].empty()
+        for seq in range(1, 6):
+            await relay.handle_message(dict(data, seq=seq), ws)
+        assert (await event) == {"seq": 4, "nodeCount": 20, "displayId": 8}
+        await stream.aclose()
+        assert not relay._watches and not relay._idempotency
+        assert ws.sent[-1] == {"type": "cancel_watch", "request_id": rid}
+    asyncio.run(run())
+
+
+def test_video_watch_disconnect_and_no_dispatch():
+    async def run():
+        relay, ws = MobileRelay(), _FakeWS()
+        await relay.attach(ws, "dev-watch", None)
+        action = {"type": "ui.watch", "mode": "video", "timeout": 2}
+        with pytest.raises(RelayError):
+            await relay.dispatch_action(target_id="dev-watch", action=action)
+        stream = relay.watch("dev-watch", action)
+        f = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        await relay.handle_message(dict(type="watch", request_id=ws.sent[-1]["request_id"],
+            target_id="dev-watch", seq=1, nodeCount=11, displayId=8, jpeg="abc"), ws)
+        assert (await f)["jpeg"] == "abc"
+        await relay.detach(ws)
+        assert "error" in (await stream.__anext__())
+        await stream.aclose()
+        assert not relay._watches
+    asyncio.run(run())

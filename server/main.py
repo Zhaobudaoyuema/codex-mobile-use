@@ -10,11 +10,13 @@ import hashlib
 import json
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from protocol import ActionType, validate_action
 from pydantic import BaseModel, Field
 
 from cli.app_memory_rules import MAX_APPS
@@ -102,7 +104,7 @@ def _list_skill_files(base: Path) -> dict[str, Path]:
     allowed: dict[str, Path] = {}
     if not base.is_dir():
         return allowed
-    for name in ("SKILL.md", "app_memory_rules.py", "mobile_operator.py", "e2e_signer.py", "start_background_helper.py", "INSTALL.md"):
+    for name in ("SKILL.md", "mobile_stream.py", "app_memory_rules.py", "mobile_operator.py", "e2e_signer.py", "start_background_helper.py", "INSTALL.md"):
         p = base / name
         if p.is_file():
             allowed[name] = p
@@ -339,6 +341,38 @@ async def merge_app_memory(
     return {"status": "ok", **merged}
 
 
+@router.post("/watch")
+async def watch_display(request: Request, payload: DispatchActionIn, authorization: str | None = Header(default=None)):
+    client = _require_operator_token(authorization, request)
+    _require_target_access(client, payload.target_id)
+    action = dict(payload.action)
+    env = action.pop("_e2e", None)
+    if (not client or not isinstance(env, dict) or env.get("v") != 2
+            or not client.get("client_id") or env.get("clientId") != client["client_id"]):
+        raise HTTPException(status_code=403, detail="watch_client_mismatch")
+    # The phone verifies the signature. Never route a different outer request
+    # than the signed one, even when the bearer belongs to the correct phone.
+    if (action.get("type") != ActionType.UI_WATCH or validate_action(action)
+            or env.get("payload") != json.dumps(action, sort_keys=True, ensure_ascii=False, separators=(",", ":"))):
+        raise HTTPException(status_code=400, detail="invalid_watch")
+    action.update(_e2e=env, _sourceIp=_real_client_ip(request))
+    relay = _relay_from_request(request)
+
+    async def stream():
+        events = relay.watch(payload.target_id, action)
+        try:
+            async for event in events:
+                if (client.get("revoked") or client.get("access_expires_at", 0) < time.time()
+                        or client.get("target_id") != payload.target_id):
+                    break
+                yield json.dumps(event, separators=(",", ":")) + "\n"
+        finally:
+            await events.aclose()
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 @router.post("/dispatch")
 async def dispatch_action(
     request: Request,
@@ -434,7 +468,7 @@ async def ws_mobile_target(ws: WebSocket, id: str = Query(default=""), key: str 
                         ws.app.state.client_auth.sync_phone_directory(target_id, raw_clients)
                     continue
                 msg["target_id"] = target_id
-                await relay.handle_message(msg)
+                await relay.handle_message(msg, ws)
     except WebSocketDisconnect:
         pass
     finally:

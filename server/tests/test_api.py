@@ -138,3 +138,70 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_watch_requires_matching_envelope_and_target(client, monkeypatch):
+    import server.main as main
+    from cli.e2e_signer import sign_action
+    from protocol import validate_action
+    a = dict(type="ui.watch", actionId="watch-1",sessionId="session",display="background",displaySlot="shop",
+             mode="changes",packageName="com.demo",timeout=2)
+    for key, value in (("display", "foreground"), ("mode","other"), ("displaySlot","!"), ("timeout",31)):
+        assert validate_action(dict(a,**{key:value}))
+    signed = sign_action("dev-watch", a, "11"*32, client_id="cli-test")
+    def post(act, target="dev-watch"):
+        return client.post("/api/mobile/watch", json={"target_id":target, "action":act})
+    assert post(signed).status_code in (401,403)
+    monkeypatch.setattr(main, "_require_operator_token", lambda *a: {
+        "target_id":"dev-watch", "client_id":"cli-test", "access_expires_at": 9999999999})
+    assert post(signed, "dev-other").status_code == 403
+    assert post(dict(signed,mode="video")).status_code == 400
+    assert post(a).status_code == 403
+    assert post(signed).json()["error"] == "target_offline"
+
+
+@pytest.mark.parametrize("mode", ["changes", "video"])
+def test_live_transport_end_to_end(mode, monkeypatch):
+    import base64
+    from io import BytesIO
+    import server.main as main
+    from cli import mobile_stream
+    from cli.e2e_signer import sign_action
+    from httpx import ASGITransport, AsyncClient
+
+    target = "dev-stream"
+    signed = sign_action(target, dict(type="ui.watch", actionId="watch-1", sessionId="session",
+        display="background", displaySlot="shop", mode=mode, packageName="com.demo", timeout=2),
+        "11"*32, client_id="cli-test")
+    monkeypatch.setattr(main, "_require_operator_token", lambda *a: {
+        "target_id":target, "client_id":"cli-test", "access_expires_at":9999999999})
+    jpeg = b"\xff\xd8image\xff\xd9"
+
+    async def run():
+        relay = app.state.mobile_relay = MobileRelay()
+        class Phone(_FakeWS):
+            async def send_json(self, msg):
+                if msg["type"] == "cancel_watch":
+                    return
+                assert msg["action"]["_e2e"] == signed["_e2e"]
+                key = dict(target_id=target,request_id=msg["request_id"])
+                await relay.handle_message(dict(key, type="watch", seq=1, nodeCount=9, displayId=3,
+                    jpeg=base64.b64encode(jpeg).decode(), private="hidden"), self)
+                await relay.handle_message(dict(key, type="result", status="ok"), self)
+        await relay.attach(Phone(), target, None)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            response = await ac.post("/api/mobile/watch", json={"target_id":target,"action":signed})
+        assert response.status_code == 200 and response.headers["x-accel-buffering"] == "no"
+        assert "hidden" not in response.text
+        assert ("jpeg" in response.text) == (mode == "video")
+        assert not relay._watches and not relay._idempotency
+        return response.content
+
+    body = asyncio.run(run())
+    class Opener:
+        def open(self, req, timeout):
+            assert json.loads(req.data)["action"] == signed
+            return BytesIO(body)
+    monkeypatch.setattr(mobile_stream, "build_opener", lambda *args: Opener())
+    result = list(mobile_stream.frames("https://test", "test", target, signed))
+    assert result == ([jpeg] if mode == "video" else [{"seq":1,"nodeCount":9,"displayId":3}])

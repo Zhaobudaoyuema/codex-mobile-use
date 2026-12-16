@@ -1646,3 +1646,63 @@ def test_missing_or_unconfirmed_display_is_never_closed(monkeypatch, displays):
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
     args = _parse(["--task-id", "a", "--slot", "shop", "release-display", "phone"])
     assert mobile_operator._perform_action(args)[2] == (not displays)
+
+
+@pytest.mark.parametrize("outcome", ["cool", "locked", "missing", "hot", "busy", "no_wait", "disabled", "takeover"])
+def test_heat_gate_waits_for_confirmed_cooldown_without_replaying_tasks(monkeypatch, outcome):
+    clock = [0]
+    sent = []
+    monkeypatch.setattr(mobile_operator.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+
+    def respond(_, action, timeout):
+        sent.append(action)
+        if action["type"] == "app.launch":
+            if len(sent) == 1:
+                code = "display_pool_full" if outcome == "busy" else "thermal_paused"
+                return 200, {"status": "error", "error": {"code": code}}
+            assert outcome == "cool" and clock[0] == 22
+            return 200, {"status": "ok", "result": {"packageName": "com.taobao.taobao", "displayId": 12}}
+        assert action["type"] == "device.status"
+        hot = len(sent) == 2 or outcome in {"hot", "busy"}
+        bg = dict(displays=[], state="ready", helperReady=True, paused=False,
+                  heatMode="hot" if hot else "warm", newTasksPaused=hot)
+        if not hot:
+            if outcome == "locked":
+                bg["state"] = "locked"
+            if outcome == "missing":
+                del bg["heatMode"]
+            if outcome == "disabled":
+                bg["helperReady"] = False
+            if outcome == "takeover":
+                bg["activeTakeoverId"] = "tk"
+        return 200, {"status": "ok", "result": {"background": bg}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "shopping", "launch", "phone", "淘宝",
+                   "--wait-slot", "0" if outcome == "no_wait" else "30"])
+    _, body, ok = mobile_operator._perform_action(args)
+    assert ok == (outcome == "cool")
+    assert sum(a["type"] == "app.launch" for a in sent) == (2 if ok else 1)
+    assert len({a["taskKey"] for a in sent}) == 1
+    assert len({a["actionId"] for a in sent}) == len(sent)
+    if not ok:
+        assert body["error"]["code"] == ("display_pool_full" if outcome == "busy" else "thermal_paused")
+    if outcome == "no_wait":
+        assert len(sent) == 1
+    assert clock[0] <= 30
+
+
+def test_heat_gate_never_retries_batch(monkeypatch):
+    sent = []
+
+    def respond(_, action, timeout):
+        sent.append(action["type"])
+        return 200, {"status": "error", "error": {"code": "thermal_paused"}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", respond)
+    args = _parse(["--task-id", "shopping", "batch", "phone", "--steps",
+                   '[{"type":"app.launch","packageName":"com.taobao.taobao"}]'])
+    assert not mobile_operator._perform_action(args)[2]
+    assert sent == ["ui.batch"]

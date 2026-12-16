@@ -59,7 +59,7 @@ python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_
 - 允许使用 Jev 时，本地未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
 - `needs_verification` 仍需核实。先看 `lastObservation` 的选中项和页面特征，证据充分就省去重复观察。仅看到入口或点过按钮不代表到达，必要时用 `observe --crop` 看目标标签是否高亮。
 - 若返回 `stopped`，检查 `actions`，不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 观察处理，禁止循环调用 `navigate`。
-- 若需纠正普通导航，可核实当前页面后用 `tap-id ... --snapshot-id <snap> --observe` 补点唯一的白名单入口。结束时先 `review` 再释放。只有独立核实已到达目标，才在 `release-display` 后加 `--verified-goal 待发货`。`verifiedRoute` 表示路径已记录到本机，按设备、应用和目标区分，30 天内可复用。
+- 若需纠正普通导航，可核实当前页面后用 `tap-id ... --snapshot-id <snap> --observe` 补点唯一的白名单入口。核实结束后立即 `release-display`，结果中附带复盘。只有独立核实已到达目标，才在 `release-display` 后加 `--verified-goal 待发货`。`verifiedRoute` 表示路径已记录到本机，按设备、应用和目标区分，30 天内可复用。
 - `watch <device_id> --app 淘宝 --seconds 5` 只返回虚拟屏的变化序号、屏幕编号和节点数。仅在用户明确要求查看实时画面时加 `--video` 并将输出管道接入 MJPEG 播放器。禁止用于敏感页面。
 
 ## 操作循环
@@ -68,7 +68,8 @@ python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_
 
 1. **只操作自己的窗口**。看 `device-status` 的 `background.displays`，仅对本任务 `ownedByTask=true` 的槽位续跑。遇到 `slot_owned_by_other_task` 停止，不能抢占、观察或释放别人的屏。指定 `--slot` 时仍须带原任务标识。
 2. **同一 App 最多两个任务，全机最多三屏**。仅当 `background.maxInstancesPerApp=2` 才尝试同包并行。第二个任务用自己的 `--task-id` 和 `launch`，禁止用 `open-url` 绕过。两个窗口共享账号与数据，登录、验证、提交和付款等操作串行。旧版按单窗口排队，禁止释放不存在的槽位。
-   - `launch` 遇到明确占用时最多等待 60 秒，只查状态，空闲后最多再启动一次。返回占用、超时或落屏不明时停止，禁止换槽位循环重试。`routeUncertain=true` 时请用户检查手机并手动关闭异常屏。
+   - `background.heatMode=warm` 时优先使用节点，避免连续截图和视频。`hot` 或 `newTasksPaused=true` 时暂停开新任务，已有任务尽快收尾。禁止为降温关闭其他任务。
+   - `launch` 遇到明确占用或 `thermal_paused` 时默认最多等 60 秒，期间只查状态，确认恢复后最多再启动一次。返回占用、超时或落屏不明时停止，禁止换槽位循环重试。`routeUncertain=true` 时请用户检查手机并手动关闭异常屏。
 3. `observe <device_id> --no-screenshot --compact` 会自动开启手机端节点树剪枝（`pruned=true`），并附带已预计算中心点的 `elements` 列表、`snapshotId` 与结构指纹 `uiHash`；若遇到微信小程序/Flutter/自绘页等节点树稀疏页面，设备会自动回退截取视觉图并保存到 `screenshotPath`（`visionFallback=true`），直接读图定位即可。找页面下方元素直接用 `scroll-to <device_id> --match-text '关键词'`，等慢页面加载用 `wait-for <device_id> --match-text '关键词'`；需要高清局部细节时用 `observe <device_id> --crop x1,y1,x2,y2` 或 `--som /tmp/som.jpg`。
 4. **键盘增强**：搜索和填表直接用 `input <device_id> "关键词" --clear --submit --observe --snapshot-id <snap>`（一步清空、输入、回车提交并带回新页面）；独立按键用 `key <device_id> enter|delete|tab|escape`。
 5. **逐步核验**。每次翻页后检查返回的节点或截图。脚本也必须逐步检查退出码、`actionStop`、`stagnantWarning`，遇到任一异常立即停止循环，禁止整批滑完再看图。连续两次页面未变时检查遮挡、页尾或换入口。遇到 `repeated_gesture` 不要原样重试，遇到 `user_takeover_required` 按第 9 步处理。部分验证页只有图片，不能只依赖 CLI 检测。
@@ -76,12 +77,10 @@ python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_
 7. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
 8. 普通导航可用 `batch` 合并执行。一次只执行一个不可逆动作。
 9. **征求同意型主屏接管与自动续跑（绝不主动打断主屏、绝不结束对话）**：遇到登录密码、短信验证码、滑块/图形验证、人脸/指纹、扫码或支付时，**必须执行** `handoff-to-main <device_id> --wait --reason "<请用户完成的具体操作>" --compact`（保持当前命令等待，**不要直接结束回复让用户重新发消息**）。手机不会未经允许强抢主屏，而是弹提醒通知与极简悬浮标「⚡ 去验证」；用户方便时点击才会切到真实主屏操作（零 `FLAG_SECURE` 黑屏、原生键盘与短信填充），验证完点「✓ 交还 AI」后命令会自动把原槽位最新页面返回给你，直接接着往下执行，**禁止再次调用 `launch`**。
-10. **结束前复盘并释放**。成功、失败或中止时都先在原槽位运行 `review`。用当前上下文核对摘要与实际结果，不调用其他模型。遇到接管、重复无效操作或发现新路径时，提炼一句“什么场景下，下一次怎么做”，通过 `release-display --lesson` 保存。只写已验证的操作或明确的停止条件。交还不代表验证通过，先后顺序也不能证明触发原因。
-11. 没有新经验、摘要为空或复盘报错时直接 `release-display`，不要为补写经验重跑手机任务。除非明确等待用户继续操作，不要保留虚拟屏。
+10. **先释放，再汇报**。成功、失败或中止时，立即用原任务标识执行 `release-display`，确认 `released=true`。它会自动复盘，返回 `review`（有记录时）。不必先单独调用 `review`，不要等写完回复或空闲超时才释放。未启动成功、用户正在接管或明确要求保留时不要释放。
+11. 用当前上下文核对结果，不调用其他模型。已有明确的经验可在释放时加 `--lesson`，只写已验证的操作或停止条件。交还不代表验证通过，先后顺序也不能证明触发原因。不要为补写经验重跑任务。
 
 ```bash
-python3 <skill目录>/mobile_operator.py --task-id orders-7f32 review <device_id>
-# 阅读上一步的输出后再执行，按实际情况写经验
 python3 <skill目录>/mobile_operator.py --task-id orders-7f32 release-display <device_id> --lesson "浏览商品图文详情时逐屏检查，出现登录页立即暂停并交给用户，交还后先核对是否回到详情页。"
 ```
 

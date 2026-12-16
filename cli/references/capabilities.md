@@ -1,4 +1,4 @@
-# 执行器能力（v0.16.0 纯后台虚拟屏）
+# 执行器能力（v0.17.0 纯后台虚拟屏）
 
 ## 同一 App 并行
 
@@ -11,6 +11,14 @@ python3 mobile_operator.py --task-id items-0d87 launch <id> 淘宝 --observe --c
 - `--task-id` 或 `MOBILE_USE_TASK_ID` 和当前会话标识一起生成摘要。相同会话和任务名可跨命令复用。未指定任务名时尝试从会话推断，无会话则沿用旧版槽位。手动指定 `--slot` 只改变屏幕名称。
 - 任务启动遇到 `app_instance_limit`、`app_instance_unavailable`、`app_busy_on_other_display` 或 `display_pool_full` 时，逐渐延长状态查询间隔，确认有空位后只再启动一次。`launch --wait-slot 0` 关闭等待，默认 60 秒，最长 180 秒。超时、落屏不明、批量动作和点击不自动重发。
 - `slot_owned_by_other_task` 表示其他任务占用，`--force-slot` 无法覆盖。遇到 `release_unconfirmed` 先核实状态。若 `routeUncertain=true`，手机会暂停该屏的远程操作及自动回收，需用户检查后在手机上手动关闭。
+
+## 温控与收尾
+
+- `device-status` 的 `background.heatMode` 为 `normal`、`warm` 或 `hot`。电池达到 38°C 或系统报告轻度温控时降频，达到 41°C 或系统报告严重温控时暂停分配新屏。电池降到 39.5°C、37°C 时依次解除暂停、恢复正常。系统温控仍高时按较高负载限制执行。
+- `thermal_paused` 表示未启动新任务。只有单独的 `launch` 会在 `--wait-slot` 时间内等待，确认设备恢复后最多再启动一次。已运行任务可以收尾、交接或释放。不要重发批处理、点击或提交。
+- 收起小窗后显示静态标签。展开才生成预览。新建的第二、第三屏及温热时新建的屏宽度上限 640px，正常首屏上限 810px。已有窗口尺寸保持不变。
+- 使用 `diag <id> --no-system` 查看 `now.heatMode` 和时间线。`dTreePolls` 统计设备端等待、查找和校验过程中的页面树读取，`dPreview` 统计预览帧，`dCapture` 统计截图调用。
+- 任务结束直接用同一标识 `release-display`，成功释放后自动复盘。有需要才提前查看只读 `review`。异常断开仍保留 3 分钟空闲回收，主屏接管与落屏异常的保护不变。
 
 ## 架构与状态归属
 

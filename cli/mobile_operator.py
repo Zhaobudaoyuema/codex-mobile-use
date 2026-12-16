@@ -589,7 +589,7 @@ def _perform_action(args):
                 and display["displayId"] == slot_before.get("displayId")):
             return 409, {"status": "error", "error": {"code": "slot_owned_by_other_task"}}, False
     status, body = _dispatch_raw(args.target_id, action, timeout=args.timeout + 10)
-    if action_type == "app.launch" and "taskKey" in action:
+    if action_type == "app.launch":
         status, body = _wait_for_peer(args, action, status, body)
     if args.command_name == "handoff-to-main" and status == 200 and getattr(args, "wait", False):
         status, body = _wait_for_takeover_return(args, session_id, body)
@@ -645,7 +645,8 @@ def _task_status(args, action):
     return None
 
 
-_BUSY_CODES = {"app_instance_limit", "app_instance_unavailable", "app_busy_on_other_display", "display_pool_full"}
+_BUSY_CODES = {"app_instance_limit", "app_instance_unavailable", "app_busy_on_other_display",
+               "display_pool_full", "thermal_paused"}
 
 
 def _wait_for_peer(args, action, status, body):
@@ -654,14 +655,26 @@ def _wait_for_peer(args, action, status, body):
     code = error.get("code") if isinstance(error, dict) else None
     if status not in (200, 409) or code not in _BUSY_CODES or body.get("status") != "error":
         return status, body
+    cooling = code == "thermal_paused"
+    if not cooling and "taskKey" not in action:
+        return status, body
     deadline = time.monotonic() + args.wait_slot
-    delay = 3
+    delay = 10 if cooling else 3
     while time.monotonic() + delay <= deadline:
         time.sleep(delay)
         delay = min(delay * 2, 12)
         bg = _task_status(args, action)
         if (bg is None or time.monotonic() >= deadline or bg.get("activeTakeoverId")
                 or bg.get("paused") or bg.get("helperReady") is False):
+            break
+        if bg.get("newTasksPaused") is True or bg.get("heatMode") == "hot":
+            cooling = True
+            delay = 12
+            continue
+        # Never treat an older APK, a malformed status or a disconnected helper as a cooldown.
+        if cooling and (bg.get("newTasksPaused") is not False or bg.get("heatMode") not in ("normal", "warm")
+                        or bg.get("helperReady") is not True or bg.get("paused") is not False
+                        or bg.get("state") not in {"ready", "background"}):
             break
         displays = bg["displays"]
         if any(d.get("routeUncertain") or (d["slot"] == _resolve_slot(args) and d.get("ownedByTask") is not True)
@@ -672,7 +685,10 @@ def _wait_for_peer(args, action, status, body):
                  (d.get("package") == pkg or pkg in (d.get("tasks") or []))]
         if len(displays) >= bg.get("maxDisplays", 3):
             continue
-        if len(peers) >= (2 if code in {"app_instance_limit", "display_pool_full"} else 1):
+        limit = 2 if code in {"app_instance_limit", "display_pool_full"} else 1
+        if code == "thermal_paused" and "taskKey" in action and bg.get("maxInstancesPerApp") == 2:
+            limit = 2
+        if len(peers) >= limit:
             continue
         retry = dict(action, actionId="act-" + uuid.uuid4().hex[:12])
         return _dispatch_raw(args.target_id, retry, timeout=args.timeout + 10)
@@ -2972,7 +2988,7 @@ def build_parser():
     launch.add_argument("--force-slot", action="store_true", help="allow replacing another recently active app in the default slot")
     launch.add_argument("--timeout", type=float, default=10)
     launch.add_argument("--wait-slot", type=int, choices=range(0, 181), metavar="0..180", default=60,
-                        help="seconds to wait after a refused task launch, 0 disables waiting (default 60)")
+                        help="wait for a free display or cooldown after a refused launch, 0 disables waiting (default 60s)")
     add_observe_after_flags(launch)
     add_display_flags(launch)
 

@@ -26,11 +26,11 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
 | `launch` | `app.launch` | 在后台虚拟屏按 package 启动 App（带横竖屏同步与静音控制） |
 | `take-from-main` | `app.take_from_main` | 把用户主屏当前栈顶 App 移入后台虚拟屏继续操作 |
 | `handoff-to-main` | `app.handoff_to_main` | 把后台虚拟屏中的 App 移回用户主屏并还原静音（用于登录/验证码/支付接管） |
-| `release-display` | `display.release` | 销毁当前虚拟屏，可用 `--lesson` 同步一条已验证的导航经验 |
+| `release-display` | `display.release` | 销毁当前虚拟屏。可用 `--lesson` 同步一条经验，核实导航成功后加 `--verified-goal 待发货` 保存本机可复用路径 |
 | `memory-show [包名] [--target-id 设备码]` | 本地 | 查看一部手机的经验缓存 |
 | `memory-sync [设备码]` | Relay HTTP | 与同一部手机授权的其他电脑合并经验 |
 | `jev-status` | 本地 | 查看是否配置 Jev 及允许的导航目标，不显示密钥 |
-| `navigate <设备码> --app 淘宝 --goal 待发货` | 本地循环及 OpenRouter Decisions API | 在当前应用内按快照选择导航按钮或向下浏览，默认最多 4 步，最多可设 8 步。置信度低于 0.85、页面重复、需要看图或应用变化时停止，交给当前 Agent 核对 |
+| `navigate <设备码> --app 淘宝 --goal 待发货` | 本地循环及 OpenRouter Decisions API | 未启动时可加 `--launch`。先匹配当前入口及本机已验证路径，未命中再调用 Jev。默认 4 步，上限 8 步。动作或目标置信度低于 0.85、判断冲突、页面重复或应用变化时停止。用 `lastObservation` 核对结果 |
 | `observe` | `ui.observe` | 按需挂载 `UiAutomation`（`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`）获取虚拟屏脱敏节点树、尺寸、`snapshotId`，可选截图；CLI 支持 `--compact` / `--match` |
 | `tap` | `ui.tap` | 在后台虚拟屏指定坐标注入点击 |
 | `swipe` | `ui.swipe` | 在后台虚拟屏执行起止坐标与时长的滑动 |

@@ -44,7 +44,7 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 ## Jev 快速导航（可选）
 
-已获手机操作授权、目标 App 已在指定后台槽位打开时，可用 `jev-status` 本地检查配置和目标列表。优先复用已核实的快捷操作。普通的多步找入口任务，若 `configured=true` 且用户允许使用外部模型，优先调用一次 `navigate`。未配置、用户要求本地处理或任务涉及敏感信息时沿用原操作循环。
+已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通的多步找入口任务，若 `configured=true` 且用户允许使用外部模型，优先调用一次 `navigate`。沿用已打开的 App 和槽位。仅在 App 尚未启动且槽位空闲时加 `--launch`，直接复用启动后的页面。未配置、用户要求本地处理或任务涉及敏感信息时沿用原操作循环。
 
 ```bash
 python3 <skill目录>/mobile_operator.py jev-status
@@ -52,8 +52,10 @@ python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --ap
 ```
 
 - `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
-- 脚本逐步观察，唯一同名入口直接点击，其余由 OpenRouter 的 `typesafe/jev-1.14` 从允许的按钮和翻页选项中选择。每次请求仅发送通用目标、白名单导航词和最近几步导航动作，按账户计费。不会发送截图或整棵节点树。
-- `needs_verification` 表示候选页面已到达，必须用 `observe` 核实。若返回 `stopped`，先看 `actions`，已经执行过的动作不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 重新观察并处理，禁止循环调用 `navigate`。结束时仍须复盘和释放。
+- 唯一同名入口直接点，部分订单角标会在本地去掉。否则先按当前选中标签和可点击按钮匹配本机已核实路径，每步重新定位。未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
+- `needs_verification` 仍需核实。先看 `lastObservation` 的选中项和页面特征，证据充分就省去重复观察。仅看到入口或点过按钮不代表到达，必要时用 `observe --crop` 看目标标签是否高亮。
+- 若返回 `stopped`，检查 `actions`，不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 观察处理，禁止循环调用 `navigate`。
+- 结束时先 `review` 再释放。只有核实本次导航直接到达目标，才在 `release-display` 后加同名参数（如 `--verified-goal 待发货`）。`verifiedRoute` 表示已记录到本机，按设备、应用和目标区分，30 天内可复用。跨电脑共享的普通路径和经验只供参考。
 
 ## 操作循环
 

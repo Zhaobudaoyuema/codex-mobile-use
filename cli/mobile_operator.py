@@ -597,7 +597,8 @@ def _perform_action(args):
                 _sync_app_memory_from_relay(args.target_id, force=args.command_name != "observe")
             if args.command_name in {"observe", "batch", "shortcut-run", "launch", "open-url", "wait-for", "scroll-to", "handoff-to-main"} or getattr(args, "observe", False):
                 body = _attach_app_tips(args, body)
-    if isinstance(result, dict) and (getattr(args, "compact", False) or getattr(args, "match", None)):
+    if (isinstance(result, dict) and not getattr(args, "_navigation", False)
+            and (getattr(args, "compact", False) or getattr(args, "match", None))):
         body = _compact_observation(body, getattr(args, "match", None))
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
@@ -929,7 +930,7 @@ def _locked(path_fn):
 
 def _load_playbooks():
     data = _load_json_file(_playbooks_file(), {})
-    for key in ("shortcuts", "tips", "drafts", "traces", "appMemoryByTarget", "memorySync"):
+    for key in ("shortcuts", "tips", "drafts", "traces", "appMemoryByTarget", "memorySync", "verifiedRoutes"):
         if not isinstance(data.get(key), dict):
             data[key] = {}
     return data
@@ -1481,7 +1482,8 @@ def _learn_action(tr, kind, fields, prev):
         if not prev.get("lastSnapshotId") or fields.get("snapshotId") != prev["lastSnapshotId"]:
             return step, ""
         label, vid = _lookup_element_at(prev, x, y)
-        label = memory.navigation_label(fields.get("targetLabel") or label)
+        raw = fields.get("targetLabel") or label
+        label = memory.navigation_label(_jev_label(raw) or raw)
         vid = memory.navigation_id(vid)
         verb = "点" if kind == "ui.tap" else "双击"
         if label:
@@ -1629,6 +1631,9 @@ def _record_session_trace(args, action_type, fields, result, prev):
         tr = {}
     tr.update(package=pkg or "", updatedAt=now, displayId=result.get("displayId", prev.get("displayId")))
     data["traces"][key] = tr
+    if (args.command_name != "observe" or result.get("actionStop") or result.get("stagnantWarning")
+            or getattr(args, "_navigation", False)):
+        tr.pop("pendingRoute", None)
     steps = tr.setdefault("steps", [])
     route = tr.setdefault("semanticSteps", [])
     _record_review(tr, action_type, fields, result, prev)
@@ -1718,6 +1723,18 @@ def _finalize_trace_draft(args, slot_before):
         summary["lessonSource"] = "agent" if args.lesson is not None else "automatic"
     if route:
         summary["routeLearned"] = route
+    goal = getattr(args, "verified_goal", None)
+    if goal:
+        pending = tr.get("pendingRoute")
+        if (pending and pending["steps"][-1]["label"] == goal and not tr.get("skipDraft")
+                and 0 <= now - pending["at"] < _SLOT_COLLISION_WINDOW_SEC):
+            routes = data["verifiedRoutes"]
+            routes[f"{args.target_id}:{pkg}:{goal}"] = pending
+            while len(routes) > memory.MAX_APPS * memory.MAX_ROUTES:
+                routes.pop(min(routes, key=lambda k: routes[k]["at"]))
+            summary["verifiedRoute"] = [s["label"] for s in pending["steps"]]
+        else:
+            summary["verifiedRouteSkipped"] = "no_matching_navigation"
     drafts = data["drafts"]
     for did in list(drafts):
         if now - int(drafts[did].get("createdAt", now)) > _DRAFT_TTL_SEC:
@@ -2158,22 +2175,28 @@ class _NavigationStop(Exception):
 
 
 def _jev_choose(key, goal, labels, history, options):
-    criteria = {name: "点击「" + label + "」" for name, label in options.items()}
+    targets = {name: label for name, label in options.items() if name != "scroll"}
+    operations = {"blocked": "No safe route or a person needs to take over.",
+                  "done": "Already on destination page."}
+    if targets:
+        operations["tap"] = "Open a visible entry or its parent section."
     if "scroll" in options:
-        criteria["scroll"] = "当前入口不在屏幕内，向下浏览一屏"
-    criteria.update(done="The target page is already open; no further action needed.",
-                    blocked="No safe route or a person needs to take over.")
+        operations["scroll"] = "No useful entry in view, browse down one screen."
+    rule = ("Open destination. Prefer a parent section (order lists such as 待发货 are under "
+            "我的淘宝 or 我的订单). A visible entry is NOT the destination page.")
+    questions = {
+        "operation": {"type": "choice", "criteria": operations, "instructions": rule},
+        "goal_achieved": {"type": "noul", "instructions":
+                          "Is the destination page already open? A link or button alone is not evidence."},
+    }
+    if targets:
+        questions["target"] = {"type": "choice", "criteria": targets, "instructions": rule}
     payload = {
         "model": _JEV_MODEL,
-        "state": json.dumps({"destination": goal, "visible": labels, "history": history[-4:]},
+        "state": json.dumps({"destination": goal, "visible": labels, "buttons": list(targets.values()),
+                             "history": history[-4:]},
                             ensure_ascii=False),
-        "questions": {"next": {
-            "type": "choice", "criteria": criteria,
-            "instructions": "Choose ONE next navigation action to open destination in the current app. "
-                            "Prefer tapping its matching button. Otherwise choose its parent section "
-                            "(order lists such as 待发货 are under 我的淘宝 or 我的订单). "
-                            "A visible button is not proof its page is open. If unsure choose blocked.",
-        }},
+        "questions": questions,
     }
     # Fixed HTTPS authority. Never reuse Relay auth, follow redirects or retry a billed call.
     conn = http.client.HTTPSConnection("openrouter.ai", timeout=8)
@@ -2190,26 +2213,98 @@ def _jev_choose(key, goal, labels, history, options):
         raise _NavigationStop("invalid_decision") from None
     finally:
         conn.close()
-    try:
-        answer = data["answers"]["next"]
-        choice, confidence = answer["choice"], answer["confidence"]
-        if (answer["type"] != "choice" or not isinstance(choice, str) or choice not in criteria
-                or type(confidence) not in (float, int) or not 0 <= confidence <= 1):
+
+    def score(value):
+        if type(value) not in (float, int) or not 0 <= value <= 1:
             raise _NavigationStop("invalid_decision")
+        return value
+
+    def read_choice(answer, criteria):
+        choice, confidence = answer["choice"], answer["confidence"]
+        if answer["type"] != "choice" or not isinstance(choice, str) or choice not in criteria:
+            raise _NavigationStop("invalid_decision")
+        if score(confidence) < 0.85:
+            raise _NavigationStop("low_confidence")
+        return choice, confidence
+
+    try:
+        answers = data["answers"]
+        op, confidence = read_choice(answers["operation"], operations)
+        gate = answers["goal_achieved"]
+        if gate["type"] != "noul":
+            raise _NavigationStop("invalid_decision")
+        achieved = score(gate["noul"])
+        if op == "blocked":
+            raise _NavigationStop("blocked")
+        if op == "done":
+            if achieved < 0.85 or goal not in labels:
+                raise _NavigationStop("inconsistent_decision")
+        elif achieved >= 0.5:
+            raise _NavigationStop("inconsistent_decision")
+        if op == "tap":
+            target, certainty = read_choice(answers["target"], targets)
+            return target, min(confidence, certainty)
+        return op, confidence
     except (KeyError, TypeError):
         raise _NavigationStop("invalid_decision") from None
-    if confidence < 0.85:
-        raise _NavigationStop("low_confidence")
-    return choice, confidence
+
+
+_ORDER_BADGE = re.compile(
+    r"(待付款|待支付|待发货|待收货|待评价|购物车|我的订单)\s*"
+    r"(?:[0-9]{1,2}\+?|\(\s*[0-9]{1,2}\+?\s*\)|（\s*[0-9]{1,2}\+?\s*）)"
+)
+
+
+def _jev_label(value):
+    text = value.strip() if isinstance(value, str) else ""
+    if text in _JEV_LABELS:
+        return text
+    badge = _ORDER_BADGE.fullmatch(text)
+    return badge[1] if badge else ""
+
+
+def _jev_bounds(node):
+    b = node.get("bounds")
+    if isinstance(b, dict):
+        rect = tuple(b.get(k) for k in ("x1", "y1", "x2", "y2"))
+        if all(type(v) is int for v in rect) and rect[0] < rect[2] and rect[1] < rect[3]:
+            return rect
+
+
+def _jev_child_label(el, nodes, width, height):
+    # Pruned Android trees are flat. Only infer an unnamed, small button from
+    # a single unambiguous caption. Never use arbitrary parent text as a hint.
+    parents = [(n, b) for n, b in nodes if n.get("clickable") and
+               ((b[0] + b[2]) // 2, (b[1] + b[3]) // 2) == (el["cx"], el["cy"])]
+    if len(parents) != 1:
+        return ""
+    parent, (x1, y1, x2, y2) = parents[0]
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height and y2 - y1 <= height // 4):
+        return ""
+    names = set()
+    for node, (l, t, r, b) in nodes:
+        if not (x1 <= l < r <= x2 and y1 <= t < b <= y2):
+            continue
+        if (node.get("editable") or node.get("checkable") or node.get("selected")
+                or node.get("enabled") is False or (node is not parent and node.get("clickable"))):
+            return ""
+        for field in ("text", "contentDescription"):
+            raw = node.get(field)
+            if raw and not re.fullmatch(r"[0-9]{1,2}\+?", str(raw)):
+                names.add(_jev_label(raw))
+    return names.pop() if len(names) == 1 else ""
 
 
 def _jev_options(page):
-    labels, targets = set(), {}
+    labels, selected, targets, nodes = set(), set(), {}, []
     scrollable = False
     sensitive = re.compile(r"验证码|滑块验证|安全验证|一键登录|其他登录方式|输入密码|指纹验证|人脸识别|确认支付|确认下单|提交订单")
     for node in _walk_nodes(page.get("nodes")):
         if node.get("isPassword"):
             raise _NavigationStop("user_takeover_required")
+        bounds = _jev_bounds(node)
+        if bounds:
+            nodes.append((node, bounds))
         scrollable |= node.get("scrollable") is True
         for field in ("text", "contentDescription"):
             value = node.get(field)
@@ -2217,8 +2312,11 @@ def _jev_options(page):
                 continue
             if sensitive.search(value):
                 raise _NavigationStop("user_takeover_required")
-            if not node.get("editable") and value.strip() in _JEV_LABELS:
-                labels.add(value.strip())
+            name = _jev_label(value)
+            if name and not node.get("editable"):
+                labels.add(name)
+                if node.get("selected"):
+                    selected.add(name)
     # Keep the element IDs, coordinates, phone identity and all other UI content local.
     ids = set()
     w, h = page.get("displayWidth"), page.get("displayHeight")
@@ -2228,18 +2326,22 @@ def _jev_options(page):
         if not isinstance(el, dict) or type(el.get("id")) is not int or el["id"] in ids:
             raise _NavigationStop("invalid_elements")
         ids.add(el["id"])
-        if isinstance(el.get("label"), str) and sensitive.search(el["label"]):
+        raw = el.get("label") or ""
+        if el.get("isPassword") or (isinstance(raw, str) and sensitive.search(raw)):
             raise _NavigationStop("user_takeover_required")
-        if (el.get("selected")
-                or el.get("editable") or el.get("isPassword") or "checked" in el
-                or el.get("enabled") is False or not isinstance(el.get("label"), str)):
-            continue
-        label = el["label"].strip()
-        if label not in _JEV_LABELS or not all(type(el.get(k)) is int for k in ("cx", "cy")):
+        if (el.get("editable") or el.get("checkable") or "checked" in el
+                or el.get("enabled") is False or not isinstance(raw, str)
+                or not all(type(el.get(k)) is int for k in ("cx", "cy"))):
             continue
         if not (0 <= el["cx"] < w and 0 <= el["cy"] < h):
             continue
+        label = _jev_label(raw) if raw.strip() else _jev_child_label(el, nodes, w, h)
+        if not label:
+            continue
         labels.add(label)
+        if el.get("selected"):
+            selected.add(label)
+            continue
         # Ambiguous labels must be disambiguated by the parent agent.
         targets[label] = None if label in targets else el
     options, actions = {}, {}
@@ -2251,29 +2353,48 @@ def _jev_options(page):
     if labels and scrollable:
         options["scroll"] = "向下浏览"
         actions["scroll"] = ["swipe", str(w // 2), str(h * 3 // 4), str(w // 2), str(h // 3)]
-    return sorted(labels), options, actions
+    return sorted(labels), sorted(selected), options, actions
+
+
+@_locked(_playbooks_file)
+def _stage_route(args, steps, display_id):
+    # A model verdict or an ordinary session trace is never a verified path.
+    data = _load_playbooks()
+    tr = data["traces"].get(f"{args.target_id}:{_resolve_slot(args)}", {})
+    if (not tr.get("skipDraft") and tr.get("displayId") == display_id
+            and tr.get("package") == resolve_package_name(args.app)):
+        tr["pendingRoute"] = {"steps": steps, "at": int(time.time())}
+        _save_playbooks(data)
 
 
 def _navigate_locked(args, key, report):
     parser = build_parser()
     session = args.session_id or new_session_id()
-    prefix = ["--slot", _resolve_slot(args), "--session-id", session]
+    prefix = ["--session-id", session]
+    if args.slot:
+        prefix += ["--slot", args.slot]
     expected = resolve_package_name(args.app)
-    command = ["observe", args.target_id, "--no-screenshot", "--compact"]
+    command = (["launch", args.target_id, expected, "--observe", "--compact"] if args.launch
+               else ["observe", args.target_id, "--no-screenshot", "--compact"])
+    route = _load_playbooks()["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}", {})
+    replay = route.get("steps", []) if 0 <= time.time() - route.get("at", 0) < 30 * 86400 else []
+    steps = []
     seen = set()
     history = report["actions"]
     pending = None
     display_id = None
     while True:
+        report.pop("lastObservation", None)
         try:
             step = parser.parse_args(prefix + command)
+            step._navigation = True  # Inspect password/disabled flags before compacting.
             _, body, ok = _perform_action(step)
         except SystemExit:
             raise _NavigationStop("stale_ref") from None
         if not ok or not isinstance(body, dict) or not isinstance(body.get("result"), dict):
             error = body.get("error") if isinstance(body, dict) else None
             code = error.get("code") if isinstance(error, dict) else None
-            raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture"}
+            raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture", "slot_busy_other_app"}
                                   else "phone_action_failed")
         if pending:
             history.append(pending)
@@ -2295,30 +2416,48 @@ def _navigate_locked(args, key, report):
         if page.get("visionFallback") or page.get("treeAvailable") is False or page.get("truncated"):
             raise _NavigationStop("visual_review_required")
         seen.add(page["uiHash"])
-        labels, options, actions = _jev_options(page)
-        if ((pending and pending["label"] == args.goal)
-                or any(el.get("selected") and el.get("label") == args.goal
-                       for el in page.get("elements") or [] if isinstance(el, dict))):
+        labels, selected, options, actions = _jev_options(page)
+        report["lastObservation"] = {"visible": labels, "selected": selected,
+                                     "buttons": [v for k, v in options.items() if k != "scroll"]}
+        if (pending and pending["label"] == args.goal) or args.goal in selected:
             report["status"] = "needs_verification"
+            if (steps and steps[-1]["label"] == args.goal and len(steps) == len(history)
+                    and len({s["label"] for s in steps}) == len(steps)):
+                try:
+                    _stage_route(args, steps, display_id)
+                except OSError:
+                    report["memoryWarning"] = "local_write_failed"
             return
         if not actions:
             raise _NavigationStop("no_safe_candidates")
         if len(history) >= args.max_steps:
             raise _NavigationStop("step_limit")
         # An exact, unique visible target needs no remote decision.
-        choice = next((k for k, label in options.items() if label == args.goal), None)
+        choices = {v: k for k, v in options.items() if k != "scroll"}
+        choice = choices.get(args.goal)
+        source = "exact"
         confidence = None
+        if choice is None and args.goal not in labels and len(history) < len(replay):
+            # Match the page again at every step. No stored IDs or coordinates.
+            saved = replay[len(history)]
+            if selected and saved["selected"] == selected:
+                choice = choices.get(saved["label"])
+                source = "verified"
         if choice is None:
+            replay = []
+            source = "jev"
             report["requests"] += 1
             choice, confidence = _jev_choose(key, args.goal, labels, history, options)
-        if choice == "blocked":
-            raise _NavigationStop("blocked")
-        if choice == "done":
-            report["status"] = "needs_verification"
-            return
+            if choice == "done":
+                report["status"] = "needs_verification"
+                return
+            if args.goal in labels:
+                raise _NavigationStop("ambiguous_goal")
         verb, *params = actions[choice]
         command = [verb, args.target_id, *params, "--snapshot-id", snap, "--observe", "--compact"]
-        pending = {"action": verb, "label": options[choice], "source": "exact" if confidence is None else "jev"}
+        if verb == "tap-id":
+            steps.append({"label": options[choice], "selected": selected})
+        pending = {"action": verb, "label": options[choice], "source": source}
         if confidence is not None:
             pending["confidence"] = confidence
 
@@ -2431,17 +2570,19 @@ def build_parser():
     handoff.add_argument("--timeout", type=float, default=10)
 
     sub.add_parser("jev-status", help="show local Jev configuration without making network calls")
-    nav = sub.add_parser("navigate", help="use OpenRouter Jev to navigate an already open background app")
+    nav = sub.add_parser("navigate", help="navigate a background app with local routes and OpenRouter Jev")
     nav.add_argument("target_id")
     nav.add_argument("--app", required=True, help="expected package name or alias, e.g. 淘宝")
     nav.add_argument("--goal", required=True, help="public navigation label, e.g. 待发货")
     nav.add_argument("--max-steps", type=int, choices=range(1, 9), default=4)
+    nav.add_argument("--launch", action="store_true", help="start a new app and use its first observation directly")
 
     review_cmd = sub.add_parser("review", help="preview local session facts before release, without contacting the phone")
     review_cmd.add_argument("target_id")
 
     release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
     release.add_argument("target_id")
+    release.add_argument("--verified-goal", help="confirm the latest navigation after checking the destination")
     release.add_argument("--lesson", default=None, help="optional concise 1-line App navigation lesson/pitfall to remember & share across computers")
     release.add_argument("--package-name", default=None, help="optional package name to attach --lesson to")
     release.add_argument("--timeout", type=float, default=10)

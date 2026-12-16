@@ -1006,7 +1006,7 @@ def jev_cli(monkeypatch, capsys):
 
     def dispatch(target, action, timeout):
         assert target == "phone" and action["displaySlot"] == "shop"
-        assert action["type"] in {"ui.observe", "ui.tap", "ui.swipe"}
+        assert action["type"] in {"ui.observe", "ui.tap", "ui.swipe", "app.launch"}
         assert ctx.key not in str(action)
         ctx.actions.append(action)
         return 200, {"status": "ok", "result": ctx.pages.pop(0)}
@@ -1020,7 +1020,8 @@ def jev_cli(monkeypatch, capsys):
             assert headers["Authorization"] == "Bearer " + ctx.key
             data = json.loads(body)
             assert data["model"] == "typesafe/jev-1.14"
-            assert data["questions"]["next"]["type"] == "choice"
+            assert data["questions"]["operation"]["type"] == "choice"
+            assert data["questions"]["goal_achieved"]["type"] == "noul"
             ctx.sent.append(data)
 
         def getresponse(self):
@@ -1030,17 +1031,21 @@ def jev_cli(monkeypatch, capsys):
                 response = ctx.responses.pop(0)
                 if isinstance(response, bytes):
                     return response
-                choice, confidence = response
-                return json.dumps({"answers": {"next": {"type": "choice", "choice": choice,
-                                                         "confidence": confidence}}}).encode()
+                choice, confidence, *gate = response
+                op = "tap" if choice.startswith("tap_") else choice
+                return json.dumps({"answers": {
+                    "operation": {"type": "choice", "choice": op, "confidence": .98 if op == "tap" else confidence},
+                    "target": {"type": "choice", "choice": choice, "confidence": confidence},
+                    "goal_achieved": {"type": "noul", "noul": gate[0] if gate else .01},
+                }}).encode()
             return SimpleNamespace(status=ctx.status, read=read)
 
         def close(self):
             pass
 
-    def run(goal="待发货", limit=4, rc=1):
+    def run(goal="待发货", limit=4, rc=1, launch=False):
         monkeypatch.setattr(sys, "argv", ["cli", "--slot", "shop", "navigate", "phone", "--app", "淘宝",
-                                          "--goal", goal, "--max-steps", str(limit)])
+                                          "--goal", goal, "--max-steps", str(limit)] + (["--launch"] if launch else []))
         assert mobile_operator.main() == rc
         out = capsys.readouterr()
         assert ctx.key not in out.out + out.err
@@ -1184,3 +1189,108 @@ def test_jev_stop_on_display_or_snapshot_replacement(jev_cli):
     j.responses.append(("tap_0", .98))
     assert j.run()["reason"] == "unexpected_app_or_slot"
     assert len(j.actions) == 2
+
+
+@pytest.mark.parametrize("badge", ["待发货2", "待发货 ( 99+ )", "待发货（5）", "待发货\n9"])
+def test_jev_order_badges_stay_local(jev_cli, badge):
+    j = jev_cli
+    j.page("首页", "我的淘宝")
+    j.page(badge, "我的订单")
+    j.page("全部", "筛选", "待发货", "敏感内容", elements=[])
+    j.responses.append(("tap_1", .96))
+    report = j.run(rc=0, launch=True)
+    assert [a["type"] for a in j.actions] == ["app.launch", "ui.tap", "ui.tap"]
+    assert all(a["observeAfter"] for a in j.actions)
+    assert j.actions[-1]["targetLabel"] == badge
+    assert set(j.sent[0]["questions"]) == {"operation", "target", "goal_achieved"}
+    assert report["lastObservation"]["visible"] == sorted(["全部", "待发货", "筛选"])
+    assert report["requests"] == 1 and report["actions"][-1]["source"] == "exact"
+    assert badge not in str(j.sent) + str(report)
+    trace = mobile_operator._load_playbooks()["traces"]["phone:shop"]
+    assert trace["semanticSteps"] == ["点「我的淘宝」", "点「待发货」"]
+
+
+@pytest.mark.parametrize("label", ["待发货13800000000", "待发货（张某）", "待发货2 修改地址",
+                                   "待发货123", "价格2", "去待发货", "订单号12"])
+def test_jev_rejects_partial_labels(jev_cli, label):
+    j = jev_cli
+    j.page(label)
+    assert j.run()["reason"] == "no_safe_candidates"
+    assert not j.sent and len(j.actions) == 1
+
+
+@pytest.mark.parametrize("extra", [None, "我的订单", "领取优惠", "确认支付"])
+def test_jev_caption_under_clickable_parent(jev_cli, extra):
+    j = jev_cli
+    box = dict(x1=50, x2=150, y1=250, y2=350)
+    caption = dict(x1=60, x2=140, y1=313, y2=340)
+    nodes = [{"bounds": box, "clickable": True}, {"text": "待发货", "bounds": caption}]
+    if extra:
+        nodes.append({"text": extra, "bounds": caption})
+    j.page("", nodes=nodes)
+    if extra:
+        assert j.run()["reason"] == ("user_takeover_required" if extra == "确认支付" else "no_safe_candidates")
+        assert len(j.actions) == 1
+    else:
+        j.page("订单详情")
+        assert j.run(rc=0)["actions"][0]["label"] == "待发货"
+        assert j.actions[-1]["x"] == 100 and j.actions[-1]["y"] == 300
+    assert not j.sent
+
+
+@pytest.mark.parametrize("response,reason", [
+    (("tap_0", .99, .95), "inconsistent_decision"),
+    (("done", .99, .95), "inconsistent_decision"),
+    (("tap_0", .99, False), "invalid_decision"),
+    (("tap_0", .99, float("nan")), "invalid_decision"),
+    (("tap_0", .99, -1), "invalid_decision"),
+])
+def test_jev_requires_agreement_before_acting(jev_cli, response, reason):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.responses.append(response)
+    assert j.run()["reason"] == reason
+    assert len(j.sent) == len(j.actions) == 1
+
+
+def test_jev_done_is_not_route_verification(jev_cli):
+    j = jev_cli
+    j.page("筛选", nodes=[{"text": "待发货"}, {"text": "筛选"}])
+    j.responses.append(("done", .99, .97))
+    assert j.run(rc=0)["status"] == "needs_verification"
+    assert "pendingRoute" not in mobile_operator._load_playbooks()["traces"]["phone:shop"]
+    assert len(j.actions) == 1
+
+
+@pytest.mark.parametrize("confirmed,same_page", [(True, True), (False, True), (True, False)])
+def test_jev_replays_only_verified_fresh_targets(jev_cli, confirmed, same_page):
+    j = jev_cli
+    j.page("首页", "我的淘宝")
+    j.pages[0]["elements"][0]["selected"] = True
+    j.page("待发货2")
+    j.page("订单详情")
+    j.responses.append(("tap_0", .99))
+    assert j.run(rc=0)["requests"] == 1
+    args = _parse(["--slot", "shop", "release-display", "phone"] +
+                  (["--verified-goal", "待发货"] if confirmed else []))
+    summary = {}
+    mobile_operator._finish_display(args, mobile_operator._get_loop_slot_state("phone", "shop"), summary)
+    assert ("verifiedRoute" in summary) == confirmed
+    assert "verifiedRoutes" not in str(mobile_operator._load_playbooks()["appMemoryByTarget"])
+    j.page("我的淘宝", "首页" if same_page else "分类")
+    j.pages[0]["elements"][1]["selected"] = True
+    j.page("待发货（9）")
+    j.page("订单详情")
+    if not (confirmed and same_page):
+        j.responses.append(("tap_0", .99))
+    result = j.run(rc=0)
+    assert result["requests"] == (0 if confirmed and same_page else 1)
+    assert result["actions"][0]["source"] == ("verified" if confirmed and same_page else "jev")
+    assert j.actions[-2]["x"] == 100  # the previous ID and coordinate belonged to a different button
+
+
+def test_jev_password_flag_survives_pruning(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝", nodes=[{"text": "我的淘宝"}, {"isPassword": True}])
+    assert j.run()["reason"] == "user_takeover_required"
+    assert not j.sent

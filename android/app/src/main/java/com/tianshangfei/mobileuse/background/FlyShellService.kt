@@ -200,7 +200,7 @@ class FlyShellService(
             result >= 0
         } catch (_: Throwable) {
             // Never retry a possibly delivered second launch with a plain am start.
-            if (parallel) return START_ROUTE_UNVERIFIED
+            if (parallel) return START_ROUTE_UNCERTAIN
             val component = intent.component?.flattenToShortString() ?: run {
                 audioMute.unmutePackage(packageName)
                 return START_NOT_FOUND
@@ -219,7 +219,8 @@ class FlyShellService(
             val after = try {
                 taskRoutes(packageName)
             } catch (_: Throwable) {
-                if (!parallel) audioMute.unmutePackage(packageName)
+                if (parallel) return START_ROUTE_UNCERTAIN
+                audioMute.unmutePackage(packageName)
                 return START_ROUTE_UNVERIFIED
             }
             val displaced = peers.filter { peer ->
@@ -228,9 +229,14 @@ class FlyShellService(
             if (displaced.isNotEmpty()) {
                 // Only restore a known peer moved onto our own new display. Never move a main-screen task.
                 for (peer in displaced) {
-                    if (ownDisplay(peer.displayId)) moveTaskToDisplay(peer.taskId, peer.displayId)
+                    if (ownDisplay(peer.displayId)) runCatching { moveTaskToDisplay(peer.taskId, peer.displayId) }
                 }
-                return START_ROUTE_UNVERIFIED
+                repeat(10) {
+                    SystemClock.sleep(ROUTE_VERIFY_INTERVAL_MS)
+                    val routes = runCatching { taskRoutes(packageName) }.getOrNull() ?: return START_ROUTE_UNCERTAIN
+                    if (LaunchRoutePolicy.peersRestored(peers, routes)) return START_ROUTE_UNVERIFIED
+                }
+                return START_ROUTE_UNCERTAIN
             }
             if (LaunchRoutePolicy.verified(before, after, displayId, peers)) {
                 val id = after.firstOrNull { it.displayId == displayId && it.isVisible }?.taskId
@@ -984,6 +990,7 @@ class FlyShellService(
         const val START_ROUTE_UNVERIFIED = 6
         const val START_INSTANCE_LIMIT = 7
         const val START_INSTANCE_UNAVAILABLE = 8
+        const val START_ROUTE_UNCERTAIN = 9
         private const val USER_CURRENT = -2
         private const val PER_USER_RANGE = 100_000
         private const val MAX_TASKS = 100

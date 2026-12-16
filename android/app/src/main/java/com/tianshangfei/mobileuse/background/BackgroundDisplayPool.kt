@@ -28,6 +28,7 @@ class BackgroundDisplayPool(
     ) {
         val lock = ReentrantLock()
         @Volatile var handedOff = false
+        @Volatile var routeUncertain = false
         @Volatile
         var lastActivityMs: Long = SystemClock.elapsedRealtime()
         @Volatile
@@ -176,7 +177,7 @@ class BackgroundDisplayPool(
         for (slot in activeSlots()) {
             if (!slot.lock.tryLock()) continue
             try {
-                if (!slot.handedOff && nowMs - slot.lastActivityMs >= idleTimeoutMs && releaseSlot(slot)) {
+                if (!slot.handedOff && !slot.routeUncertain && nowMs - slot.lastActivityMs >= idleTimeoutMs && releaseSlot(slot)) {
                     released.add(slot.key)
                 }
             } finally {

@@ -62,5 +62,16 @@ class LaunchRoutePolicyTest {
         assertTrue(full(9))
     }
 
+    @Test
+    fun restoringMovedPeerMustBeConfirmedBeforeTeardown() {
+        val peer = LaunchRoutePolicy.TaskRoute(1, 7, true)
+        val original = listOf(peer)
+        assertFalse(LaunchRoutePolicy.peersRestored(original, emptyList()))
+        assertFalse(LaunchRoutePolicy.peersRestored(original, listOf(peer.copy(displayId = 8))))
+        assertFalse(LaunchRoutePolicy.peersRestored(original, listOf(peer.copy(isVisible = false))))
+        assertFalse(LaunchRoutePolicy.peersRestored(original, listOf(peer, peer.copy(displayId = 8))))
+        assertTrue(LaunchRoutePolicy.peersRestored(original, listOf(peer, task(2, 8))))
+    }
+
     private fun task(id: Int, display: Int) = LaunchRoutePolicy.TaskRoute(id, display)
 }

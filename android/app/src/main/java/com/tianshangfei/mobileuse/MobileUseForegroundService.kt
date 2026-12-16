@@ -562,6 +562,9 @@ class MobileUseForegroundService : Service() {
         // Watches recheck the immutable owner under the slot lock on every sample.
         if (type == ActionType.UI_WATCH) return run()
         return slot.lock.withLock {
+            if (slot.routeUncertain) {
+                return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inspect the uncertain display on the phone")
+            }
             if (backgroundDisplay.getSlot(key) !== slot || slot.handedOff) {
                 return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "slot closed or handed to user")
             }
@@ -569,7 +572,7 @@ class MobileUseForegroundService : Service() {
             try {
                 run()
             } finally {
-                if (fresh && slot.lastPackage == null && backgroundDisplay.getSlot(key) === slot) {
+                if (fresh && !slot.routeUncertain && slot.lastPackage == null && backgroundDisplay.getSlot(key) === slot) {
                     releaseOwnedSlot(slot)
                 }
             }
@@ -823,6 +826,7 @@ class MobileUseForegroundService : Service() {
                 JSONObject()
                     .put("slot", slot.key)
                     .put("ownedByTask", slot.owner == owner)
+                    .put("routeUncertain", slot.routeUncertain)
                     .put("displayId", id)
                     .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL)
                     .put("tasks", slotTasks),
@@ -870,7 +874,7 @@ class MobileUseForegroundService : Service() {
                 .put("relayEnabled", relayEnabled())
                 .put(
                     "backgroundSnapshotId",
-                    if (selectedDisplayId != null && selectedSlot != null) {
+                    if (selectedDisplayId != null && selectedSlot.owner == owner && !selectedSlot.routeUncertain) {
                         snapshots.currentId(ExecutionTarget(DisplayMode.BACKGROUND, selectedSlot.key), selectedDisplayId)
                             ?: JSONObject.NULL
                     } else {
@@ -1027,6 +1031,13 @@ class MobileUseForegroundService : Service() {
                 FlyShellService.START_NOT_FOUND -> errorResult(action, ErrorCode.EXEC_FAILED, "package is not launchable: $packageName")
                 FlyShellService.START_MAIN_UNKNOWN -> errorResult(action, ErrorCode.BACKGROUND_UNAVAILABLE, "cannot verify main-display app occupancy")
                 FlyShellService.START_DISPLAY_INVALID -> errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "helper rejected target display")
+                FlyShellService.START_ROUTE_UNCERTAIN -> {
+                    // A peer might still be here. Destroying this display would also destroy that task.
+                    slot.routeUncertain = true
+                    snapshots.clear(slotTarget(slot.key))
+                    updateNotification("后台窗口位置不明，请检查并手动关闭异常屏")
+                    errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inspect the uncertain display on the phone")
+                }
                 FlyShellService.START_ROUTE_UNVERIFIED -> errorResult(
                     action,
                     ErrorCode.DISPLAY_UNAVAILABLE,
@@ -1120,7 +1131,12 @@ class MobileUseForegroundService : Service() {
             val shell = helperHub.shellOrNull()
                 ?: return errorResult(action, ErrorCode.HELPER_UNAVAILABLE, "ADB shell helper disconnected")
             val pkgOut = arrayOf("")
-            val code = runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
+            val code = synchronized(takeoverLock) {
+                if (takeoverSlot != null) {
+                    return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "a user handoff is in progress")
+                }
+                runCatching { shell.takeFromMainScreen(displayId, pkgOut) }.getOrDefault(FlyShellService.START_ERROR)
+            }
             return when (code) {
                 FlyShellService.START_OK -> {
                     val pkg = pkgOut.firstOrNull().orEmpty()
@@ -1219,7 +1235,7 @@ class MobileUseForegroundService : Service() {
         val policy = WatchPolicy(video)
         var seq = 0
         fun active() = requestId in watches && relay.isCurrent(socket) &&
-            slot.owner == owner && backgroundDisplay.getSlot(key) === slot && slot.display.displayId == id &&
+            slot.owner == owner && !slot.routeUncertain && backgroundDisplay.getSlot(key) === slot && slot.display.displayId == id &&
             !isPaused() && !isKeyguardLocked() && activeTakeoverId == null &&
             ClientAuthPolicy.checkAuthorization(clientsStore.getClient(clientId), System.currentTimeMillis()) is ClientAuthPolicy.CheckResult.Allowed &&
             allowlist.isAllowed(pkg) && currentPackageOn(id) == pkg &&
@@ -1460,12 +1476,14 @@ class MobileUseForegroundService : Service() {
                     ActionType.APP_LAUNCH -> {
                         val pkg = step.optString("packageName", "")
                         val launchRes = handleBackgroundLaunch(action, pkg, slotKey)
+                        if (slot.routeUncertain || (i == 0 && launchRes.optString("status") != "ok")) return launchRes
                         launchRes.optString("status") == "ok"
                     }
                     ActionType.APP_OPEN_URL -> {
                         val url = step.optString("url", "")
                         val pkg = step.optString("packageName", "")
                         val openRes = handleBackgroundOpenUrl(action, url, pkg, slotKey)
+                        if (i == 0 && openRes.optString("status") != "ok") return openRes
                         openRes.optString("status") == "ok"
                     }
                     ActionType.UI_TAP -> {

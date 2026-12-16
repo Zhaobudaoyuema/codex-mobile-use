@@ -11,6 +11,12 @@ object LaunchRoutePolicy {
 
     fun atLimit(peers: List<TaskRoute>) = peers.distinctBy { it.displayId }.size >= MAX_INSTANCES
 
+    fun peersRestored(peers: List<TaskRoute>, after: List<TaskRoute>): Boolean =
+        peers.all { peer ->
+            after.any { it.taskId == peer.taskId && it.displayId == peer.displayId && (!peer.isVisible || it.isVisible) } &&
+                after.none { it.taskId == peer.taskId && it.displayId != peer.displayId }
+        }
+
     fun verified(
         before: List<TaskRoute>, after: List<TaskRoute>, targetDisplayId: Int,
         peers: List<TaskRoute> = emptyList(),
@@ -20,16 +26,14 @@ object LaunchRoutePolicy {
                     candidate.displayId == targetDisplayId && candidate.isVisible && candidate.taskId >= 0 &&
                         before.none { it.taskId == candidate.taskId }
                 }) return false
-            if (peers.any { peer -> after.none {
-                    it.taskId == peer.taskId && it.displayId == peer.displayId && (!peer.isVisible || it.isVisible)
-                } }) return false
+            if (!peersRestored(peers, after)) return false
             if (after.any { candidate -> candidate.displayId == targetDisplayId &&
                     before.any { it.taskId == candidate.taskId && it.displayId != targetDisplayId }
                 }) return false
         }
         if (after.none { it.displayId == targetDisplayId }) return false
         val previous = before.associateBy { it.taskId }
-        // 新建、移动或在其它屏变为可见的同包任务都说明路由偏离；不报成功也不补救性移动。
+        // 新建、移动或在其它屏变为可见的同包任务都说明路由偏离；不报成功。
         return after.none {
             it.displayId != targetDisplayId && (
                 previous[it.taskId]?.displayId != it.displayId ||

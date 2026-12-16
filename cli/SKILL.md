@@ -42,6 +42,19 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 - 优先读取 `~/.config/mobile-use/operator.env` 中的 `MOBILE_USE_DEFAULT_DEVICE_ID`；未配置时先运行 `list` 获取当前在线设备 ID。用户另行指定设备时以本次指定为准。
 
+## Jev 快速导航（可选）
+
+已获手机操作授权、目标 App 已在指定后台槽位打开时，可用 `jev-status` 本地检查配置和目标列表。优先复用已核实的快捷操作。普通的多步找入口任务，若 `configured=true` 且用户允许使用外部模型，优先调用一次 `navigate`。未配置、用户要求本地处理或任务涉及敏感信息时沿用原操作循环。
+
+```bash
+python3 <skill目录>/mobile_operator.py jev-status
+python3 <skill目录>/mobile_operator.py --slot taobao navigate <device_id> --app 淘宝 --goal 待发货 --max-steps 4
+```
+
+- `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
+- 脚本逐步观察，唯一同名入口直接点击，其余由 OpenRouter 的 `typesafe/jev-1.14` 从允许的按钮和翻页选项中选择。每次请求仅发送通用目标、白名单导航词和最近几步导航动作，按账户计费。不会发送截图或整棵节点树。
+- `needs_verification` 表示候选页面已到达，必须用 `observe` 核实。若返回 `stopped`，先看 `actions`，已经执行过的动作不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 重新观察并处理，禁止循环调用 `navigate`。结束时仍须复盘和释放。
+
 ## 操作循环
 
 对页面相关任务持续使用这一循环：

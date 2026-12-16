@@ -29,6 +29,8 @@ Codex / Agent -> mobile_operator.py -> HTTPS Relay -> WSS -> 天上飞 (com.tian
 | `release-display` | `display.release` | 销毁当前虚拟屏，可用 `--lesson` 同步一条已验证的导航经验 |
 | `memory-show [包名] [--target-id 设备码]` | 本地 | 查看一部手机的经验缓存 |
 | `memory-sync [设备码]` | Relay HTTP | 与同一部手机授权的其他电脑合并经验 |
+| `jev-status` | 本地 | 查看是否配置 Jev 及允许的导航目标，不显示密钥 |
+| `navigate <设备码> --app 淘宝 --goal 待发货` | 本地循环及 OpenRouter Decisions API | 在当前应用内按快照选择导航按钮或向下浏览，默认最多 4 步，最多可设 8 步。置信度低于 0.85、页面重复、需要看图或应用变化时停止，交给当前 Agent 核对 |
 | `observe` | `ui.observe` | 按需挂载 `UiAutomation`（`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`）获取虚拟屏脱敏节点树、尺寸、`snapshotId`，可选截图；CLI 支持 `--compact` / `--match` |
 | `tap` | `ui.tap` | 在后台虚拟屏指定坐标注入点击 |
 | `swipe` | `ui.swipe` | 在后台虚拟屏执行起止坐标与时长的滑动 |

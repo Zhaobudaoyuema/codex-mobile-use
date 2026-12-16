@@ -6,6 +6,7 @@
 import argparse
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -541,17 +542,24 @@ def dispatch(args):
 
 
 def _dispatch_in_slot(args):
+    status, body, ok = _perform_action(args)
+    print_json({"status": status, "body": body})
+    if args.command_name == "clipboard-clear":
+        return 0 if ok and body.get("result", {}).get("changed") is True else 1
+    return 0 if ok else 1
+
+
+def _perform_action(args):
+    """Single signed action. The caller holds the display lock when applicable."""
     slot = _state_slot(args)
     slot_before = _get_loop_slot_state(args.target_id, slot)
     action_type, action_fields = _build_action(args)
     collision = _check_slot_collision(args, action_fields, slot_before)
     if collision:
-        print_json({"status": 409, "body": collision})
-        return 1
+        return 409, collision, False
     stop = _action_stop(action_type, action_fields, slot_before)
     if stop:
-        print_json({"status": 409, "body": {"status": "error", "error": stop}})
-        return 1
+        return 409, {"status": "error", "error": stop}, False
 
     session_id = args.session_id or new_session_id()
     action = {"type": action_type, "actionId": f"act-{uuid.uuid4().hex[:12]}", "sessionId": session_id}
@@ -593,10 +601,7 @@ def _dispatch_in_slot(args):
         body = _compact_observation(body, getattr(args, "match", None))
     if args.command_name in {"clipboard-set", "clipboard-clear"}:
         body = _safe_clipboard_response(body)
-    print_json({"status": status, "body": body})
-    if args.command_name == "clipboard-clear":
-        return 0 if ok and body.get("result", {}).get("changed") is True else 1
-    return 0 if ok else 1
+    return status, body, ok
 
 
 def _dispatch_raw(target_id, action, timeout=20):
@@ -2118,6 +2123,222 @@ def _build_action_fields(args):
     raise SystemExit(f"unsupported command: {args.command_name}")
 
 
+# Jev only chooses from locally constructed, read-only navigation options.
+# Keep this in the standalone CLI so older Relay manifests can distribute it.
+_JEV_MODEL = "typesafe/jev-1.14"
+_JEV_LABELS = frozenset("""
+首页 我的 我的淘宝 我的美团 我的京东 我的携程 个人中心 个人主页 我 主页 我的订单 订单
+全部订单 订单详情 全部 待付款 待支付 待发货 待收货 待评价 已完成 已取消 物流 物流详情
+购物车 店铺 商品 详情 商品详情 配料表 商品参数 规格 参数 图文详情 图文介绍 价格
+搜索框 搜索栏 搜索结果 筛选 综合 销量 排序 分类 推荐 附近 收藏 足迹 历史记录
+外卖 美食 酒店 地图 路线 机票 火车票 出行 行程 日期 城市列表 查看更多
+Home Orders Cart Me Profile Details
+""".split())
+
+
+def _jev_key():
+    # Separate from operator.env: never transmit this credential to the Relay.
+    if os.getenv("MOBILE_USE_NO_JEV") == "1":
+        return ""
+    key = os.getenv("MOBILE_USE_OPENROUTER_API_KEY")
+    if not key:
+        path = Path.home() / ".config/mobile-use/openrouter.key"
+        try:
+            if path.is_symlink() or (os.name != "nt" and path.stat().st_mode & 0o077):
+                return ""
+            key = path.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            return ""
+    key = key.strip()
+    return key if re.fullmatch(r"sk-or-[a-zA-Z0-9_-]{32,180}", key) else ""
+
+
+class _NavigationStop(Exception):
+    """Only local reason codes may be shown to the parent agent."""
+
+
+def _jev_choose(key, goal, labels, history, options):
+    criteria = {name: "点击「" + label + "」" for name, label in options.items()}
+    if "scroll" in options:
+        criteria["scroll"] = "当前入口不在屏幕内，向下浏览一屏"
+    criteria.update(done="The target page is already open; no further action needed.",
+                    blocked="No safe route or a person needs to take over.")
+    payload = {
+        "model": _JEV_MODEL,
+        "state": json.dumps({"destination": goal, "visible": labels, "history": history[-4:]},
+                            ensure_ascii=False),
+        "questions": {"next": {
+            "type": "choice", "criteria": criteria,
+            "instructions": "Choose ONE next navigation action to open destination in the current app. "
+                            "Prefer tapping its matching button. Otherwise choose its parent section "
+                            "(order lists such as 待发货 are under 我的淘宝 or 我的订单). "
+                            "A visible button is not proof its page is open. If unsure choose blocked.",
+        }},
+    }
+    # Fixed HTTPS authority. Never reuse Relay auth, follow redirects or retry a billed call.
+    conn = http.client.HTTPSConnection("openrouter.ai", timeout=8)
+    try:
+        conn.request("POST", "/api/v1/decisions", json.dumps(payload, ensure_ascii=False).encode(),
+                     {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise _NavigationStop(f"openrouter_http_{response.status}")
+        data = json.loads(response.read(65537))
+    except (OSError, http.client.HTTPException):
+        raise _NavigationStop("openrouter_unavailable") from None
+    except (ValueError, RecursionError):
+        raise _NavigationStop("invalid_decision") from None
+    finally:
+        conn.close()
+    try:
+        answer = data["answers"]["next"]
+        choice, confidence = answer["choice"], answer["confidence"]
+        if (answer["type"] != "choice" or not isinstance(choice, str) or choice not in criteria
+                or type(confidence) not in (float, int) or not 0 <= confidence <= 1):
+            raise _NavigationStop("invalid_decision")
+    except (KeyError, TypeError):
+        raise _NavigationStop("invalid_decision") from None
+    if confidence < 0.85:
+        raise _NavigationStop("low_confidence")
+    return choice, confidence
+
+
+def _jev_options(page):
+    labels, targets = set(), {}
+    scrollable = False
+    sensitive = re.compile(r"验证码|滑块验证|安全验证|一键登录|其他登录方式|输入密码|指纹验证|人脸识别|确认支付|确认下单|提交订单")
+    for node in _walk_nodes(page.get("nodes")):
+        if node.get("isPassword"):
+            raise _NavigationStop("user_takeover_required")
+        scrollable |= node.get("scrollable") is True
+        for field in ("text", "contentDescription"):
+            value = node.get(field)
+            if not isinstance(value, str):
+                continue
+            if sensitive.search(value):
+                raise _NavigationStop("user_takeover_required")
+            if not node.get("editable") and value.strip() in _JEV_LABELS:
+                labels.add(value.strip())
+    # Keep the element IDs, coordinates, phone identity and all other UI content local.
+    ids = set()
+    w, h = page.get("displayWidth"), page.get("displayHeight")
+    if type(w) is not int or type(h) is not int or min(w, h) <= 100:
+        raise _NavigationStop("missing_snapshot")
+    for el in page.get("elements") or []:
+        if not isinstance(el, dict) or type(el.get("id")) is not int or el["id"] in ids:
+            raise _NavigationStop("invalid_elements")
+        ids.add(el["id"])
+        if isinstance(el.get("label"), str) and sensitive.search(el["label"]):
+            raise _NavigationStop("user_takeover_required")
+        if (el.get("selected")
+                or el.get("editable") or el.get("isPassword") or "checked" in el
+                or el.get("enabled") is False or not isinstance(el.get("label"), str)):
+            continue
+        label = el["label"].strip()
+        if label not in _JEV_LABELS or not all(type(el.get(k)) is int for k in ("cx", "cy")):
+            continue
+        if not (0 <= el["cx"] < w and 0 <= el["cy"] < h):
+            continue
+        labels.add(label)
+        # Ambiguous labels must be disambiguated by the parent agent.
+        targets[label] = None if label in targets else el
+    options, actions = {}, {}
+    for label, el in targets.items():
+        if el is not None:
+            name = f"tap_{len(options)}"
+            options[name] = label
+            actions[name] = ["tap-id", str(el["id"])]
+    if labels and scrollable:
+        options["scroll"] = "向下浏览"
+        actions["scroll"] = ["swipe", str(w // 2), str(h * 3 // 4), str(w // 2), str(h // 3)]
+    return sorted(labels), options, actions
+
+
+def _navigate_locked(args, key, report):
+    parser = build_parser()
+    session = args.session_id or new_session_id()
+    prefix = ["--slot", _resolve_slot(args), "--session-id", session]
+    expected = resolve_package_name(args.app)
+    command = ["observe", args.target_id, "--no-screenshot", "--compact"]
+    seen = set()
+    history = report["actions"]
+    pending = None
+    display_id = None
+    while True:
+        try:
+            step = parser.parse_args(prefix + command)
+            _, body, ok = _perform_action(step)
+        except SystemExit:
+            raise _NavigationStop("stale_ref") from None
+        if not ok or not isinstance(body, dict) or not isinstance(body.get("result"), dict):
+            error = body.get("error") if isinstance(body, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            raise _NavigationStop(code if code in {"stale_ref", "user_takeover_required", "repeated_gesture"}
+                                  else "phone_action_failed")
+        if pending:
+            history.append(pending)
+        page = body["result"]
+        if display_id is None:
+            display_id = page.get("displayId")
+        if (page.get("package") != expected or page.get("displaySlot") != _resolve_slot(args)
+                or display_id is None or page.get("displayId") != display_id):
+            raise _NavigationStop("unexpected_app_or_slot")
+        snap = page.get("snapshotId")
+        if (not isinstance(snap, str) or not snap.startswith("snap-") or not page.get("uiHash")
+                or page.get("memoryWarning") or snap == report.get("snapshotId")):
+            raise _NavigationStop("missing_snapshot")
+        report["snapshotId"] = snap
+        if page.get("actionStop") == "user_takeover_required":
+            raise _NavigationStop("user_takeover_required")
+        if page.get("actionStop") or page.get("stagnantWarning") or page["uiHash"] in seen:
+            raise _NavigationStop("stalled")
+        if page.get("visionFallback") or page.get("treeAvailable") is False or page.get("truncated"):
+            raise _NavigationStop("visual_review_required")
+        seen.add(page["uiHash"])
+        labels, options, actions = _jev_options(page)
+        if ((pending and pending["label"] == args.goal)
+                or any(el.get("selected") and el.get("label") == args.goal
+                       for el in page.get("elements") or [] if isinstance(el, dict))):
+            report["status"] = "needs_verification"
+            return
+        if not actions:
+            raise _NavigationStop("no_safe_candidates")
+        if len(history) >= args.max_steps:
+            raise _NavigationStop("step_limit")
+        # An exact, unique visible target needs no remote decision.
+        choice = next((k for k, label in options.items() if label == args.goal), None)
+        confidence = None
+        if choice is None:
+            report["requests"] += 1
+            choice, confidence = _jev_choose(key, args.goal, labels, history, options)
+        if choice == "blocked":
+            raise _NavigationStop("blocked")
+        if choice == "done":
+            report["status"] = "needs_verification"
+            return
+        verb, *params = actions[choice]
+        command = [verb, args.target_id, *params, "--snapshot-id", snap, "--observe", "--compact"]
+        pending = {"action": verb, "label": options[choice], "source": "exact" if confidence is None else "jev"}
+        if confidence is not None:
+            pending["confidence"] = confidence
+
+
+def navigate(args):
+    report = {"status": "stopped", "model": _JEV_MODEL, "actions": [], "requests": 0}
+    try:
+        if args.goal not in _JEV_LABELS:
+            raise _NavigationStop("unsupported_goal")
+        key = _jev_key()
+        if not key:
+            raise _NavigationStop("jev_not_configured")
+        with _file_lock(_loop_state_file(), f"{args.target_id}:{_resolve_slot(args)}"):
+            _navigate_locked(args, key, report)
+    except _NavigationStop as exc:
+        report["reason"] = str(exc)
+    print_json(report)
+    return 0 if report["status"] == "needs_verification" else 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="mobile-use operator (background virtual display default)")
     parser.add_argument("--base-url", default=None, help=f"default: {DEFAULT_BASE_URL}")
@@ -2208,6 +2429,13 @@ def build_parser():
     handoff.add_argument("--compact", action="store_true", help="compact the auto-observed page after return")
     handoff.add_argument("--match", default=None, help="regex filter for auto-observed page after return")
     handoff.add_argument("--timeout", type=float, default=10)
+
+    sub.add_parser("jev-status", help="show local Jev configuration without making network calls")
+    nav = sub.add_parser("navigate", help="use OpenRouter Jev to navigate an already open background app")
+    nav.add_argument("target_id")
+    nav.add_argument("--app", required=True, help="expected package name or alias, e.g. 淘宝")
+    nav.add_argument("--goal", required=True, help="public navigation label, e.g. 待发货")
+    nav.add_argument("--max-steps", type=int, choices=range(1, 9), default=4)
 
     review_cmd = sub.add_parser("review", help="preview local session facts before release, without contacting the phone")
     review_cmd.add_argument("target_id")
@@ -2442,6 +2670,11 @@ def main():
         return memory_show(args)
     if args.command_name == "review":
         return review(args)
+    if args.command_name == "jev-status":
+        print_json({"model": _JEV_MODEL, "configured": bool(_jev_key()), "goals": sorted(_JEV_LABELS)})
+        return 0
+    if args.command_name == "navigate":
+        return navigate(args)
     if args.command_name == "memory-sync":
         return memory_sync(args)
     if args.command_name in {

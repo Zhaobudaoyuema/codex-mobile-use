@@ -9,6 +9,8 @@ android/local.properties
 android/local.private.properties
 
 # Python
+operator.env
+openrouter.key
 .venv/
 __pycache__/
 *.pyc

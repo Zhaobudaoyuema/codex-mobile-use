@@ -982,3 +982,205 @@ def test_replaced_display_drops_old_review(review_cli, pkg):
     }})
     assert run("review")["status"] == "empty"
     assert "lessonSaved" not in run("release-display")
+
+
+@pytest.fixture
+def jev_cli(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(sent=[], actions=[], responses=[], status=200, pages=[], key="sk-or-" + "x" * 60)
+    monkeypatch.setenv("MOBILE_USE_OPENROUTER_API_KEY", ctx.key)
+    monkeypatch.delenv("MOBILE_USE_NO_JEV", raising=False)
+    monkeypatch.setenv("MOBILE_USE_NO_MEMORY_SYNC", "1")
+
+    def page(*labels, **extras):
+        num = len(ctx.pages) + 1
+        ctx.pages.append(dict({
+            "package": "com.taobao.taobao", "displaySlot": "shop", "displayId": 42,
+            "displayWidth": 800, "displayHeight": 1600, "snapshotId": f"snap-{num}",
+            "nodes": [{"text": label} for label in labels],
+            "elements": [{"id": i, "cx": 100 * i, "cy": 300, "label": label}
+                         for i, label in enumerate(labels, 1)],
+        }, **extras))
+
+    def dispatch(target, action, timeout):
+        assert target == "phone" and action["displaySlot"] == "shop"
+        assert action["type"] in {"ui.observe", "ui.tap", "ui.swipe"}
+        assert ctx.key not in str(action)
+        ctx.actions.append(action)
+        return 200, {"status": "ok", "result": ctx.pages.pop(0)}
+
+    class FakeOpenRouter:
+        def __init__(self, host, timeout):
+            assert host == "openrouter.ai" and 0 < timeout <= 10
+
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/api/v1/decisions")
+            assert headers["Authorization"] == "Bearer " + ctx.key
+            data = json.loads(body)
+            assert data["model"] == "typesafe/jev-1.14"
+            assert data["questions"]["next"]["type"] == "choice"
+            ctx.sent.append(data)
+
+        def getresponse(self):
+            if ctx.status == 0:
+                raise TimeoutError(ctx.key)
+            def read(n):
+                response = ctx.responses.pop(0)
+                if isinstance(response, bytes):
+                    return response
+                choice, confidence = response
+                return json.dumps({"answers": {"next": {"type": "choice", "choice": choice,
+                                                         "confidence": confidence}}}).encode()
+            return SimpleNamespace(status=ctx.status, read=read)
+
+        def close(self):
+            pass
+
+    def run(goal="待发货", limit=4, rc=1):
+        monkeypatch.setattr(sys, "argv", ["cli", "--slot", "shop", "navigate", "phone", "--app", "淘宝",
+                                          "--goal", goal, "--max-steps", str(limit)])
+        assert mobile_operator.main() == rc
+        out = capsys.readouterr()
+        assert ctx.key not in out.out + out.err
+        assert ctx.key not in str(mobile_operator._load_playbooks())
+        return json.loads(out.out)
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator.http.client, "HTTPSConnection", FakeOpenRouter)
+    ctx.page, ctx.run = page, run
+    return ctx
+
+
+def test_jev_navigation_uses_private_snapshots_and_local_match(jev_cli):
+    j = jev_cli
+    j.page("首页", "我的淘宝", "购物车", "用户名字", "13800000000", "确认", screenshot={"base64": "private-jpeg"})
+    j.page("待发货", "全部订单")
+    j.page("物流详情")
+    j.responses.append(("tap_1", 0.97))
+    result = j.run(limit=2, rc=0)
+    assert result["status"] == "needs_verification" and result["requests"] == 1
+    assert [a["source"] for a in result["actions"]] == ["jev", "exact"]
+    assert [a.get("snapshotId") for a in j.actions] == [None, "snap-1", "snap-2"]
+    assert j.actions[1]["x"] == 200 and j.actions[2]["x"] == 100
+    assert all(a["observeAfter"] for a in j.actions[1:])
+    assert len({a["sessionId"] for a in j.actions}) == 1
+    assert not j.actions[0]["includeScreenshot"]
+    for private in ("用户名字", "13800000000", "确认", "private-jpeg", "snap-1", "com.taobao", "phone"):
+        assert private not in str(j.sent)
+    assert mobile_operator._load_playbooks()["traces"]["phone:shop"]["semanticSteps"] == ["点「我的淘宝」", "点「待发货」"]
+
+
+@pytest.mark.parametrize("response,reason", [
+    (("tap_0", .70), "low_confidence"), (("tap_0", True), "invalid_decision"),
+    (("tap_0", 1.1), "invalid_decision"), (("tap_0", float("nan")), "invalid_decision"),
+    (("input", 1), "invalid_decision"), (("tap_999", 1), "invalid_decision"),
+    (("blocked", .97), "blocked"), (b"not json", "invalid_decision"),
+    (b"{}", "invalid_decision"),
+])
+def test_jev_never_acts_on_untrusted_decisions(jev_cli, response, reason):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.responses.append(response)
+    assert j.run()["reason"] == reason
+    assert len(j.actions) == len(j.sent) == 1
+
+
+@pytest.mark.parametrize("status", [0, 302, 401, 402, 429, 500])
+def test_jev_network_errors_never_retry_or_redirect(jev_cli, status):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.status = status
+    assert j.run()["reason"] == (f"openrouter_http_{status}" if status else "openrouter_unavailable")
+    assert len(j.actions) == len(j.sent) == 1
+
+
+@pytest.mark.parametrize("label,extras,reason", [
+    ("请拖动滑块完成验证", {}, "user_takeover_required"),
+    ("输入验证码", {}, "user_takeover_required"),
+    ("提交订单", {}, "user_takeover_required"),
+    ("我的淘宝", {"visionFallback": True}, "visual_review_required"),
+    ("我的淘宝", {"package": "com.other"}, "unexpected_app_or_slot"),
+    ("我的淘宝", {"displaySlot": "other"}, "unexpected_app_or_slot"),
+    ("我的淘宝", {"snapshotId": None}, "missing_snapshot"),
+    ("未知", {}, "no_safe_candidates"),
+])
+def test_jev_stops_before_contacting_model(jev_cli, label, extras, reason):
+    j = jev_cli
+    j.page(label, **extras)
+    assert j.run()["reason"] == reason
+    assert not j.sent and len(j.actions) == 1
+
+
+def test_jev_single_scroll_budget_and_stagnation(jev_cli):
+    j = jev_cli
+    j.page("首页", nodes=[{"text": "首页", "scrollable": True}])
+    j.page("我的淘宝")
+    j.responses.append(("scroll", .98))
+    assert j.run(limit=1)["reason"] == "step_limit"
+    assert j.actions[-1]["type"] == "ui.swipe"
+    assert j.actions[-1]["startY"] > j.actions[-1]["endY"]
+    assert len(j.sent) == 1
+
+
+def test_jev_repeated_page_stops(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.page("我的淘宝")
+    j.responses.append(("tap_0", .95))
+    assert j.run()["reason"] == "stalled"
+    assert len(j.sent) == 1
+
+
+def test_jev_config_is_opt_in_and_separate_from_operator(jev_cli, monkeypatch, tmp_path):
+    j = jev_cli
+    assert j.run("搜索张三手机号")["reason"] == "unsupported_goal"
+    monkeypatch.delenv("MOBILE_USE_OPENROUTER_API_KEY")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert j.run()["reason"] == "jev_not_configured"
+    path = tmp_path / ".config/mobile-use/openrouter.key"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(j.key)
+    if os.name != "nt":
+        path.chmod(0o644)
+        assert not mobile_operator._jev_key()
+    path.chmod(0o600)
+    assert mobile_operator._jev_key() == j.key
+    monkeypatch.setenv("MOBILE_USE_NO_JEV", "1")
+    assert j.run()["reason"] == "jev_not_configured"
+    assert not j.sent and not j.actions
+
+
+def test_jev_exact_match_skips_billing(jev_cli):
+    j = jev_cli
+    j.page("待发货")
+    j.page("暂无订单")
+    assert j.run(rc=0)["requests"] == 0
+    assert not j.sent and len(j.actions) == 2
+
+
+def test_jev_duplicate_or_disabled_targets_not_tapped(jev_cli):
+    j = jev_cli
+    j.page("待发货", "待发货", "我的淘宝")
+    j.pages[0]["elements"][-1]["enabled"] = False
+    assert j.run()["reason"] == "no_safe_candidates"
+    assert not j.sent and len(j.actions) == 1
+
+
+def test_jev_login_after_one_tap_takes_precedence_over_done(jev_cli):
+    j = jev_cli
+    j.page("待发货")
+    j.page("本机号码一键登录", "支付宝登录")
+    result = j.run()
+    assert result["reason"] == "user_takeover_required"
+    assert len(result["actions"]) == 1 and not j.sent
+
+
+def test_jev_stop_on_display_or_snapshot_replacement(jev_cli):
+    j = jev_cli
+    j.page("我的淘宝")
+    j.page("待发货", displayId=88)
+    j.responses.append(("tap_0", .98))
+    assert j.run()["reason"] == "unexpected_app_or_slot"
+    assert len(j.actions) == 2

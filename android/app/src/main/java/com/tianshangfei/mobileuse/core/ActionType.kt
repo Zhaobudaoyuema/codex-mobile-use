@@ -67,6 +67,7 @@ object ErrorCode {
     const val SLOT_OWNED = "slot_owned_by_other_task"
     const val INSTANCE_LIMIT = "app_instance_limit"
     const val INSTANCE_UNAVAILABLE = "app_instance_unavailable"
+    const val THERMAL_PAUSED = "thermal_paused"
     const val DISPLAY_POOL_FULL = "display_pool_full"
     const val UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     const val DEVICE_LOCKED = "device_locked"

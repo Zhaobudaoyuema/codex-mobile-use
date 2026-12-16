@@ -25,14 +25,15 @@ sealed class CaptureResult {
 
 /**
  * App 侧单个后台虚拟屏与按需帧缓存：
- * - 虚拟屏按 VirtualDisplaySizing 等比缩放（~0.7x），保持逻辑 dp 布局不变的同时减半 GPU 负载。
+ * - 虚拟屏按 VirtualDisplaySizing 等比缩放，降低多屏渲染负载。
  * - 非预览 / 空闲期间零 CPU 像素拷贝：只保留最新一帧原始 Image 引用（maxImages=3 防阻塞），仅在 capture() 或预览节拍到来时按需拷贝。
- * - 预览帧按小窗收起/展开态动态降频与缩图（240px@2fps / 540px@6.7fps），大幅降低内存分配与发热。
+ * - 仅在展开时生成预览，按温控状态调整尺寸和频率。
  */
 class BackgroundDisplayController(
     context: Context,
     private val hub: BackgroundHelperHub,
     private val diagnostics: ThermalDiagnostics? = null,
+    private val compact: Boolean = false,
 ) {
     private val app = context.applicationContext
     private val lock = Any()
@@ -71,8 +72,8 @@ class BackgroundDisplayController(
 
     interface PreviewSink {
         fun isPreviewActive(): Boolean
-        fun previewTargetWidthPx(): Int = 240
-        fun previewIntervalMs(): Long = PREVIEW_COLLAPSED_INTERVAL_MS
+        fun previewTargetWidthPx(): Int
+        fun previewIntervalMs(): Long
         fun onPreviewFrame(bitmap: Bitmap)
     }
 
@@ -85,7 +86,7 @@ class BackgroundDisplayController(
         val rawW = bounds?.width()?.takeIf { it > 0 } ?: metrics.widthPixels
         val rawH = bounds?.height()?.takeIf { it > 0 } ?: metrics.heightPixels
         val rawDpi = metrics.densityDpi
-        val spec = VirtualDisplaySizing.compute(rawW, rawH, rawDpi)
+        val spec = VirtualDisplaySizing.compute(rawW, rawH, rawDpi, compact)
 
         val newThread = HandlerThread("tianshangfei-background-display").apply { start() }
         val newHandler = Handler(newThread.looper)
@@ -208,7 +209,7 @@ class BackgroundDisplayController(
             if (displayId == null || reader == null) return
             diagnostics?.frameDrains?.incrementAndGet()
             drainLatestImageLocked()
-            if (previewActive && sink != null) {
+            if (previewActive && sink != null && sink === previewSink) {
                 val now = SystemClock.uptimeMillis()
                 val interval = sink.previewIntervalMs().coerceAtLeast(FRAME_INTERVAL_MS)
                 if (forcePreview || now - lastPreviewAt >= interval) {
@@ -291,6 +292,5 @@ class BackgroundDisplayController(
     companion object {
         private const val FRAME_INTERVAL_MS = 140L
         private const val IDLE_DRAIN_INTERVAL_MS = 280L
-        private const val PREVIEW_COLLAPSED_INTERVAL_MS = 500L
     }
 }

@@ -1,9 +1,9 @@
 /*
  * 极简悬浮画中画（PiP）视觉与交互设计改编自开源项目 Mika (https://github.com/wangzan101/Mika, Apache License 2.0)。
  * 特点：
- * - 收起态（96dp）：单屏时零文字零按钮遮挡；多屏并发时仅右上角极简数字角标（如 1/2）。
+ * - 收起态（96dp）：静态应用名和多屏序号，点开才生成预览。
  * - 展开态（206dp）：轻点小窗平滑放大，支持单屏关闭、多屏切屏（1/2 ⇄）与切主屏接管。
- * - 低功耗预览：收起态 2 FPS / 240px 缩图，展开态 ~6.7 FPS / 540px 缩图，锁屏或静置 15 秒自动定格零刷帧。
+ * - 低功耗预览：按温控状态降频缩图，锁屏或静置 15 秒自动定格零刷帧。
  * - 始终带 FLAG_NOT_FOCUSABLE，绝不抢占用户主屏焦点与输入法。
  */
 package com.tianshangfei.mobileuse
@@ -40,11 +40,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.tianshangfei.mobileuse.background.BackgroundDisplayController
 import com.tianshangfei.mobileuse.core.IdleDisplayPolicy
+import com.tianshangfei.mobileuse.core.HeatMode
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class FloatingPreviewController(
     context: Context,
+    private val heatMode: () -> HeatMode,
     private val onHandoffToMain: () -> Unit,
     private val onReturnToBackground: () -> Unit,
     private val onCloseCurrentDisplay: () -> Unit,
@@ -61,7 +63,7 @@ class FloatingPreviewController(
     private var rootFrame: FrameLayout? = null
     private var innerCard: FrameLayout? = null
     private var previewImage: ImageView? = null
-    private var collapsedMultiBadge: TextView? = null
+    private var collapsedLabel: TextView? = null
     private var expandedOverlay: FrameLayout? = null
     private var labelView: TextView? = null
     private var switchScreenBtn: TextView? = null
@@ -122,21 +124,20 @@ class FloatingPreviewController(
     }
 
     override fun isPreviewActive(): Boolean {
-        if (!shown || takeoverMode) return false
-        if (pm != null && !pm.isInteractive) return false
-        if (hasRenderedFrame && (SystemClock.uptimeMillis() - lastActivityUptimeMs) > IdleDisplayPolicy.PREVIEW_IDLE_FREEZE_MS) {
-            return false
-        }
-        return true
+        if (!expanded) return false // Avoid the power-service IPC on every collapsed-frame callback.
+        return IdleDisplayPolicy.shouldPreview(
+            shown, expanded, takeoverMode, pm?.isInteractive != false, hasRenderedFrame,
+            SystemClock.uptimeMillis() - lastActivityUptimeMs,
+        )
     }
 
-    override fun previewTargetWidthPx(): Int = if (expanded) EXPANDED_PREVIEW_WIDTH_PX else COLLAPSED_PREVIEW_WIDTH_PX
+    override fun previewTargetWidthPx(): Int = heatMode().previewWidth
 
-    override fun previewIntervalMs(): Long = if (expanded) EXPANDED_PREVIEW_INTERVAL_MS else COLLAPSED_PREVIEW_INTERVAL_MS
+    override fun previewIntervalMs(): Long = heatMode().previewMs
 
     override fun onPreviewFrame(bitmap: Bitmap) {
         mainHandler.post {
-            if (!shown || takeoverMode || previewImage == null) {
+            if (!shown || !expanded || takeoverMode || previewImage == null) {
                 bitmap.recycle()
                 return@post
             }
@@ -213,7 +214,7 @@ class FloatingPreviewController(
             rootFrame = null
             innerCard = null
             previewImage = null
-            collapsedMultiBadge = null
+            collapsedLabel = null
             expandedOverlay = null
             labelView = null
             switchScreenBtn = null
@@ -229,9 +230,10 @@ class FloatingPreviewController(
     private fun refreshMultiSlotChromeLocked() {
         val multi = currentActiveCount > 1
         labelView?.text = if (multi) "$currentSlotIndex/$currentActiveCount $currentLabel ⇄" else currentLabel
-        collapsedMultiBadge?.apply {
-            text = "$currentSlotIndex/$currentActiveCount"
-            visibility = if (multi && !expanded && !takeoverMode) View.VISIBLE else View.GONE
+        collapsedLabel?.apply {
+            val position = if (multi) "$currentSlotIndex/$currentActiveCount · " else ""
+            text = "$position$currentLabel\n点开预览"
+            visibility = if (!expanded && !takeoverMode) View.VISIBLE else View.GONE
         }
         switchScreenBtn?.visibility = if (multi) View.VISIBLE else View.GONE
     }
@@ -263,7 +265,7 @@ class FloatingPreviewController(
 
     private fun targetSize(isExpanded: Boolean): Pair<Int, Int> {
         val w = dp(if (isExpanded) EXPANDED_WIDTH_DP else COLLAPSED_WIDTH_DP)
-        val h = (w * screenAspect).roundToInt().coerceIn(dp(160f), dp(460f))
+        val h = if (isExpanded) (w * screenAspect).roundToInt().coerceIn(dp(160f), dp(460f)) else dp(80f)
         return w to h
     }
 
@@ -334,28 +336,20 @@ class FloatingPreviewController(
         previewImage = image
         inner.addView(image)
 
-        // 收起态极简多屏角标（仅多屏并行时显示 1/2，单屏时隐藏保持零遮挡）
-        val multiBadge = TextView(app).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        // No live pixels or stale screenshots on the collapsed card.
+        val summary = TextView(app).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            background = GradientDrawable().apply {
-                setColor(0xD9141413.toInt())
-                cornerRadius = dpf(9f)
-                setStroke(dp(1f).coerceAtLeast(1), COLOR_ACCENT_RED)
-            }
-            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dp(5f), 0, dp(5f), 0)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END,
-            ).apply {
-                setMargins(0, dp(5f), dp(5f), 0)
-            }
-            visibility = View.GONE
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            )
         }
-        collapsedMultiBadge = multiBadge
-        inner.addView(multiBadge)
+        collapsedLabel = summary
+        inner.addView(summary)
 
         // 仅在展开态显示的极简叠层控件
         val overlay = FrameLayout(app).apply {
@@ -610,7 +604,7 @@ class FloatingPreviewController(
         moveAnimator?.cancel()
         innerCard?.visibility = View.GONE
         expandedOverlay?.visibility = View.GONE
-        collapsedMultiBadge?.visibility = View.GONE
+        collapsedLabel?.visibility = View.GONE
         previewImage?.setImageDrawable(null)
         currentBitmap?.recycle()
         currentBitmap = null
@@ -660,7 +654,6 @@ class FloatingPreviewController(
         params.x = tx
         params.y = ty
         runCatching { wm.updateViewLayout(root, params) }
-        onRequestFrameRefresh()
     }
 
     private fun setExpanded(targetExpanded: Boolean) {
@@ -673,6 +666,11 @@ class FloatingPreviewController(
         if (targetExpanded) {
             notifyActivity(resetRendered = false)
             onRequestFrameRefresh()
+        } else {
+            previewImage?.setImageDrawable(null)
+            currentBitmap?.recycle()
+            currentBitmap = null
+            hasRenderedFrame = false
         }
 
         sizeAnimator?.cancel()
@@ -847,10 +845,6 @@ class FloatingPreviewController(
     private companion object {
         const val COLLAPSED_WIDTH_DP = 96f
         const val EXPANDED_WIDTH_DP = 206f
-        const val COLLAPSED_PREVIEW_WIDTH_PX = 240
-        const val EXPANDED_PREVIEW_WIDTH_PX = 540
-        const val COLLAPSED_PREVIEW_INTERVAL_MS = 500L // 收起态 2 FPS
-        const val EXPANDED_PREVIEW_INTERVAL_MS = 150L  // 展开态 ~6.7 FPS
         const val COLOR_FRAME_BG = 0xFF0E121A.toInt()
         const val COLOR_SCREEN_BG = 0xFF0B0E14.toInt()
         const val COLOR_ACTIVE_BORDER = 0xFF34D399.toInt()

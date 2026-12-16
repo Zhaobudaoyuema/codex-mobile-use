@@ -54,6 +54,8 @@ import com.tianshangfei.mobileuse.core.ClientAuthPolicy
 import com.tianshangfei.mobileuse.core.WatchPolicy
 import com.tianshangfei.mobileuse.core.VerifiedBatch
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
+import com.tianshangfei.mobileuse.core.ThermalPolicy
+import com.tianshangfei.mobileuse.core.HeatMode
 import com.tianshangfei.mobileuse.wireless.WirelessAdbManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -138,6 +140,9 @@ class MobileUseForegroundService : Service() {
         private set
     private lateinit var safetyConfirm: SafetyConfirmOverlay
     val diagnostics = ThermalDiagnostics()
+    private val heat = ThermalPolicy()
+    private val sampleLock = Any()
+    private var lastHeatCheckMs = -5000L
     private var idleWatchTicks = 0L
     private lateinit var helperHub: BackgroundHelperHub
     private lateinit var backgroundDisplay: BackgroundDisplayPool
@@ -218,6 +223,7 @@ class MobileUseForegroundService : Service() {
         backgroundDisplay = BackgroundDisplayPool(this, helperHub, diagnostics = diagnostics)
         previewController = FloatingPreviewController(
             context = this,
+            heatMode = { heat.mode },
             onHandoffToMain = {
                 Thread { runCatching { handoffCurrentToMainFromUi() } }.start()
             },
@@ -552,9 +558,13 @@ class MobileUseForegroundService : Service() {
         }
         val create = type == ActionType.APP_LAUNCH || type == ActionType.APP_OPEN_URL ||
             type == ActionType.APP_TAKE_FROM_MAIN || (type == ActionType.UI_BATCH && !action.has("verifiedBatch"))
-        val slot = if (create) backgroundDisplay.getOrCreateSlot(key, owner) else backgroundDisplay.getSlot(key)
+        val mode = if (create) currentHeatMode() else heat.mode
+        val slot = if (create) backgroundDisplay.getOrCreateSlot(key, owner, mode) else backgroundDisplay.getSlot(key)
         if (slot == null) {
             if (type == ActionType.DISPLAY_RELEASE) return releaseResult(key, false)
+            if (create && mode.pauseNewTasks) {
+                return errorResult(action, ErrorCode.THERMAL_PAUSED, "phone cooling down; no task was started")
+            }
             if (create) return errorResult(action, ErrorCode.DISPLAY_POOL_FULL, "background displays are busy")
             return errorResult(action, ErrorCode.DISPLAY_UNAVAILABLE, "inactive slot")
         }
@@ -827,6 +837,8 @@ class MobileUseForegroundService : Service() {
                     .put("slot", slot.key)
                     .put("ownedByTask", slot.owner == owner)
                     .put("routeUncertain", slot.routeUncertain)
+                    .put("width", slot.display.width)
+                    .put("height", slot.display.height)
                     .put("displayId", id)
                     .put("package", currentPackageOn(id) ?: slot.lastPackage ?: JSONObject.NULL)
                     .put("tasks", slotTasks),
@@ -840,7 +852,10 @@ class MobileUseForegroundService : Service() {
                 .filter { it.isNotBlank() }
                 .forEach { selectedTasks.put(it) }
         }
+        val mode = currentHeatMode()
         val background = JSONObject()
+            .put("heatMode", mode.wire)
+            .put("newTasksPaused", mode.pauseNewTasks)
             .put("enabled", backgroundEnabled())
             .put("paused", isPaused())
             .put("helperReady", helperHub.ready)
@@ -1270,7 +1285,7 @@ class MobileUseForegroundService : Service() {
             } finally {
                 slot.lock.unlock()
             }
-            Thread.sleep(policy.delayMs)
+            Thread.sleep(maxOf(policy.delayMs, heat.mode.minWatchMs))
         }
         return okResult().put("result", JSONObject().put("samples", seq))
     }
@@ -1409,9 +1424,10 @@ class MobileUseForegroundService : Service() {
                 currentPackageOn(id) == pkg && SystemClock.elapsedRealtime() < deadline
             val executor = slotExecutor(slot)
             var before: String? = null
-            val outcome = VerifiedBatch.execute(steps, { SystemClock.elapsedRealtime() }, { Thread.sleep(110L) },
+            val outcome = VerifiedBatch.execute(steps, { SystemClock.elapsedRealtime() }, { Thread.sleep(heat.mode.pollMs) },
                 inspect = inspect@{ step, last ->
                     if (!active()) return@inspect VerifiedBatch.Match(stop = "route_interrupted")
+                    diagnostics.treePolls.incrementAndGet()
                     val raw = helperHub.shellOrNull()?.observeDisplay(id)
                         ?: return@inspect VerifiedBatch.Match(stop = "visual_review_required")
                     val tree = JSONObject(raw)
@@ -1605,6 +1621,7 @@ class MobileUseForegroundService : Service() {
     private fun backgroundTreeSignature(displayId: Int?): String? {
         if (displayId == null) return null
         val shell = helperHub.shellOrNull() ?: return null
+        diagnostics.treePolls.incrementAndGet()
         val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val pkg = obj.optString("package", "")
@@ -1613,15 +1630,20 @@ class MobileUseForegroundService : Service() {
     }
 
     private fun waitForBackgroundUiChange(displayId: Int?, beforeSig: String?, maxWaitMs: Long) {
-        val deadline = System.currentTimeMillis() + maxWaitMs
+        if (displayId == null || maxWaitMs <= 0) return
+        val deadline = SystemClock.elapsedRealtime() + maxWaitMs
         var previous: String? = null
-        runCatching { Thread.sleep(140L) }
-        while (System.currentTimeMillis() < deadline) {
+        var unchanged = 0
+        Thread.sleep(minOf(140L, maxWaitMs))
+        while (SystemClock.elapsedRealtime() < deadline) {
             val cur = backgroundTreeSignature(displayId)
             if (cur != null && cur != beforeSig && cur == previous &&
                 (cur.split('#').getOrNull(1)?.toIntOrNull() ?: 0) >= 8) return
+            unchanged = if (cur == previous) unchanged + 1 else 0
             previous = cur
-            runCatching { Thread.sleep(120L) }
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return
+            Thread.sleep(minOf(remaining, heat.mode.pollDelay(unchanged)))
         }
     }
 
@@ -1632,12 +1654,14 @@ class MobileUseForegroundService : Service() {
         matchViewId: String,
         timeoutMs: Long,
     ): Pair<Float, Float>? {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var misses = 0
         while (true) {
             val pt = findNodeCenterOnce(displayId, matchText, matchDesc, matchViewId)
             if (pt != null) return pt
-            if (System.currentTimeMillis() >= deadline) return null
-            runCatching { Thread.sleep(120L) }
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return null
+            Thread.sleep(minOf(remaining, heat.mode.pollDelay(misses++)))
         }
     }
 
@@ -1649,6 +1673,7 @@ class MobileUseForegroundService : Service() {
     ): Pair<Float, Float>? {
         if (displayId == null) return null
         val shell = helperHub.shellOrNull() ?: return null
+        diagnostics.treePolls.incrementAndGet()
         val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val nodes = root.optJSONArray("nodes") ?: return null
@@ -2011,6 +2036,7 @@ class MobileUseForegroundService : Service() {
             .put("appPid", Process.myPid())
             .put("appCpuMs", latest.appCpuMs)
             .put("versionName", versionName)
+            .put("heatMode", latest.heatMode)
             .put("activeDisplays", latest.activeDisplays)
             .put("displayPackages", latest.displayPackages)
             .put("wakeLockHeld", latest.wakeLockHeld)
@@ -2038,7 +2064,14 @@ class MobileUseForegroundService : Service() {
         return okResult().put("result", payload)
     }
 
-    private fun readThermalSampleInput(): ThermalDiagnostics.SampleInput {
+    // Reuse the diagnostic sampler. Admission checks after a long idle need fresh data,
+    // but simultaneous launches and status queries should share the same reading.
+    private fun currentHeatMode(): HeatMode = synchronized(sampleLock) {
+        if (SystemClock.elapsedRealtime() - lastHeatCheckMs >= 5000L) readThermalSampleInput()
+        heat.mode
+    }
+
+    private fun readThermalSampleInput(): ThermalDiagnostics.SampleInput = synchronized(sampleLock) {
         val batt = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
         val tempTenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
         val tempC = if (tempTenths != null && tempTenths != Int.MIN_VALUE) tempTenths / 10.0 else null
@@ -2049,10 +2082,15 @@ class MobileUseForegroundService : Service() {
         }
         val pm = getSystemService(PowerManager::class.java)
         val thermalStatus = runCatching { pm?.currentThermalStatus }.getOrNull()
+        val previous = heat.mode
+        val mode = heat.update(tempC, thermalStatus)
+        lastHeatCheckMs = SystemClock.elapsedRealtime()
+        if (mode != previous) diagnostics.recordEvent(System.currentTimeMillis(), "heat_mode", mode.wire)
         val screenOn = runCatching { pm?.isInteractive }.getOrNull()
         val activeSlots = if (::backgroundDisplay.isInitialized) backgroundDisplay.activeSlots() else emptyList()
         val pkgs = activeSlots.mapNotNull { it.lastPackage?.takeIf { p -> p.isNotBlank() } }.joinToString(",")
-        return ThermalDiagnostics.SampleInput(
+        ThermalDiagnostics.SampleInput(
+            heatMode = mode.wire,
             tsMs = System.currentTimeMillis(),
             uptimeMs = SystemClock.elapsedRealtime(),
             appCpuMs = Process.getElapsedCpuTime(),

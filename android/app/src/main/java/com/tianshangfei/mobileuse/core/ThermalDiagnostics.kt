@@ -25,6 +25,7 @@ class ThermalDiagnostics(
     val heartbeatAlarms = AtomicLong(0)
     val adbConnectAttempts = AtomicLong(0)
     val observeCalls = AtomicLong(0)
+    val treePolls = AtomicLong(0)
 
     private val lock = Any()
     private val samples = ArrayDeque<JSONObject>(maxSamples + 1)
@@ -42,6 +43,7 @@ class ThermalDiagnostics(
     private var lastHeartbeatAlarms: Long = 0L
     private var lastAdbConnectAttempts: Long = 0L
     private var lastObserveCalls: Long = 0L
+    private var lastTreePolls: Long = 0L
 
     data class SampleInput(
         val tsMs: Long,
@@ -57,6 +59,7 @@ class ThermalDiagnostics(
         val wakeLockHeld: Boolean,
         val relayConnected: Boolean,
         val helperReady: Boolean,
+        val heatMode: String = "normal",
     )
 
     fun recordEvent(tsMs: Long, kind: String, detail: String = "") {
@@ -81,6 +84,7 @@ class ThermalDiagnostics(
         val ha = heartbeatAlarms.get()
         val aa = adbConnectAttempts.get()
         val oc = observeCalls.get()
+        val polls = treePolls.get()
 
         synchronized(lock) {
             val hasPrev = lastSampleUptimeMs > 0L && input.uptimeMs > lastSampleUptimeMs
@@ -98,6 +102,8 @@ class ThermalDiagnostics(
                 .put("appCpuDeltaMs", cpuDeltaMs)
                 .put("appCpuPct", cpuPct)
                 .put("activeDisplays", input.activeDisplays)
+                .put("heatMode", input.heatMode)
+                .put("dTreePolls", if (hasPrev) polls - lastTreePolls else 0L)
                 .put("wakeLock", input.wakeLockHeld)
                 .put("relay", input.relayConnected)
                 .put("helper", input.helperReady)
@@ -131,6 +137,7 @@ class ThermalDiagnostics(
             lastHeartbeatAlarms = ha
             lastAdbConnectAttempts = aa
             lastObserveCalls = oc
+            lastTreePolls = polls
 
             if (samples.size >= maxSamples) samples.removeFirst()
             samples.addLast(obj)
@@ -146,6 +153,7 @@ class ThermalDiagnostics(
         .put("captureCalls", captureCalls.get())
         .put("actionsExecuted", actionsExecuted.get())
         .put("observeCalls", observeCalls.get())
+        .put("treePolls", treePolls.get())
         .put("relayReconnects", relayReconnects.get())
         .put("heartbeatAlarms", heartbeatAlarms.get())
         .put("adbConnectAttempts", adbConnectAttempts.get())

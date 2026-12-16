@@ -120,6 +120,7 @@ class ErrorCode:
     SLOT_OWNED = "slot_owned_by_other_task"
     INSTANCE_LIMIT = "app_instance_limit"
     INSTANCE_UNAVAILABLE = "app_instance_unavailable"
+    THERMAL_PAUSED = "thermal_paused"
     DISPLAY_POOL_FULL = "display_pool_full"
     UNSUPPORTED_BACKGROUND_ACTION = "unsupported_background_action"
     DEVICE_LOCKED = "device_locked"

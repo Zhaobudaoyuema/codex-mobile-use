@@ -2,6 +2,7 @@ package com.tianshangfei.mobileuse.background
 
 import android.content.Context
 import com.tianshangfei.mobileuse.core.TaskOwner
+import com.tianshangfei.mobileuse.core.HeatMode
 import android.os.SystemClock
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import java.util.concurrent.locks.ReentrantLock
@@ -70,7 +71,7 @@ class BackgroundDisplayPool(
     /**
      * 获取或分配指定 slot 的虚拟屏槽位；若已达并发上限（默认 3 块）返回 null。
      */
-    fun getOrCreateSlot(slotKey: String, owner: TaskOwner): Slot? = synchronized(poolLock) {
+    fun getOrCreateSlot(slotKey: String, owner: TaskOwner, heat: HeatMode): Slot? = synchronized(poolLock) {
         slots[slotKey]?.let {
             if (focusedSlotKey == null) {
                 focusedSlotKey = slotKey
@@ -78,8 +79,9 @@ class BackgroundDisplayPool(
             }
             return@synchronized it
         }
-        if (slots.size >= maxDisplays) return@synchronized null
-        val controller = BackgroundDisplayController(app, hub, diagnostics)
+        if (heat.pauseNewTasks || slots.size >= maxDisplays) return@synchronized null
+        // Count reservations too: two simultaneous launches must not both choose full resolution.
+        val controller = BackgroundDisplayController(app, hub, diagnostics, heat.compactDisplay(slots.isNotEmpty()))
         val slot = Slot(slotKey, owner, controller)
         slots[slotKey] = slot
         focusedSlotKey = slotKey

@@ -6,12 +6,17 @@ import kotlin.math.roundToInt
  * 虚拟屏空闲自动销毁、短窗口唤醒锁、分辨率缩放与后台保活恢复策略（纯 Kotlin，可 JVM 单测）。
  * - 空闲 3 分钟自动销毁虚拟屏，兼顾多轮对话续跑与省电/支付安全。
  * - WakeLock 仅在动作后 60 秒窗口内持有，空闲待命期允许 CPU 正常休眠。
- * - 虚拟屏按 0.7x 等比缩放（宽度上限 810px）并等比缩放 DPI，保持逻辑 dp 布局不变的同时减半 GPU 渲染量。
+ * - 新建屏按宽度上限 810px 或 640px 等比缩放 DPI，不调整运行中的屏。
  */
 object IdleDisplayPolicy {
     const val DEFAULT_IDLE_TIMEOUT_MS = 180_000L // 3 分钟无动作自动销毁虚拟屏
     const val ACTIVE_WAKELOCK_WINDOW_MS = 60_000L // 动作后 60 秒窗口内持锁，其余时间放 CPU 休眠
     const val PREVIEW_IDLE_FREEZE_MS = 15_000L // 15 秒无动作冻结悬浮窗刷帧，零额外 CPU/GPU 开销
+
+    fun shouldPreview(
+        shown: Boolean, expanded: Boolean, takeover: Boolean, interactive: Boolean,
+        hasFrame: Boolean, idleMs: Long,
+    ) = shown && expanded && !takeover && interactive && (!hasFrame || idleMs <= PREVIEW_IDLE_FREEZE_MS)
 
     fun shouldTeardown(
         hasActiveDisplay: Boolean,
@@ -80,18 +85,15 @@ object IdleDisplayPolicy {
 /** 虚拟屏轻量等比缩放计算（保持原屏宽高比与逻辑 dp 不变，显着降低多屏 GPU 与内存开销）。 */
 object VirtualDisplaySizing {
     const val MAX_VIRTUAL_WIDTH = 810
-    private const val MIN_SCALE = 0.65f
+    const val COMPACT_WIDTH = 640
     private const val MIN_DPI = 160
 
     data class Spec(val width: Int, val height: Int, val dpi: Int)
 
-    fun compute(rawWidth: Int, rawHeight: Int, rawDpi: Int): Spec {
+    fun compute(rawWidth: Int, rawHeight: Int, rawDpi: Int, compact: Boolean = false): Spec {
         require(rawWidth > 0 && rawHeight > 0 && rawDpi > 0) { "invalid display metrics" }
-        val scale = if (rawWidth > MAX_VIRTUAL_WIDTH) {
-            (MAX_VIRTUAL_WIDTH.toFloat() / rawWidth.toFloat()).coerceIn(MIN_SCALE, 1.0f)
-        } else {
-            1.0f
-        }
+        val limit = if (compact) COMPACT_WIDTH else MAX_VIRTUAL_WIDTH
+        val scale = minOf(1.0f, limit.toFloat() / rawWidth)
         val scaledW = makeEven((rawWidth * scale).roundToInt()).coerceAtLeast(320)
         val scaledH = makeEven((rawHeight * scale).roundToInt()).coerceAtLeast(480)
         val scaledDpi = (rawDpi * (scaledW.toFloat() / rawWidth.toFloat())).roundToInt().coerceAtLeast(MIN_DPI)

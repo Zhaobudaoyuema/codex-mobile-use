@@ -210,7 +210,7 @@ internal class VoiceSession(
                 // A progress signal for the dialing agent, never a reason to end a call.
                 if (remote && firstWritten && listening) firstSentenceSent = true
                 val caller = input.takeIf { listening }
-                if (route != null) tape?.frame(now - started, caller, route.acceptedAudio())
+                if (route != null) tape?.frame(now - started, caller, route.acceptedAudio(), output.reset)
                 val frame = caller ?: ByteArray(input.size)
                 if (ws.queueSize() > 32000 || !ws.send(DuplexProtocol.audio(frame))) return stop("网络拥堵，已停止")
                 if (route != null) {

@@ -19,6 +19,74 @@ class CallTapeTest {
         repeat(60) { frame(it * 20_000_000L, caller, ai) }
     }.finish()
 
+    private fun CallTape.bytes(): ByteArray {
+        val pcm = finish()
+        return ByteArray(pcm.size).also { data ->
+            pcm.pages.forEachIndexed { i, page ->
+                val offset = i * CallTape.PAGE
+                page.copyInto(data, offset, 0, minOf(page.size, data.size - offset))
+            }
+        }
+    }
+
+    @Test fun schedulingJitterDoesNotCutHolesInEitherChannel() {
+        fun record(extraNs: Long): ByteArray {
+            val tape = CallTape(true)
+            var now = 100_000_000L
+            repeat(500) { i ->
+                tape.frame(now, if (i < 75) null else caller, ai)
+                now += 20_000_000L + extraNs * (i % 5 + 1)
+            }
+            return tape.bytes()
+        }
+        assertArrayEquals(record(0), record(100_000))
+    }
+
+    @Test fun realGapSurvivesJitterWithoutSplittingSpeech() {
+        val tape = CallTape(true)
+        tape.frame(0, caller, ai)
+        tape.frame(20_500_000L, caller, ai)
+        tape.frame(100_500_000L, caller, ai)
+        val expected = CallTape(true).apply {
+            repeat(6) { i ->
+                val silent = i in 2..4
+                frame(i * 20_000_000L, if (silent) ByteArray(640) else caller,
+                    if (silent) ByteArray(960) else ai)
+            }
+        }
+        assertArrayEquals(expected.bytes(), tape.bytes())
+    }
+
+    @Test fun unevenPhoneWritesKeepTheSameWaveformWhenCaughtUp() {
+        val expected = CallTape(true).apply { repeat(4) { frame(it * 20_000_000L, caller, ai) } }
+        val actual = CallTape(true)
+        val all = ai + ai + ai + ai
+        actual.frame(0, caller, all.copyOfRange(0, 482))
+        actual.frame(20_000_000L, caller, ByteArray(0))
+        actual.frame(40_000_000L, caller, all.copyOfRange(482, 2404))
+        actual.frame(60_000_000L, caller, all.copyOfRange(2404, all.size))
+        assertArrayEquals(expected.bytes(), actual.bytes())
+    }
+
+    @Test fun delayedFirstWriteDoesNotShiftTheAssistantTrack() {
+        val expected = CallTape(true).apply { repeat(2) { frame(it * 20_000_000L, caller, ai) } }
+        val actual = CallTape(true)
+        actual.frame(0, caller, ByteArray(0))
+        actual.frame(20_000_000L, caller, ai + ai)
+        assertArrayEquals(expected.bytes(), actual.bytes())
+    }
+
+    @Test fun interruptedPlaybackDoesNotJoinNewAudioToDiscardedBacklog() {
+        val tape = CallTape(true)
+        tape.frame(0, caller, ai.copyOf(482))
+        tape.frame(20_300_000L, caller, wave(960, 3000), reset = true)
+        val pcm = ByteBuffer.wrap(tape.bytes()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(2560, pcm.capacity())
+        assertEquals(2000, pcm.getShort(160 * 4 + 2).toInt())
+        assertEquals(0, pcm.getShort(161 * 4 + 2).toInt())
+        assertEquals(3000, pcm.getShort(320 * 4 + 2).toInt())
+    }
+
     @Test fun timeAlignedChannelsIncludeGapsAndOnlyAcceptedAudio() {
         val tape = CallTape(true)
         tape.frame(0, null, ai)

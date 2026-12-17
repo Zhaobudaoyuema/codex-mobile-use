@@ -10,8 +10,13 @@ import java.nio.ByteOrder
  */
 internal class CallTape(val enabled: Boolean) {
     private val pages = ArrayList<ByteArray>()
+    private var lastNs = -1L
+    private var tickStart = 0
     private var callerEnd = 0
     private var aiEnd = 0
+    private var aiStarted = false
+    private var phase = 0
+    private var previous = 0
     private var closed = false
     private val caller = Level()
     private val assistant = Level()
@@ -43,29 +48,54 @@ internal class CallTape(val enabled: Boolean) {
     @Synchronized fun signal() = Signal(caller.state(RATE), assistant.state(24000))
 
     // Null input means the disclosure has not finished. Never save pre-notice caller audio.
-    @Synchronized fun frame(elapsedNs: Long, input: ByteArray?, accepted: ByteArray) {
+    @Synchronized fun frame(elapsedNs: Long, input: ByteArray?, accepted: ByteArray, reset: Boolean = false) {
         if (closed) return
         input?.let { caller.observe(it) }
         assistant.observe(accepted)
         if (!enabled) return
-        val at = (elapsedNs.coerceIn(0, DuplexProtocol.MAX_SECONDS * 1_000_000_000L) * RATE / 1_000_000_000L).toInt()
+        // Both tracks share one sample clock. Each exchange represents 20 ms,
+        // even when the worker wakes a fraction of a millisecond late. Only
+        // reinsert elapsed time when at least one whole exchange was missed.
+        val now = elapsedNs.coerceIn(0, DuplexProtocol.MAX_SECONDS * 1_000_000_000L)
+        val delta = now - lastNs
+        val gap = lastNs >= 0 && delta >= 2 * TICK_NS
+        tickStart = when {
+            lastNs < 0 -> samples(now)
+            gap -> tickStart + samples(delta)
+            else -> tickStart + TICK_SAMPLES
+        }
+        lastNs = now
+        if (gap || reset) endSegment()
         if (input != null) {
-            callerEnd = maxOf(at, callerEnd)
+            callerEnd = tickStart
             for (i in 0 until input.size / 2) put(callerEnd++, 0, sample(input, i))
         }
         if (accepted.isNotEmpty()) {
-            aiEnd = maxOf(at, aiEnd)
-            // 24 kHz mono to 16 kHz. Average over each interval of 1.5 source samples.
-            val count = accepted.size / 2
-            var i = 0
-            while (i < count) {
-                val a = sample(accepted, i)
-                val b = if (i + 1 < count) sample(accepted, i + 1) else a
-                put(aiEnd++, 2, (2 * a + b) / 3)
-                if (i + 2 < count) put(aiEnd++, 2, (b + 2 * sample(accepted, i + 2)) / 3)
-                i += 3
+            if (!aiStarted) {
+                // A first successful write can include earlier buffered ticks.
+                val extra = (accepted.size - DuplexProtocol.OUTPUT_BYTES).coerceAtLeast(0)
+                aiEnd = maxOf(aiEnd, tickStart - extra * TICK_SAMPLES / DuplexProtocol.OUTPUT_BYTES)
+                aiStarted = true
+            }
+            // The phone may accept part of a buffer and return the rest on
+            // the next write. Keep the 24 -> 16 kHz conversion across writes.
+            for (i in 0 until accepted.size / 2) {
+                val value = sample(accepted, i)
+                when (phase) {
+                    1 -> put(aiEnd++, 2, (2 * previous + value) / 3)
+                    2 -> put(aiEnd++, 2, (previous + 2 * value) / 3)
+                }
+                previous = value
+                phase = (phase + 1) % 3
             }
         }
+    }
+
+    private fun endSegment() {
+        if (phase == 1) put(aiEnd++, 2, previous)
+        previous = 0
+        phase = 0
+        aiStarted = false
     }
 
     private fun put(frame: Int, channel: Int, value: Int) {
@@ -79,6 +109,7 @@ internal class CallTape(val enabled: Boolean) {
 
     @Synchronized fun finish(): Pcm {
         closed = true
+        endSegment()
         val result = Pcm(pages.toList(), minOf(MAX_FRAMES, maxOf(aiEnd, callerEnd)) * 4)
         callerEnd = 0
         aiEnd = 0
@@ -101,6 +132,9 @@ internal class CallTape(val enabled: Boolean) {
 
     companion object {
         const val RATE = 16000
+        private const val TICK_SAMPLES = DuplexProtocol.INPUT_BYTES / 2
+        private const val TICK_NS = TICK_SAMPLES * 1_000_000_000L / RATE
+        private fun samples(ns: Long) = (ns * RATE / 1_000_000_000L).toInt()
         const val PAGE = RATE * 4
         const val MAX_FRAMES = RATE * DuplexProtocol.MAX_SECONDS
         private fun sample(data: ByteArray, i: Int) =

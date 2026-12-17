@@ -47,15 +47,14 @@ internal class VoiceKey(context: Context) {
 internal class PhoneCipher(private val alias: String) {
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     fun clear() = store().deleteEntry(alias)
-    fun encrypt(value: String): String {
-        val key = store().getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+    @Synchronized fun encryptionKey(): SecretKey =
+        store().getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256).build())
             generateKey()
         }
-        return encrypt(value, key)
-    }
+    fun encrypt(value: String): String = encrypt(value, encryptionKey())
 
     internal fun encrypt(value: String, key: SecretKey): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

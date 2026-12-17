@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal interface VoiceRoute {
     fun open(): String
     fun exchange(output: ReplyAudio.Output): ByteArray?
+    fun acceptedAudio(): ByteArray = ByteArray(0)
     fun pendingBytes(): Int = -1
     fun failure(): AudioIssue = AudioIssue.UNKNOWN
     fun close()
@@ -30,6 +31,7 @@ internal class VoiceSession(
     private val transcript: Transcript? = null,
     private val voice: String = DuplexProtocol.VIVI,
     private val retain: Boolean = transcript != null,
+    private val tape: CallTape? = null,
     private val captions: (String, String) -> Unit = { _, _ -> },
 ) : WebSocketListener() {
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
@@ -116,7 +118,7 @@ internal class VoiceSession(
     }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote, voice))) stop("连接已结束")
+        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote, voice, tape?.enabled == true))) stop("连接已结束")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -176,7 +178,7 @@ internal class VoiceSession(
             if (ready.get()) {
                 if (firstLine == null && cue != FirstTurn.Cue.WAIT) {
                     val line = if (route == null) "你好，这是语音连接测试。"
-                        else DuplexProtocol.firstLine(remote, retain, cue == FirstTurn.Cue.REPLY)
+                        else DuplexProtocol.firstLine(remote, retain, cue == FirstTurn.Cue.REPLY, tape?.enabled == true)
                     if (route != null) transcript?.greeting(line)
                     firstLine = line
                     if (!ws.send(DuplexProtocol.speak(line))) return stop("语音连接中断")
@@ -194,7 +196,10 @@ internal class VoiceSession(
                     if (!listening && seconds >= 15) return stop("语音提示未完成，已停止")
                     lastActivity = seconds
                 }
-                val frame = if (listening) input else ByteArray(input.size)
+                // Use exactly the same disclosure boundary for the local and provider tracks.
+                val caller = input.takeIf { listening }
+                if (route != null) tape?.frame(now - started, caller, route.acceptedAudio())
+                val frame = caller ?: ByteArray(input.size)
                 if (ws.queueSize() > 32000 || !ws.send(DuplexProtocol.audio(frame))) return stop("网络拥堵，已停止")
                 if (route != null) {
                     subtitles.consume()?.let { (caller, answer) -> captions(caller, answer) }

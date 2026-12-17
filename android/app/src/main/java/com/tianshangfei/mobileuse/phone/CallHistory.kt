@@ -159,6 +159,8 @@ internal data class CallRecord(
     val time: Long, val tail: String, val keepText: Boolean, val seconds: Long,
     val outcome: String, val lines: List<Transcript.Line>, val id: String = UUID.randomUUID().toString(),
     val answeredTime: Long = 0L,
+    val audio: String = "legacy",
+    val soundHint: String? = null,
 ) {
     fun summary(): String = when (val result = outcome.substringBefore(" · ")) {
         "对方挂断", "本机挂断", "本人接手", "未接通", "线路忙", "通话被拒绝", "通话受限", "挂断方不明", "已取消" -> result
@@ -172,6 +174,7 @@ internal data class CallRecord(
     }
 
     fun encode(): String = JSONObject().put("time", time).put("tail", tail.takeLast(4))
+        .put("audio", audio).put("soundHint", soundHint)
         .put("answeredTime", answeredTime).put("keepText", keepText).put("seconds", seconds)
         .put("outcome", outcome).put("lines", JSONArray().apply {
             if (keepText) lines.forEach { put(JSONArray().put(it.assistant).put(it.text).put(it.partial).put(it.delivery.name)) }
@@ -188,7 +191,8 @@ internal data class CallRecord(
                     Transcript.Line(row.getBoolean(0), row.getString(1), row.getBoolean(2),
                         Transcript.Delivery.values().firstOrNull { it.name == row.optString(3) }
                             ?: Transcript.Delivery.UNKNOWN)
-                }, id, obj.optLong("answeredTime"))
+                }, id, obj.optLong("answeredTime"), obj.optString("audio", "legacy"),
+                obj.opt("soundHint") as? String)
         }
 
         fun result(state: String, answered: Boolean): String = when (state) {
@@ -207,7 +211,7 @@ internal data class CallRecord(
     }
 }
 
-/** No system call log, no audio, no Relay access. All records share a single ordered I/O queue. */
+/** Local only. No system call log or Relay access. All records share a single ordered I/O queue. */
 internal object CallHistory {
     const val LIMIT = 100
     private val io = Executors.newSingleThreadExecutor()
@@ -221,17 +225,43 @@ internal object CallHistory {
     private var listener: (() -> Unit)? = null
     fun listen(onChange: (() -> Unit)?) { listener = onChange }
 
-    fun add(context: Context, record: CallRecord) {
+    fun keepAudio(c: Context) = settings(c).getBoolean("keep_audio", true)
+    fun setKeepAudio(c: Context, value: Boolean) = settings(c).edit().putBoolean("keep_audio", value).apply()
+    fun notice(c: Context) = (if (keepAudio(c)) "本机会加密保存双方录音。" else "本机不保存录音。") +
+        if (keepText(c)) "本机会加密保存双方原文。" else "本机不保存原文。"
+
+    private val recordingKey = PhoneCipher("phone.audio.v1")
+    private fun store(c: Context) = CallAudioStore(java.io.File(c.noBackupFilesDir, "call-audio"), recordingKey::encryptionKey)
+
+    fun playback(c: Context, id: String): CallAudioStore.Playback =
+        CallAudioStore.Playback(store(c).open(id))
+
+    fun add(context: Context, record: CallRecord, tape: CallTape) {
         val app = context.applicationContext
+        val pcm = tape.finish()
+        val key = record.time.toString() + "-" + record.id
         io.execute {
             val saved = runCatching {
-                val key = record.time.toString() + "-" + record.id
+                val files = store(app)
+                val audio = when {
+                    !tape.enabled || !keepAudio(app) -> "off"
+                    pcm.size == 0 -> "empty"
+                    runCatching { files.save(key, pcm) }.isSuccess -> "saved"
+                    else -> "failed"
+                }
+                val entry = record.copy(audio = audio, soundHint = tape.signal().hint())
                 val p = prefs(app)
-                val edit = p.edit().putString(key, cipher.encrypt(record.encode()))
+                val edit = p.edit().putString(key, cipher.encrypt(entry.encode()))
                 (p.all.keys + key).sortedDescending().drop(LIMIT).forEach { edit.remove(it) }
                 edit.commit()
             }.getOrDefault(false)
-            settings(app).edit().putBoolean("write_failed", !saved).apply()
+            pcm.clear()
+            val clean = runCatching {
+                val files = store(app)
+                if (!saved) files.remove(key)
+                files.prune(prefs(app).all.keys)
+            }.getOrDefault(false)
+            settings(app).edit().putBoolean("write_failed", !saved || !clean).apply()
             main.post { listener?.invoke() }
         }
     }
@@ -241,6 +271,7 @@ internal object CallHistory {
         io.execute {
             var error = settings(app).getBoolean("write_failed", false)
             val all = prefs(app).all.toSortedMap(reverseOrder())
+            if (!runCatching { store(app).prune(all.keys) }.getOrDefault(false)) error = true
             val entries = all.entries.take(limit).mapNotNull { (id, value) ->
                 runCatching { CallRecord.decode(id, cipher.decrypt(value as String)) }
                     .onFailure { error = true }.getOrNull()
@@ -253,7 +284,10 @@ internal object CallHistory {
         val app = context.applicationContext
         io.execute {
             val edit = prefs(app).edit()
-            val ok = (if (id == null) edit.clear() else edit.remove(id)).commit()
+            val ok = runCatching {
+                val removed = (if (id == null) edit.clear() else edit.remove(id)).commit()
+                removed && store(app).prune(prefs(app).all.keys)
+            }.getOrDefault(false)
             if (id == null && ok) settings(app).edit().remove("write_failed").apply()
             main.post { callback(ok) }
         }

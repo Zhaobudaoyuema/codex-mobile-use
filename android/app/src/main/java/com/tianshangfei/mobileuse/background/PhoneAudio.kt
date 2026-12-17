@@ -69,7 +69,7 @@ internal class PhoneAudio(private val context: Context) {
         return current != null
     }
 
-    @Synchronized fun exchange(owner: IBinder, playback: ByteArray, flush: Boolean): ByteArray? {
+    @Synchronized fun exchange(owner: IBinder, playback: ByteArray, flush: Boolean, includeWritten: Boolean = false): ByteArray? {
         val lease = current?.takeIf { it.owner === owner } ?: return null
         return try {
             val issue = lease.invalid() ?: if (playback.size != DuplexProtocol.OUTPUT_BYTES) AudioIssue.FRAME_SIZE else null
@@ -77,7 +77,7 @@ internal class PhoneAudio(private val context: Context) {
                 stopAll(issue)
                 return null
             }
-            lease.frame(playback, flush)
+            lease.frame(playback, flush, includeWritten)
         } catch (_: Exception) {
             stopAll(lease.failure)
             null
@@ -191,7 +191,7 @@ internal class PhoneAudio(private val context: Context) {
 
         val pendingBytes get() = window.pendingBytes
 
-        fun frame(bytes: ByteArray, flush: Boolean): ByteArray {
+        fun frame(bytes: ByteArray, flush: Boolean, includeWritten: Boolean): ByteArray {
             val down = checkNotNull(recorder)
             val up = checkNotNull(player)
             last = SystemClock.elapsedRealtime()
@@ -206,7 +206,13 @@ internal class PhoneAudio(private val context: Context) {
                 window.resetPlayback()
                 up.play()
             }
-            window.play(bytes) { up.write(it, 0, it.size, AudioTrack.WRITE_NON_BLOCKING) }?.let {
+            // Include only the accepted prefix, including any recovered short write.
+            var written = ByteArray(0)
+            window.play(bytes) { data ->
+                up.write(data, 0, data.size, AudioTrack.WRITE_NON_BLOCKING).also { n ->
+                    if (includeWritten && n > 0) written = data.copyOf(n)
+                }
+            }?.let {
                 failure = it
                 error(it.name)
             }
@@ -217,9 +223,13 @@ internal class PhoneAudio(private val context: Context) {
                 error(it.name)
             }
             filled += read
-            if (filled < input.size) return ByteArray(input.size)
-            filled = 0
-            return input.copyOf()
+            val packet = ByteArray(input.size + written.size)
+            if (filled == input.size) {
+                input.copyInto(packet)
+                filled = 0
+            }
+            written.copyInto(packet, input.size)
+            return packet
         }
 
         fun release() {

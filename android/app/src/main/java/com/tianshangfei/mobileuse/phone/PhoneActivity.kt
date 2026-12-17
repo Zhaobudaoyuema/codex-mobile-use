@@ -105,21 +105,14 @@ class PhoneActivity : Activity() {
                 runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
                     .onFailure { status.text = "请在系统设置中指定默认通话卡" }
             }
-            val retention = android.widget.Switch(this@PhoneActivity).apply {
-                text = "保存双方通话原文"
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 15f
-                minimumHeight = dp(48)
-                setPadding(dp(4), 0, dp(4), 0)
-                isChecked = CallHistory.keepText(this@PhoneActivity)
-                filterTouchesWhenObscured = true
-                setOnCheckedChangeListener { _, checked ->
-                    if (display?.displayId != android.view.Display.DEFAULT_DISPLAY) return@setOnCheckedChangeListener
-                    CallHistory.setKeepText(this@PhoneActivity, checked)
-                    status.text = if (checked) "新通话将加密保存原文" else "新通话只留概况，已有记录不变"
-                }
-            }
-            addView(retention)
+            addView(retentionSwitch("保存双方通话录音", CallHistory.keepAudio(this@PhoneActivity)) {
+                CallHistory.setKeepAudio(this@PhoneActivity, it)
+                status.text = if (it) "新通话将在本机加密保存录音" else "不再保存新录音，已有录音不变"
+            })
+            addView(retentionSwitch("保存双方通话原文", CallHistory.keepText(this@PhoneActivity)) {
+                CallHistory.setKeepText(this@PhoneActivity, it)
+                status.text = if (it) "新通话将加密保存原文" else "不再保存新原文，已有记录不变"
+            })
             addView(row().apply {
                 testButton = label("测试语音连接", 14, R.color.accent_dark).tap { toggleVoiceTest() }
                 addView(testButton, weight())
@@ -146,7 +139,7 @@ class PhoneActivity : Activity() {
             setPadding(dp(12), dp(4), dp(12), dp(4))
         }
         settings.addView(history)
-        settings.addView(label("最近 ${CallHistory.LIMIT} 通在本机加密保存。播放时读取小米系统录音，不复制、不上传。通话由豆包处理，双方文字会返回发起外拨的助手。", 12, R.color.text_secondary))
+        settings.addView(label("最近 ${CallHistory.LIMIT} 通在本机加密保存。AI 通话默认录音，可在管理中关闭。录音文件不上传。通话由豆包处理，双方文字会返回发起外拨的助手。", 12, R.color.text_secondary))
         val instructions = label("仅用于已接通的电话。请先征得对方同意，并在系统电话中静音。", 14, R.color.text_secondary)
         card("手动接管当前通话").apply {
             goal = input("例如，问清快递放在哪里，请对方稍后再联系。",
@@ -184,6 +177,20 @@ class PhoneActivity : Activity() {
             AgentAccess.apply(this, access, status, true)
         else status.text = "未授权电话权限，无法启用外拨"
     }
+
+    private fun retentionSwitch(title: String, initial: Boolean, changed: (Boolean) -> Unit) =
+        android.widget.Switch(this).apply {
+            text = title
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            minimumHeight = dp(48)
+            setPadding(dp(4), 0, dp(4), 0)
+            isChecked = initial
+            filterTouchesWhenObscured = true
+            setOnCheckedChangeListener { _, checked ->
+                if (display?.displayId == android.view.Display.DEFAULT_DISPLAY) changed(checked)
+            }
+        }
 
     private fun LinearLayout.setting(name: String, onClick: () -> Unit): TextView {
         val value = label("", 14, R.color.text_secondary).apply { maxWidth = dp(145) }
@@ -277,7 +284,14 @@ class PhoneActivity : Activity() {
         val body = column().apply {
             setPadding(dp(20), dp(8), dp(20), dp(12))
             addView(label(record.info() + "   ·   " + record.summary(), 13, R.color.text_secondary))
-            if (record.tail.isNotEmpty() && (record.seconds > 0 || record.answeredTime > 0)) addView(player.control)
+            when {
+                record.audio == "saved" -> addView(player.control)
+                record.audio == "failed" -> addView(label("录音保存失败，请检查手机剩余空间", 14, R.color.status_attention))
+                record.audio == "legacy" && record.tail.isNotEmpty() && record.seconds > 0 -> addView(player.control)
+                record.audio == "empty" && record.answeredTime > 0 -> addView(label("本次未收到通话音频", 14, R.color.text_secondary))
+                record.audio == "off" -> addView(label("本次未保存录音", 14, R.color.text_secondary))
+            }
+            record.soundHint?.let { addView(label(it, 13, R.color.status_attention)) }
             addView(label("通话原文", 17, bold = true))
             if (record.lines.isEmpty()) {
                 addView(label(if (!record.keepText) "本次未开启原文保存" else "本次没有收到转写文字", 14, R.color.text_secondary))
@@ -305,17 +319,23 @@ class PhoneActivity : Activity() {
     private inner class RecordingPlayer(private val record: CallRecord) {
         private var closed = false
         private var media: MediaPlayer? = null
-        val control = button("播放小米通话录音") { toggle() }
+        private val local = record.audio == "saved"
+        private var source: CallAudioStore.Playback? = null
+        val control = button(if (local) "播放双方录音" else "播放小米通话录音") { toggle() }
 
         fun release() {
             closed = true
             media?.release()
             media = null
+            runCatching { source?.close() }
+            source = null
         }
 
         private fun resetPlayer(message: String) {
             media?.release()
             media = null
+            runCatching { source?.close() }
+            source = null
             control.text = message
             control.isEnabled = true
         }
@@ -334,26 +354,32 @@ class PhoneActivity : Activity() {
                         it.start()
                         control.text = "暂停播放"
                     }
-                }.onFailure { resetPlayer("录音无法播放，请在系统电话中查看") }
+                }.onFailure { resetPlayer("录音无法播放") }
                 return
             }
-            val helper = BackgroundHelperHub.get(this@PhoneActivity).shellOrNull()
+            val helper = if (local) null else BackgroundHelperHub.get(this@PhoneActivity).shellOrNull()
                 ?: return resetPlayer("请先重连无线调试助手，再点此播放")
             control.isEnabled = false
-            control.text = "正在查找录音…"
+            control.text = "正在打开录音…"
             kotlin.concurrent.thread(name = "call-recording") {
+                val data = if (local) runCatching { CallHistory.playback(applicationContext, record.id) }.getOrNull() else null
                 val file = runCatching {
-                    helper.openCallRecording(record.time, record.answeredTime, record.tail)
+                    helper?.openCallRecording(record.time, record.answeredTime, record.tail)
                 }.getOrNull()
                 runOnUiThread {
                     file.use {
-                        if (!present()) return@runOnUiThread
-                        if (it == null) return@runOnUiThread resetPlayer("未匹配到录音，请在系统电话中查看")
+                        if (!present()) {
+                            data?.close()
+                            return@runOnUiThread
+                        }
+                        if (data == null && it == null) return@runOnUiThread resetPlayer(
+                            if (local) "录音无法读取" else "未匹配到录音，请在系统电话中查看")
+                        source = data
                         runCatching {
                             val audio = MediaPlayer()
                             media = audio
                             audio.setOnErrorListener { _, _, _ ->
-                                if (media === audio) resetPlayer("录音无法播放，请在系统电话中查看")
+                                if (media === audio) resetPlayer("录音无法播放")
                                 true
                             }
                             audio.setOnCompletionListener { if (media === audio) resetPlayer("重新播放") }
@@ -363,9 +389,10 @@ class PhoneActivity : Activity() {
                                     toggle()
                                 }
                             }
-                            audio.setDataSource(it.fileDescriptor)
+                            if (data != null) audio.setDataSource(data)
+                            else audio.setDataSource(checkNotNull(it).fileDescriptor)
                             audio.prepareAsync()
-                        }.onFailure { resetPlayer("录音无法播放，请在系统电话中查看") }
+                        }.onFailure { resetPlayer("录音无法播放") }
                     }
                 }
             }
@@ -374,7 +401,7 @@ class PhoneActivity : Activity() {
 
     private fun confirmDelete(id: String?) {
         AlertDialog.Builder(this).setTitle(if (id == null) "清空全部 AI 电话记录？" else "删除这条记录？")
-            .setMessage("将删除本机对应的通话记录和原文，无法恢复。系统电话里的记录和录音会保留。")
+            .setMessage("将删除本机对应的通话记录、原文和天上飞录音，无法恢复。系统电话里的记录和录音会保留。")
             .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ ->
                 CallHistory.delete(this, id) { success ->
                     if (!isDestroyed && foreground) {
@@ -426,7 +453,7 @@ class PhoneActivity : Activity() {
             goal.error = "请先写下本次交代"
             return
         }
-        val retentionNotice = if (CallHistory.keepText(this)) "本机会加密保存双方通话原文，请确认对方已同意转写和保存。" else "本机只保存通话概况。"
+        val retentionNotice = CallHistory.notice(this)
         confirmation = AlertDialog.Builder(this).setTitle("只接管当前这通电话？")
             .setMessage("请核对系统通话对象，确认只有一通已接通的非紧急电话，并已征得对方同意。\n\n本次交代和对方声音会实时发送给火山引擎，按量计费。${retentionNotice}离开此页、取消静音或满 5 分钟即停止，电话不会挂断。")
             .setNegativeButton("取消", null).setPositiveButton("对方已同意，启动") { _, _ -> beginManualCall() }.show()
@@ -500,6 +527,7 @@ class PhoneActivity : Activity() {
         val task = goal.text.toString().trim()
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(action.windowToken, 0)
         val transcript = if (CallHistory.keepText(this)) Transcript() else null
+        val tape = CallTape(CallHistory.keepAudio(this))
         val started = System.currentTimeMillis()
         val elapsed = android.os.SystemClock.elapsedRealtime()
         val run = VoiceSession(route, task, { message ->
@@ -507,7 +535,7 @@ class PhoneActivity : Activity() {
         }, { reason ->
             val text = transcript?.takeIf { CallHistory.keepText(this) }
             CallHistory.add(this, CallRecord(started, "", text != null,
-                (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, "通话结束", text?.snapshot().orEmpty()))
+                (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, "通话结束", text?.snapshot().orEmpty()), tape)
             runOnUiThread {
                 session = null
                 live.visibility = View.GONE
@@ -523,7 +551,7 @@ class PhoneActivity : Activity() {
                     status.text = reason + "。如需自己说话，请回系统电话取消静音。"
                 }
             }
-        }, voice = voiceId, transcript = transcript, captions = { caller, answer ->
+        }, voice = voiceId, tape = tape, transcript = transcript, captions = { caller, answer ->
             runOnUiThread {
                 if (session != null && foreground && !isDestroyed) {
                     heard.text = caller.ifBlank { "等待对方说话…" }

@@ -111,12 +111,15 @@ class VoiceSessionTest {
         var frames = 0
         var failureCode = AudioIssue.UNKNOWN
         var backlog = 0
+        private var accepted = ByteArray(0)
+        override fun acceptedAudio() = accepted
         override fun pendingBytes() = backlog
         override fun failure() = failureCode
         @Volatile var lost = false
         override fun open() = result
         override fun exchange(output: ReplyAudio.Output): ByteArray? {
             frames++
+            accepted = output.pcm.copyOf(output.pcm.size - backlog.coerceIn(0, output.pcm.size))
             if (lost) return null
             if (hello && frames <= 6) return ByteArray(640) { if (it % 4 == 1) 12 else 0 }
             return ByteArray(640) { 7 }
@@ -124,13 +127,13 @@ class VoiceSessionTest {
         override fun close() { closed++ }
     }
 
-    private inner class Run(val route: FakeRoute?, remote: Boolean = false, transcript: Transcript? = null) : WebSocket.Factory, WebSocket {
+    private inner class Run(val route: FakeRoute?, remote: Boolean = false, transcript: Transcript? = null, tape: CallTape? = null) : WebSocket.Factory, WebSocket {
         val events = CopyOnWriteArrayList<JSONObject>()
         val done = CountDownLatch(1)
         val sent = CountDownLatch(1)
         val speech = CountDownLatch(1)
         val heard = CountDownLatch(1)
-        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote, transcript = transcript)
+        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote, transcript = transcript, tape = tape)
         var result = ""
         var cancelled = false
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
@@ -352,5 +355,22 @@ class VoiceSessionTest {
         run.voice.stop()
         run.await()
         assertEquals(Transcript.Delivery.STARTED, transcript.snapshot().single().delivery)
+    }
+
+    @Test fun outboundRecordingIncludesGreetingButOmitsPreNoticeCallerAudio() {
+        val tape = CallTape(true)
+        val run = Run(FakeRoute(hello = true), true, tape = tape)
+        run.begin()
+        assertTrue(run.line().contains("录音"))
+        run.playLine()
+        run.voice.stop()
+        run.await()
+        val recording = tape.finish()
+        val bytes = recording.pages.reduce { a, b -> a + b }.copyOf(recording.size)
+        val left = bytes.indices.filter { it % 4 < 2 && bytes[it] != 0.toByte() }
+        val right = bytes.indices.filter { it % 4 >= 2 && bytes[it] != 0.toByte() }
+        assertTrue(right.isNotEmpty())
+        assertTrue(left.first() > right.last())
+        assertTrue(left.all { bytes[it] == 7.toByte() })
     }
 }

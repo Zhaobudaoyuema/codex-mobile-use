@@ -42,8 +42,7 @@ internal object AgentAccess {
             status.text = "请先在右上角「管理」中保存豆包语音密钥"
             return
         }
-        val retain = CallHistory.keepText(activity)
-        val notice = if (retain) "本机加密保存双方通话原文。" else "本机只保存通话概况。"
+        val notice = CallHistory.notice(activity)
         val prompt = AlertDialog.Builder(activity).setTitle("允许已配对的 Agent 直接打电话？")
             .setMessage("所有已配对电脑可设置外拨音色，并用默认 SIM 卡拨出普通国内电话，无需逐通确认，可能产生话费和模型费。请只配对可信电脑。\n\n允许电话权限，并通过无线调试助手注册本应用为通话伴侣，保留系统拨号器。接通后自动静音并向对方说明 AI 身份，对话由豆包处理，文字经中转返回发起任务。${notice}不会自动接听来电。可在此关闭。")
             .setNegativeButton("取消", null)

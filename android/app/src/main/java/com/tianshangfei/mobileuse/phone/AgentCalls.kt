@@ -58,6 +58,7 @@ internal object AgentCalls {
     ) {
         val retain = CallHistory.keepText(service)
         val transcript = Transcript()
+        val tape = CallTape(CallHistory.keepAudio(service))
         val token = UUID.randomUUID().toString()
         val started = now()
         var connected = 0L
@@ -81,6 +82,7 @@ internal object AgentCalls {
             .put("answered", connected > 0).put("elapsedSeconds", (now() - started) / 1000)
             .put("remoteSpeech", answers.joinToString("\n").takeLast(1600))
             .put("latestSpeech", speech).put("assistant", assistant)
+            .put("audioSignal", tape.signal().let { JSONObject().put("caller", it.caller).put("assistant", it.assistant) })
             .put("dialogue", transcript.report()).put("keepText", retain && CallHistory.keepText(service))
     }
 
@@ -258,7 +260,7 @@ internal object AgentCalls {
             }
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
-        }, remote = true, voice = j.voiceId, transcript = j.transcript, retain = j.retain, recognized = { line ->
+        }, remote = true, voice = j.voiceId, transcript = j.transcript, retain = j.retain, tape = j.tape, recognized = { line ->
             main.post {
                 if (current === j) {
                     if (j.answers.size == 12) j.answers.removeFirst()
@@ -367,7 +369,7 @@ internal object AgentCalls {
         val outcome = ending.summary(state, detail)
         CallHistory.add(j.service, CallRecord(j.time, j.number.takeLast(4), text != null,
             seconds, outcome.substringBefore(" · "), text?.snapshot().orEmpty(),
-            answeredTime = if (j.connected > 0) j.time + (j.connected - j.started) else 0L))
+            answeredTime = if (j.connected > 0) j.time + (j.connected - j.started) else 0L), j.tape)
         val report = ending.report(j.view()).put("reason", detail).put("outcome", outcome)
             .put("connectedSeconds", seconds).put("audioIssue", j.voice?.audioIssue?.name)
         results[j.owner] = report

@@ -40,4 +40,5 @@ interface IFlyShell {
     String voiceFrameFailure(IBinder owner) = 33;
     ParcelFileDescriptor openCallRecording(long dialTime, long answeredTime, String tail) = 34;
     int pendingVoiceBytes(IBinder owner) = 35;
+    byte[] exchangeVoicePacket(IBinder owner, in byte[] playback, boolean flush) = 36;
 }

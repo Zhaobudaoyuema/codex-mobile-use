@@ -35,6 +35,7 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".phone.PhoneActivity" android:exported="false" />
         <activity android:name=".wireless.WirelessDebugActivity" android:exported="false" />
         <activity
             android:name=".AuthorizedClientsActivity"

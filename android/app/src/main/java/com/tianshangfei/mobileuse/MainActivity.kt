@@ -143,6 +143,9 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.row_safety_gate).setOnClickListener {
             startActivity(Intent(this, SafetySettingsActivity::class.java))
         }
+        findViewById<View>(R.id.row_phone).setOnClickListener {
+            startActivity(Intent(this, com.tianshangfei.mobileuse.phone.PhoneActivity::class.java))
+        }
         findViewById<View>(R.id.row_audit_log).setOnClickListener {
             startActivity(Intent(this, AuditLogActivity::class.java))
         }

@@ -33,4 +33,7 @@ interface IFlyShell {
     String collectDiagnostics() = 26;
     String installApkFromFd(in ParcelFileDescriptor apkFd, long apkSize) = 27;
     String callAudioPreflight() = 28;
+    String openVoiceCall(IBinder owner) = 29;
+    byte[] exchangeVoiceFrame(IBinder owner, in byte[] playback, boolean flush) = 30;
+    void closeVoiceCall(IBinder owner) = 31;
 }

@@ -1,6 +1,9 @@
 # 第三方来源与许可
 
-后台虚拟屏最小实现参考并改编了以下源代码：
+以下实现使用了第三方开源代码。
+
+- **Mika**，`https://github.com/wangzan101/Mika`，版本 `604fcd6`，Copyright 2026 wangzan101，Apache License 2.0。
+  - `PhoneAudio.kt` 参考并改编了 ShellCallAudio 的电话上下行路由，改为单次前台授权、按帧交换，依赖用户手动静音。
 
 - **Mika**，`https://github.com/wangzan101/Mika`，参考版本 `ebb0e44`（0.1.33），Copyright 2026 wangzan101，Apache License 2.0。
   - `ShellContext.kt`：保留 Mika 文件中注明的 scrcpy 来源与版权。

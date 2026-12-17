@@ -607,7 +607,15 @@ class FlyShellService(
 
     override fun identity(): IntArray = intArrayOf(Process.myUid(), Process.myPid())
 
+    private val voice = PhoneAudio(context)
+
+    override fun openVoiceCall(owner: android.os.IBinder) = voice.open(owner)
+    override fun exchangeVoiceFrame(owner: android.os.IBinder, playback: ByteArray, flush: Boolean) =
+        voice.exchange(owner, playback, flush)
+    override fun closeVoiceCall(owner: android.os.IBinder) = voice.close(owner)
+
     override fun releaseAll() {
+        voice.stopAll()
         synchronized(displays) { displays.values.toList().also { displays.clear() } }.forEach { it.release() }
         audioMute.restoreAll()
     }

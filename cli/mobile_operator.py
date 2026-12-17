@@ -532,11 +532,22 @@ def phone_command(args):
         raise SystemExit("call commands require an explicit --task-id")
     if not operator_client_id() or not operator_private_key():
         raise SystemExit("call commands require a paired client")
-    kind = {"call-dial": "call.dial", "call-status": "call.status", "call-end": "call.end"}[args.command_name]
+    kind = {"call-dial": "call.dial", "call-status": "call.status", "call-end": "call.end", "call-voice": "call.voice"}[args.command_name]
     task = _task_fields(args)
     session = args.session_id or new_session_id()
     fields = {}
+    if kind == "call.voice":
+        fields.update(voice=args.voice, userDirected=args.user_directed)
+        if args.bind_owner_stdin:
+            if args.voice != "owner" or sys.stdin.isatty():
+                raise SystemExit("pipe the owner's speaker ID to --voice owner --bind-owner-stdin")
+            speaker = sys.stdin.read(128).strip()
+            if not re.fullmatch(r"S_[a-zA-Z0-9_-]{4,96}", speaker):
+                raise SystemExit("invalid speaker ID")
+            fields["ownerVoice"] = speaker
     if kind == "call.dial":
+        if args.voice:
+            fields["voice"] = args.voice
         number = re.sub(r"[ ()-]", "", args.number)
         if number.startswith("+86"):
             number = number[3:]
@@ -544,6 +555,18 @@ def phone_command(args):
                 or not args.goal.strip() or len(args.goal.encode("utf-16-le")) > 1000):
             raise SystemExit("expected a mainland mobile or landline with area code and a 1–500 character goal")
         fields.update(number=number, goal=args.goal.strip(), userDirected=args.user_directed)
+    if kind == "call.dial" and args.voice:
+        # Older phones ignore new dial fields. Check before placing an irreversible call.
+        probe = dict(type="call.status", actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task)
+        try:
+            status, body = _dispatch_raw(args.target_id, probe, timeout=22)
+            settings = body["result"]["voiceSettings"]
+            if status != 200 or body.get("status") != "ok" or not isinstance(settings, dict):
+                raise ValueError()
+        except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
+            raise SystemExit("voice selection not confirmed; check phone version and connection, no dial sent")
+        if args.voice == "owner" and settings.get("ownerConfigured") is not True:
+            raise SystemExit("owner voice not configured; no dial sent")
     deadline = time.monotonic() + getattr(args, "wait", 0)
     while True:
         action = dict(type=kind, actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task, **fields)
@@ -552,9 +575,12 @@ def phone_command(args):
         except (OSError, http.client.HTTPException, ValueError):
             status, body = 0, {}
         if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
-            print_json({"status": status, "body": body, "next": "call-status with the same --task-id; never retry a dial"})
+            hint = "call-status to verify voiceSettings" if kind == "call.voice" else "call-status with the same --task-id; never retry a dial"
+            print_json({"status": status, "body": body, "next": hint})
             return 1
         result = body.get("result") or {}
+        if kind == "call.voice" and result.get("defaultVoice") != args.voice:
+            raise SystemExit("voice change unconfirmed, check call-status")
         if not result.get("active") or time.monotonic() >= deadline:
             print_json({"status": status, "body": body})
             return 0
@@ -3111,15 +3137,22 @@ def build_parser():
     status = sub.add_parser("status", help="show one device status")
     status.add_argument("target_id")
 
-    for command in ("call-dial", "call-status", "call-end"):
+    for command in ("call-dial", "call-status", "call-end", "call-voice"):
         phone = sub.add_parser(command, help="signed SIM call for one explicitly authorized task")
         phone.add_argument("target_id")
+        if command in ("call-dial", "call-voice"):
+            phone.add_argument("--voice", choices=("owner", "vivi"), required=command == "call-voice",
+                               help="override this call only, or select the phone default with call-voice")
+        if command == "call-voice":
+            phone.add_argument("--bind-owner-stdin", action="store_true", help="bind your own speaker ID from stdin")
+            phone.add_argument("--user-directed", action="store_true", required=True,
+                               help="the owner requested this default voice change")
         if command == "call-dial":
             phone.add_argument("--number", required=True)
             phone.add_argument("--goal", required=True)
             phone.add_argument("--user-directed", action="store_true", required=True,
                                help="the user explicitly asked to call this exact number in this task")
-        if command != "call-end":
+        if command in ("call-dial", "call-status"):
             phone.add_argument("--wait", type=int, default=0, help="poll status for up to this many seconds")
 
     executor_status = sub.add_parser("device-status", help="query live executor and background-display status")
@@ -3451,7 +3484,7 @@ def main():
         return memory_show(args)
     if args.command_name == "review":
         return review(args)
-    if args.command_name in {"call-dial", "call-status", "call-end"}:
+    if args.command_name in {"call-dial", "call-status", "call-end", "call-voice"}:
         return phone_command(args)
     if args.command_name == "jev-status":
         print_json({"model": _JEV_MODEL, "configured": bool(_jev_key()), "goals": sorted(_JEV_LABELS)})

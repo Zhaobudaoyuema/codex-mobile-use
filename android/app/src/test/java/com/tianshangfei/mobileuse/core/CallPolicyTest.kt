@@ -11,6 +11,21 @@ class CallPolicyTest {
         .put("timeout", 10).put("taskKey", "a".repeat(32)).put("number", number)
         .put("userDirected", true).put("goal", "询问时间")
 
+    @Test fun voiceChangesCannotDialAndRawIdsCannotOverrideCalls() {
+        val set = dial().apply { put("type", "call.voice"); remove("number"); remove("goal"); put("voice", "owner") }
+        assertNull(ActionValidator.validate(set))
+        assertNull(ActionValidator.validate(set.put("ownerVoice", "S_example")))
+        for (field in listOf("number", "goal")) {
+            assertNotNull(ActionValidator.validate(JSONObject(set.toString()).put(field, "123")))
+        }
+        assertNotNull(ActionValidator.validate(set.put("userDirected", false)))
+        assertNotNull(ActionValidator.validate(set.put("userDirected", true).put("voice", "vivi")))
+        assertNull(ActionValidator.validate(dial().put("voice", "vivi")))
+        assertNull(ActionValidator.validate(dial().put("voice", "owner")))
+        assertNotNull(ActionValidator.validate(dial().put("ownerVoice", "S_example")))
+        assertNotNull(ActionValidator.validate(dial().put("voice", "S_example")))
+    }
+
     @Test fun onlyExplicitOrdinaryNumbers() {
         for (n in listOf("110", "120", "10086", "4001234567", "16812345678", "17951123456",
                 "01016812345", "+14155550101", "*21*13800000000#", "13800000000;1", "13800000000\n")) {

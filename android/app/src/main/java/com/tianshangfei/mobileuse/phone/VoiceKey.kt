@@ -23,6 +23,21 @@ internal class VoiceKey(context: Context) {
 
     fun read() = cipher.decrypt(requireNotNull(prefs.getString("sealed", null)))
 
+    val hasOwner get() = prefs.contains("owner")
+    val defaultVoice get() = prefs.getString("voice", null) ?: "vivi"
+
+    fun select(voice: String, ownerId: String?) {
+        val edit = prefs.edit()
+        if (ownerId != null) edit.putString("owner", cipher.encrypt(ownerId))
+        check(edit.putString("voice", voice).commit())
+    }
+
+    fun resolve(voice: String): String = when (voice) {
+        "owner" -> cipher.decrypt(requireNotNull(prefs.getString("owner", null)))
+        "vivi" -> DuplexProtocol.VIVI
+        else -> error("unknown_voice")
+    }
+
     fun clear() {
         cipher.clear()
         check(prefs.edit().clear().commit())

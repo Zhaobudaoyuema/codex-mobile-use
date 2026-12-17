@@ -6,9 +6,10 @@ package com.tianshangfei.mobileuse.core
  */
 object ActionType {
     const val CALL_DIAL = "call.dial"
+    const val CALL_VOICE = "call.voice"
     const val CALL_STATUS = "call.status"
     const val CALL_END = "call.end"
-    val CALLS = setOf(CALL_DIAL, CALL_STATUS, CALL_END)
+    val CALLS = setOf(CALL_DIAL, CALL_STATUS, CALL_END, CALL_VOICE)
     const val DEVICE_STATUS = "device.status"
     const val DEVICE_APPS = "device.apps"
     const val DEVICE_DIAGNOSTICS = "device.diagnostics"
@@ -37,7 +38,7 @@ object ActionType {
     const val UI_SCROLL_TO = "ui.scroll_to"
 
     val ALL = setOf(
-        CALL_DIAL, CALL_STATUS, CALL_END, DEVICE_STATUS, DEVICE_APPS, DEVICE_DIAGNOSTICS, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
+        CALL_DIAL, CALL_STATUS, CALL_END, CALL_VOICE, DEVICE_STATUS, DEVICE_APPS, DEVICE_DIAGNOSTICS, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
         DISPLAY_RELEASE, UI_OBSERVE, UI_WATCH, UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT,
         UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR, UI_LONG_PRESS,
         UI_BACK, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,

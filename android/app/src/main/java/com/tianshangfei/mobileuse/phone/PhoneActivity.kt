@@ -32,7 +32,6 @@ class PhoneActivity : Activity() {
     private lateinit var action: TextView
     private lateinit var content: LinearLayout
     private lateinit var goal: EditText
-    private lateinit var number: EditText
     private lateinit var live: LinearLayout
     private lateinit var heard: TextView
     private lateinit var spoken: TextView
@@ -63,7 +62,7 @@ class PhoneActivity : Activity() {
         root.addView(row().apply {
             addView(label("‹ 返回", 15, R.color.text_secondary).tap { finish() })
             addView(label("AI 电话", 19, bold = true).apply { gravity = Gravity.CENTER }, weight())
-            mode = label("手动接管", 14, R.color.text_secondary).tap { showManual(manual.visibility != View.VISIBLE) }
+            mode = label("管理", 14, R.color.text_secondary).tap { showManual(manual.visibility != View.VISIBLE) }
             addView(mode)
         })
         content = column()
@@ -86,13 +85,22 @@ class PhoneActivity : Activity() {
         manual = column().apply { visibility = View.GONE }
         content.addView(settings)
         content.addView(manual)
-        card("通话设置", settings).apply {
+        card("自动外拨", settings).apply {
+            access = button(AgentAccess.label(this@PhoneActivity)) {
+                AgentAccess.configure(this@PhoneActivity, access, status)
+            }.apply {
+                background = rounded(R.color.control_primary, 13)
+                setTextColor(getColor(R.color.surface))
+            }
+            addView(access)
+        }
+        card("服务与隐私", manual).apply {
             keyButton = setting("豆包 · Seeduplex 3.0") { editKey() }
             helperState = setting("无线调试助手") {
                 startActivity(Intent(this@PhoneActivity, com.tianshangfei.mobileuse.wireless.WirelessDebugActivity::class.java))
             }
             simState = setting("默认通话卡") {
-                runCatching { startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS)) }
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
                     .onFailure { status.text = "请在系统设置中指定默认通话卡" }
             }
             val retention = android.widget.Switch(this@PhoneActivity).apply {
@@ -110,13 +118,6 @@ class PhoneActivity : Activity() {
                 }
             }
             addView(retention)
-            access = button(AgentAccess.label(this@PhoneActivity)) {
-                AgentAccess.configure(this@PhoneActivity, access, status)
-            }.apply {
-                background = rounded(R.color.control_primary, 13)
-                setTextColor(getColor(R.color.surface))
-            }
-            addView(access, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
             addView(row().apply {
                 testButton = label("测试语音连接", 14, R.color.accent_dark).tap { toggleVoiceTest() }
                 addView(testButton, weight())
@@ -144,31 +145,8 @@ class PhoneActivity : Activity() {
         }
         settings.addView(history)
         settings.addView(label("最近 ${CallHistory.LIMIT} 通仅在本机加密保存，不保存录音。语音由豆包处理，外拨时对方答复会返回发起任务的助手。", 12, R.color.text_secondary))
-        manual.addView(label("手动接管", 16, bold = true))
-        val incoming = label("接听", 15, bold = true)
-        val dial = label("拨打", 15, bold = true)
-        manual.addView(row().apply {
-            background = rounded(R.color.surface_subtle, 14)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            addView(incoming, weight())
-            addView(dial, weight())
-        })
-        val instructions = label("", 14, R.color.text_secondary)
-        val dialCard = card("拨打号码")
-        number = input("输入手机或固定电话号码", InputType.TYPE_CLASS_PHONE, 24)
-        dialCard.addView(number)
-        dialCard.addView(button("在系统电话中确认拨打") { openDialer() })
-        fun select(out: Boolean) {
-            incoming.background = if (!out) rounded(R.color.surface, 11) else null
-            dial.background = if (out) rounded(R.color.surface, 11) else null
-            dialCard.visibility = if (out) View.VISIBLE else View.GONE
-            instructions.text = if (out) "在系统电话中拨出，接通后先告知对方并征得同意。点静音，再回到这里启动。"
-                else "自己接听电话，先告知对方并征得同意。点系统通话页的静音，再回到这里启动。"
-        }
-        incoming.tap { select(false) }
-        dial.tap { select(true) }
-        select(false)
-        card("本次交代").apply {
+        val instructions = label("仅用于已接通的电话。请先征得对方同意，并在系统电话中静音。", 14, R.color.text_secondary)
+        card("手动接管当前通话").apply {
             goal = input("例如，问清快递放在哪里，请对方稍后再联系。",
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, 500)
             goal.minLines = 2
@@ -231,7 +209,7 @@ class PhoneActivity : Activity() {
             val sim = getSystemService(android.telecom.TelecomManager::class.java)?.getDefaultOutgoingPhoneAccount("tel")
             val radio = sim?.let { getSystemService(android.telephony.TelephonyManager::class.java)?.createForPhoneAccountHandle(it) }
             when {
-                radio == null -> "去设置  ›"
+                radio == null -> "设置 → 移动网络  ›"
                 radio.isNetworkRoaming -> "漫游中  ›"
                 else -> radio.simOperatorName.orEmpty().take(10).ifBlank { "已设置" } + "  ›"
             }
@@ -242,7 +220,7 @@ class PhoneActivity : Activity() {
         if (session != null || voiceTest != null) return
         manual.visibility = if (show) View.VISIBLE else View.GONE
         settings.visibility = if (show) View.GONE else View.VISIBLE
-        mode.text = if (show) "设置与记录" else "手动接管"
+        mode.text = if (show) "记录" else "管理"
         action.visibility = manual.visibility
         status.text = ""
         scroll.scrollTo(0, 0)
@@ -359,19 +337,9 @@ class PhoneActivity : Activity() {
                 view.dismiss()
                 keyButton.text = keyLabel()
                 testResult.visibility = View.GONE
-                status.text = "已保存 · 请测试连接"
+                status.text = "密钥已保存"
             }.onFailure { field.error = "密钥保存失败，请重试" }
         }
-    }
-
-    private fun openDialer() {
-        val target = number.text.toString().replace(Regex("[ ()-]"), "")
-        if (!Regex("""\+?[0-9]{5,18}""").matches(target)) {
-            number.error = "请检查电话号码"
-            return
-        }
-        runCatching { startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", target, null))) }
-            .onFailure { status.text = "请使用系统电话手动拨号" }
     }
 
     private fun confirm() {
@@ -412,6 +380,8 @@ class PhoneActivity : Activity() {
         val credential = runCatching { key.read() }.getOrNull()?.takeIf(DuplexProtocol::validKey)
             ?: return showTestResult("无法读取密钥，请重新保存后再试", R.color.status_attention)
         val started = android.os.SystemClock.elapsedRealtime()
+        val voiceId = runCatching { key.resolve(key.defaultVoice) }.getOrNull()
+            ?: return showTestResult("请让 Agent 重新设置音色", R.color.status_attention)
         val probe = VoiceSession(null, "仅做语音连接测试。", {}, { reason ->
             val elapsed = android.os.SystemClock.elapsedRealtime() - started
             runOnUiThread {
@@ -421,6 +391,7 @@ class PhoneActivity : Activity() {
                 testButton.text = "重新测试"
                 mode.isEnabled = true
                 mode.alpha = 1f
+                action.isEnabled = true
                 val color = when (reason) {
                     VoiceSession.TEST_PASSED -> R.color.status_ok
                     VoiceSession.TEST_CANCELLED -> R.color.text_secondary
@@ -428,10 +399,11 @@ class PhoneActivity : Activity() {
                 }
                 showTestResult(VoiceSession.testMessage(reason, elapsed), color)
             }
-        })
+        }, voice = voiceId)
         voiceTest = probe
         mode.isEnabled = false
         mode.alpha = 0.45f
+        action.isEnabled = false
         testButton.text = "停止测试"
         showTestResult("正在连接豆包，等待语音返回…", R.color.text_secondary)
         probe.start(credential)
@@ -444,6 +416,8 @@ class PhoneActivity : Activity() {
             ?: return run { status.text = "请重新保存密钥" }
         val helper = BackgroundHelperHub.get(this).shellOrNull()
             ?: return run { status.text = "请先重连无线调试后台助手" }
+        val voiceId = runCatching { key.resolve(key.defaultVoice) }.getOrNull()
+            ?: return run { status.text = "请让 Agent 重新设置音色" }
         val route = LocalCallRoute(helper)
         val task = goal.text.toString().trim()
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(action.windowToken, 0)
@@ -471,7 +445,7 @@ class PhoneActivity : Activity() {
                     status.text = reason + "。如需自己说话，请回系统电话取消静音。"
                 }
             }
-        }, transcript = transcript, captions = { caller, answer ->
+        }, voice = voiceId, transcript = transcript, captions = { caller, answer ->
             runOnUiThread {
                 if (session != null && foreground && !isDestroyed) {
                     heard.text = caller.ifBlank { "等待对方说话…" }

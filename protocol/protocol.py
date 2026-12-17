@@ -16,9 +16,10 @@ class ActionType:
     """动作类型。P0 最小闭环集合。"""
 
     CALL_DIAL = "call.dial"
+    CALL_VOICE = "call.voice"
     CALL_STATUS = "call.status"
     CALL_END = "call.end"
-    CALLS = frozenset({CALL_DIAL, CALL_STATUS, CALL_END})
+    CALLS = frozenset({CALL_DIAL, CALL_STATUS, CALL_END, CALL_VOICE})
     DEVICE_STATUS = "device.status"
     DEVICE_APPS = "device.apps"
     DEVICE_DIAGNOSTICS = "device.diagnostics"
@@ -87,7 +88,7 @@ class ActionType:
             UI_TAP, UI_DOUBLE_TAP, UI_SWIPE, UI_INPUT, UI_CLIPBOARD_SET, UI_CLIPBOARD_CLEAR,
             UI_LONG_PRESS, UI_BACK, APP_LAUNCH, APP_OPEN_URL, APP_TAKE_FROM_MAIN, APP_HANDOFF_TO_MAIN,
             DISPLAY_RELEASE, UI_HOME, UI_RECENTS, UI_NOTIFICATIONS, UI_QUICK_SETTINGS,
-            UI_BATCH, UI_KEY, UI_SCROLL_TO, CALL_DIAL, CALL_END,
+            UI_BATCH, UI_KEY, UI_SCROLL_TO, CALL_DIAL, CALL_END, CALL_VOICE,
         }
     )
 
@@ -199,6 +200,16 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         task = action.get("taskKey")
         if not isinstance(task, str) or not re.fullmatch("[a-f0-9]{32}", task):
             return {"code": ErrorCode.INVALID_ACTION, "message": "call requires a task"}
+        setting = action_type == ActionType.CALL_VOICE
+        if setting and (action.get("userDirected") is not True or "number" in action or "goal" in action):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "invalid voice request"}
+        if setting or "voice" in action:
+            if (not setting and action_type != ActionType.CALL_DIAL) or action.get("voice") not in ("owner", "vivi"):
+                return {"code": ErrorCode.INVALID_ACTION, "message": "invalid voice"}
+        if "ownerVoice" in action and (
+                not setting or action.get("voice") != "owner" or not isinstance(action["ownerVoice"], str)
+                or not re.fullmatch(r"S_[a-zA-Z0-9_-]{4,96}", action["ownerVoice"])):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "invalid owner voice"}
         if action_type == ActionType.CALL_DIAL:
             number, goal = action.get("number"), action.get("goal")
             if (not isinstance(number, str) or not re.fullmatch(r"(?:1[3-9][0-9]{9}|0(?:10|2[0-57-9]|[3-9][0-9]{2})[2-8][0-9]{6,7})", number)

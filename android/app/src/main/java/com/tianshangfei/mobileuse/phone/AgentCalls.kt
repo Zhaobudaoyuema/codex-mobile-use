@@ -54,7 +54,7 @@ internal object AgentCalls {
     private class Job(
         val service: MobileUseForegroundService, val owner: TaskOwner, val number: String,
         val goal: String, val sim: PhoneAccountHandle, val authorized: () -> Boolean,
-        val source: String, val time: Long,
+        val source: String, val time: Long, val voiceName: String, val voiceId: String,
     ) {
         val transcript = if (CallHistory.keepText(service)) Transcript() else null
         val token = UUID.randomUUID().toString()
@@ -72,21 +72,41 @@ internal object AgentCalls {
         var assistant = ""
         val answers = ArrayDeque<String>()
 
-        fun view() = JSONObject().put("active", current === this).put("state", state)
+        fun view() = JSONObject().put("voice", voiceName).put("active", current === this).put("state", state)
             .put("answered", connected > 0).put("elapsedSeconds", (now() - started) / 1000)
             .put("remoteSpeech", answers.joinToString("\n").takeLast(1600))
             .put("latestSpeech", speech).put("assistant", assistant)
     }
+
+    private fun voiceStatus(key: VoiceKey) = JSONObject()
+        .put("defaultVoice", key.defaultVoice).put("ownerConfigured", key.hasOwner)
 
     fun run(service: MobileUseForegroundService, owner: TaskOwner, action: JSONObject, source: String, authorized: () -> Boolean): JSONObject {
         val deadline = now() + 7000
         val request = FutureTask {
             val job = current?.takeIf { it.owner == owner }
             when (action.getString("type")) {
-                ActionType.CALL_STATUS -> job?.view() ?: results[owner] ?: JSONObject()
+                ActionType.CALL_VOICE -> {
+                    val key = VoiceKey(service)
+                    val name = action.getString("voice")
+                    val binding = action.opt("ownerVoice") as? String
+                    when {
+                        current != null -> fail("phone_busy")
+                        !authorized() || now() > deadline -> fail("call_not_authorized")
+                        !AgentAccess.ready(service) -> fail("enable_agent_calls_on_phone")
+                        !key.configured -> fail("missing_voice_key")
+                        name == "owner" && binding == null && !key.hasOwner -> fail("owner_voice_missing")
+                        else -> runCatching {
+                            key.select(name, binding)
+                            voiceStatus(key)
+                        }.getOrElse { fail("voice_save_failed") }
+                    }
+                }
+                ActionType.CALL_STATUS -> (job?.view() ?: results[owner] ?: JSONObject()
                     .put("active", false).put("state", "unknown").put("enabled", AgentAccess.ready(service))
                     .put("keyConfigured", VoiceKey(service).configured)
-                    .put("helperReady", BackgroundHelperHub.get(service).ready)
+                    .put("helperReady", BackgroundHelperHub.get(service).ready))
+                    .put("voiceSettings", voiceStatus(VoiceKey(service)))
                 ActionType.CALL_END -> if (job == null) results[owner] ?: fail("no_owned_call")
                     else {
                         job.ending = true
@@ -114,6 +134,9 @@ internal object AgentCalls {
         if (!AgentAccess.ready(s)) return fail("enable_agent_calls_on_phone")
         if (!BackgroundHelperHub.get(s).ready) return fail("helper_unavailable")
         if (!CallPolicy.valid(action)) return fail("invalid_call")
+        val voices = VoiceKey(s)
+        val name = action.optString("voice", voices.defaultVoice)
+        val voiceId = runCatching { voices.resolve(name) }.getOrNull() ?: return fail("owner_voice_missing")
         val number = action.getString("number")
         val tel = s.getSystemService(TelecomManager::class.java) ?: return fail("no_telecom")
         val sim = tel.getDefaultOutgoingPhoneAccount("tel") ?: return fail("choose_default_sim")
@@ -133,7 +156,7 @@ internal object AgentCalls {
         val recent = ledger.all.filterValues { it is Long && wall - it < 86400000L }
         if (id in recent) return fail("already_dialed")
         if (recent.size >= 100 || recent.values.any { wall - (it as Long) < 15000 }) return fail("dial_rate_limit")
-        val job = Job(s, owner, number, action.getString("goal"), sim, authorized, source.ifBlank { "已配对电脑" }, wall)
+        val job = Job(s, owner, number, action.getString("goal"), sim, authorized, source.ifBlank { "已配对电脑" }, wall, name, voiceId)
         val extras = Bundle().apply {
             putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, sim)
             putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply { putString(TAG, job.token) })
@@ -225,7 +248,7 @@ internal object AgentCalls {
             }
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
-        }, remote = true, transcript = j.transcript, recognized = { line ->
+        }, remote = true, voice = j.voiceId, transcript = j.transcript, recognized = { line ->
             main.post {
                 if (current === j) {
                     if (j.answers.size == 12) j.answers.removeFirst()

@@ -26,6 +26,7 @@ internal class VoiceSession(
     private val remote: Boolean = false,
     private val recognized: (String) -> Unit = {},
     private val transcript: Transcript? = null,
+    private val voice: String = DuplexProtocol.VIVI,
     private val captions: (String, String) -> Unit = { _, _ -> },
 ) : WebSocketListener() {
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
@@ -75,7 +76,7 @@ internal class VoiceSession(
     }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote))) stop("连接已结束")
+        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote, voice))) stop("连接已结束")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {

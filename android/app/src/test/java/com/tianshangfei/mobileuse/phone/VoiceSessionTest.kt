@@ -206,6 +206,16 @@ class VoiceSessionTest {
         }
     }
 
+    @Test fun personalVoiceOnlyChangesSessionOutput() {
+        fun session(voice: String) = JSONObject(DuplexProtocol.create("test", true, voice)).getJSONObject("session")
+        val personal = session("S_example")
+        val standard = session(DuplexProtocol.VIVI)
+        assertEquals("S_example", personal.getJSONObject("audio").getJSONObject("output").getString("voice"))
+        assertEquals("zh_female_vv_jupiter_bigtts", standard.getJSONObject("audio").getJSONObject("output").getString("voice"))
+        assertEquals(standard.getString("instructions"), personal.getString("instructions"))
+        assertTrue(personal.getString("instructions").contains("不冒充机主"))
+    }
+
     @Test fun connectivityTestStaysInSettingsAndNeverTouchesCallState() {
         val ui = File("src/main/java/com/tianshangfei/mobileuse/phone/PhoneActivity.kt").readText()
         val probe = ui.substringAfter("private fun toggleVoiceTest()").substringBefore("private fun beginManualCall()")
@@ -303,7 +313,9 @@ class VoiceSessionTest {
     @Test fun onlyUserCanStartAndLeavingScreenStopsAudio() {
         val root = File("src/main/java/com/tianshangfei/mobileuse")
         val ui = File(root,"phone/PhoneActivity.kt").readText()
-        assertTrue(ui.contains("Intent.ACTION_DIAL"))
+        assertFalse(ui.contains("Intent.ACTION_DIAL"))
+        assertFalse(ui.contains("拨打号码"))
+        assertTrue(ui.contains("key.resolve(key.defaultVoice)"))
         assertFalse(ui.contains("Intent.ACTION_CALL"))
         assertTrue(ui.substringAfter("override fun onPause()").substringBefore("super.onPause()").contains("stop()"))
         assertTrue(ui.contains("FLAG_SECURE"))

@@ -233,6 +233,12 @@ def test_call_binding_and_result_isolation(monkeypatch):
             for n, kind in enumerate(("call.dial", "call.status", "call.end"), 1):
                 result = await send(sign_action(target, dict(base, type=kind), "22"*32, client_id="abc"))
                 assert result.json()["result"]["turn"] == n
+            change = dict(type="call.voice", taskKey="b"*32, userDirected=True, voice="owner",
+                          ownerVoice="S_example", actionId="act-voice", sessionId="voice", timeout=10)
+            assert (await send(change)).status_code == 403
+            signed = sign_action(target, change, "22"*32, client_id="abc")
+            assert (await send(dict(signed, ownerVoice="S_changed"))).status_code == 400
+            assert (await send(signed)).status_code == 200
             assert not relay._idempotency
-            assert ws.sent == ["call.dial", "call.status", "call.end"]
+            assert ws.sent == ["call.dial", "call.status", "call.end", "call.voice"]
     asyncio.run(run())

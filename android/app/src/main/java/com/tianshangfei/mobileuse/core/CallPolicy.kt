@@ -5,6 +5,18 @@ import org.json.JSONObject
 internal object CallPolicy {
     private val ordinary = Regex("(?:1[3-9][0-9]{9}|0(?:10|2[0-57-9]|[3-9][0-9]{2})[2-8][0-9]{6,7})")
 
+    private val ownerId = Regex("S_[a-zA-Z0-9_-]{4,96}")
+
+    fun validVoice(action: JSONObject): Boolean {
+        val setting = action.optString("type") == ActionType.CALL_VOICE
+        if (setting && (action.opt("userDirected") != true || action.has("number") || action.has("goal"))) return false
+        if (action.has("ownerVoice") && (!setting || action.opt("voice") != "owner" ||
+                !ownerId.matches(action.opt("ownerVoice") as? String ?: return false))) return false
+        if (!action.has("voice")) return !setting
+        return (setting || action.optString("type") == ActionType.CALL_DIAL) &&
+            (action.opt("voice") == "owner" || action.opt("voice") == "vivi")
+    }
+
     fun valid(action: JSONObject): Boolean {
         val number = action.opt("number") as? String ?: return false
         val goal = action.opt("goal") as? String ?: return false

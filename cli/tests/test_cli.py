@@ -1883,3 +1883,36 @@ def test_phone_only_dials_once(monkeypatch):
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", offline)
     assert mobile_operator.phone_command(_parse(prefix + dial)) == 1
     assert len(seen) == 1
+
+
+def test_voice_settings_are_signed_separately_and_never_dial(monkeypatch, capsys):
+    import io
+    seen = []
+
+    def dispatch(target, action, timeout):
+        seen.append(action)
+        return 200, {"status": "ok", "result": {"defaultVoice": action.get("voice"), "voiceSettings": {"ownerConfigured": False}}}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
+    monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
+    monkeypatch.setattr(mobile_operator.sys, "stdin", io.StringIO("S_example\n"))
+    cmd = ["--task-id", "config", "call-voice", "dev", "--voice", "owner", "--bind-owner-stdin"]
+    with pytest.raises(SystemExit):
+        _parse(cmd)
+    assert mobile_operator.phone_command(_parse(cmd + ["--user-directed"])) == 0
+    assert "S_example" not in capsys.readouterr().out
+    assert len(seen) == 1 and seen[0]["type"] == "call.voice" and seen[0]["ownerVoice"] == "S_example"
+    assert not {"number", "goal"} & set(seen[0])
+    for voice in ([], ["--voice", "vivi"]):
+        params = ["--task-id", "dial", "call-dial", "dev", "--number", "13800000000",
+                  "--goal", "test", "--user-directed"] + voice
+        assert mobile_operator.phone_command(_parse(params)) == 0
+    assert "voice" not in seen[1] and seen[2]["type"] == "call.status"
+    assert seen[3]["voice"] == "vivi" and "ownerVoice" not in seen[3]
+    with pytest.raises(SystemExit, match="no dial sent"):
+        mobile_operator.phone_command(_parse(params[:-1] + ["owner"]))
+    assert seen[-1]["type"] == "call.status"
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", lambda *a, **k: (200, {"status": "ok", "result": {}}))
+    with pytest.raises(SystemExit, match="no dial sent"):
+        mobile_operator.phone_command(_parse(params))

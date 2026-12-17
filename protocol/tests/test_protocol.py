@@ -184,3 +184,17 @@ def test_call_payload():
         assert validate_action(dict(a, **{k: v}))
     assert not validate_action(_base("call.status", taskKey="0"*32))
     assert validate_action(_base("call.end"))
+
+
+def test_voice_is_a_separate_directed_change():
+    change = _base("call.voice", taskKey="a"*32, userDirected=True, voice="owner", ownerVoice="S_example")
+    assert not validate_action(change)
+    for extra in (dict(number="13800000000"), dict(goal="test"), dict(userDirected=False), dict(voice="vivi"),
+                  dict(ownerVoice="S_bad\n"), dict(ownerVoice=12), dict(voice=None)):
+        assert validate_action(dict(change, **extra))
+    dial = _base("call.dial", taskKey="a"*32, userDirected=True, number="13800000000", goal="test")
+    for voice in ("vivi", "owner"):
+        assert not validate_action(dict(dial, voice=voice))
+    assert validate_action(dict(dial, ownerVoice="S_example"))
+    assert validate_action(dict(dial, voice="S_example"))
+    assert validate_action(_base("call.status", taskKey="a"*32, voice="owner"))

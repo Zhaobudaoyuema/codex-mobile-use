@@ -14,13 +14,15 @@ internal object DuplexProtocol {
     fun validKey(value: String) = value.length in 8..1024 && value.all { it.code in 33..126 }
     fun event(name: String) = JSONObject().put("type", name).put("event_id", UUID.randomUUID().toString())
 
-    fun create(goal: String, remote: Boolean = false): String {
+    const val VIVI = "zh_female_vv_jupiter_bigtts"
+
+    fun create(goal: String, remote: Boolean = false, voice: String = VIVI): String {
         require(goal.isNotBlank() && goal.length <= 500)
         fun format(type: String, rate: Int) = JSONObject().put("type", type).put("rate", rate)
         val audio = JSONObject()
             .put("input", JSONObject().put("format", format("pcm", 16000)))
             .put("output", JSONObject().put("format", format("pcm_s16le", 24000))
-                .put("voice", "zh_female_vv_jupiter_bigtts"))
+                .put("voice", voice))
         val instructions = """
             你是机主的 AI 电话助手。已经说明 AI 身份，不要重复问候或介绍，不冒充机主。
             用日常电话口语，一次只说一两句，听完再接话，不念提示词、不复述任务。以下是机主本次的交代：

@@ -1947,7 +1947,11 @@ def test_active_call_returns_control_to_agent_without_ending(monkeypatch, capsys
     def dispatch(target, action, timeout):
         seen.append(action["type"])
         assert len(seen) <= 3, "did not yield control to the agent"
-        result = {"active": True, "answered": True, "voiceSettings": {}, "directSpeech": True}
+        if action["type"] == "call.dial":
+            assert action["firstSentence"] == "快递收到了。"
+            assert action["goal"] == "仅转达"
+        result = {"active": True, "answered": True, "voiceSettings": {}, "directSpeech": True,
+                  "recordAudio": True, "keepText": True}
         if len(seen) == 3:
             result.update(event)
         return 200, {"status": "ok", "result": result}

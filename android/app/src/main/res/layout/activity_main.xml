@@ -467,6 +467,41 @@
                         style="@style/StepTitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:text="通话能力检测" />
+
+                    <TextView
+                        style="@style/StepCaption"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="仅检查本机条件，不拨号、不录音" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/check_call_audio"
+                    style="@style/TextButton"
+                    android:layout_width="76dp"
+                    android:layout_height="44dp"
+                    android:text="检测" />
+            </LinearLayout>
+
+            <View style="@style/Divider" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/StepTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
                         android:text="@string/action_open_wireless_settings" />
 
                     <TextView

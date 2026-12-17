@@ -859,6 +859,9 @@ class FlyShellService(
         }
     }
 
+    // A separate local-only call. No phone data is added to Relay diagnostics.
+    override fun callAudioPreflight(): String = CallAudioProbe.inspect(context).toString()
+
     override fun collectDiagnostics(): String {
         val root = JSONObject()
         root.put("helperPid", Process.myPid())

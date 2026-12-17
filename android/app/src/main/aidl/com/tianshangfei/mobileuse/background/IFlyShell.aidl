@@ -32,4 +32,5 @@ interface IFlyShell {
     String packagesOnDisplay(int displayId) = 25;
     String collectDiagnostics() = 26;
     String installApkFromFd(in ParcelFileDescriptor apkFd, long apkSize) = 27;
+    String callAudioPreflight() = 28;
 }

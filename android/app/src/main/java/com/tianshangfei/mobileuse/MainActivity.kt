@@ -146,6 +146,9 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.row_audit_log).setOnClickListener {
             startActivity(Intent(this, AuditLogActivity::class.java))
         }
+        findViewById<Button>(R.id.check_call_audio).setOnClickListener { button ->
+            CallAudioCheck.show(this, button)
+        }
         findViewById<Button>(R.id.open_self_check).setOnClickListener {
             startActivity(Intent(this, SelfCheckActivity::class.java))
         }

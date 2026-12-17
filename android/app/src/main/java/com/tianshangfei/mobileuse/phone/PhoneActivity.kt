@@ -504,7 +504,7 @@ class PhoneActivity : Activity() {
                 }
                 showTestResult(VoiceSession.testMessage(reason, elapsed), color)
             }
-        }, voice = voiceId)
+        }, voice = voiceId, speech = key.speech)
         voiceTest = probe
         mode.isEnabled = false
         mode.alpha = 0.45f
@@ -551,7 +551,7 @@ class PhoneActivity : Activity() {
                     status.text = reason + "。如需自己说话，请回系统电话取消静音。"
                 }
             }
-        }, voice = voiceId, tape = tape, transcript = transcript, captions = { caller, answer ->
+        }, voice = voiceId, speech = key.speech, tape = tape, transcript = transcript, captions = { caller, answer ->
             runOnUiThread {
                 if (session != null && foreground && !isDestroyed) {
                     heard.text = caller.ifBlank { "等待对方说话…" }

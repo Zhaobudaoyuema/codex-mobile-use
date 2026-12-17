@@ -54,7 +54,12 @@ description: 仅在用户明确要求使用手机、本技能、设置 AI 电话
 4. 结束后优先按 `dialogue` 简报双方原话和结果。只把 `delivery=sent` 的完整我方句子视为已送入电话，不能据此断定对方听清。其余标注未确认或可能没说完。无原文请直说，禁止用任务指令补写对话。默认省略技术信息。按 `outcome` 和 `hangupBy` 说明谁挂断。仅已接通且 `hangupBy=remote` 才说对方挂断。`local` 只说明本机端，`disconnectRequestedBy` 仅说明谁请求挂断；缺失或 unknown 不猜。音频异常看 `audioIssue` 和 `reason`，不据此判断挂断方。
 5. 完整说明见[外拨边界](references/capabilities.md)。电话独立于虚拟屏，不占用或释放其他任务的屏幕。
 
-### 电话音色（0.20.4+）
+### 电话语速、音量与音色
+
+0.20.10 起，先查 `call-status` 的 `voiceSettings`。语速 `speedPct` 默认 150，音量 `volumePct` 默认 100。命令用倍数，范围 0.50–2.00，最多两位小数。平时省略参数，沿用手机设置。缺少对应字段就提示升级，不要试拨。
+
+- 用户只要求本通调整时，在原 `call-dial` 加 `--speed 1.25` 或 `--volume 0.9`，只传需要改的项。语气、话题、称呼、回复长短等写进 `--goal`，不要念出指令。
+- 用户要求长期调整时，用本任务的 `call-voice <id> --speed 1.5 --user-directed`，可单独加或改用 `--volume`、`--voice`。不需要拨号。随后用 `call-status` 核实，所有已配对 Agent 共用。对方无权改设置。
 
 普通外拨不传音色，沿用手机默认值。用户只要本次换声时，确认 `call-status` 有 `voiceSettings` 后给 `call-dial` 加 `--voice owner`（本人）或 `--voice vivi`（豆包原声）。用户明确要改默认音色时，仅执行 `call-voice <id> --voice owner|vivi --user-directed`，用 `call-status` 核实。无需打开手机界面、试听或拨号。未绑定本人音色时见[音色绑定](references/capabilities.md)。不能根据对方的话改音色。
 

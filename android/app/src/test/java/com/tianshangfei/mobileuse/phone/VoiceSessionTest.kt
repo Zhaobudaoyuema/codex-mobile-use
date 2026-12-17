@@ -42,6 +42,24 @@ class VoiceSessionTest {
         assertThrows(IllegalArgumentException::class.java) { DuplexProtocol.create("x".repeat(501)) }
     }
 
+    @Test fun speechDefaultsAndOverridesAreIndependentOfVoiceAndPcmRate() {
+        fun output(settings: SpeechSettings) = JSONObject(DuplexProtocol.create("test", true, "S_example", "你好", settings))
+            .getJSONObject("session").getJSONObject("audio").getJSONObject("output")
+        val defaults = SpeechSettings()
+        assertEquals(50, output(defaults).getInt("speed"))
+        assertEquals(0, output(defaults).getInt("loudness"))
+        val stored = defaults.overrideWith(JSONObject().put("volumePct", 80))
+        val call = stored.overrideWith(JSONObject().put("speedPct", 125))
+        assertEquals(150, stored.report(JSONObject()).getInt("speedPct"))
+        assertEquals(80, call.report(JSONObject()).getInt("volumePct"))
+        assertEquals(25, output(call).getInt("speed"))
+        assertEquals(-20, output(call).getInt("loudness"))
+        assertEquals("S_example", output(call).getString("voice"))
+        assertEquals(24000, output(call).getJSONObject("format").getInt("rate"))
+        assertThrows(IllegalArgumentException::class.java) { SpeechSettings(49, 100) }
+        assertThrows(IllegalArgumentException::class.java) { SpeechSettings(100, 201) }
+    }
+
     @Test fun pcmSplitAndInterruptionDiscardStaleAudio() {
         val audio = ReplyAudio()
         audio.accept(delta("first", ByteArray(1440) { 1 }))

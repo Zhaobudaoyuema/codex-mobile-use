@@ -203,7 +203,13 @@ def _validate_type_specific(action_type: str, action: dict[str, Any]) -> dict[st
         setting = action_type == ActionType.CALL_VOICE
         if setting and (action.get("userDirected") is not True or "number" in action or "goal" in action):
             return {"code": ErrorCode.INVALID_ACTION, "message": "invalid voice request"}
-        if setting or "voice" in action:
+        tuning = {"speedPct", "volumePct"}.intersection(action)
+        if setting and not tuning and "voice" not in action:
+            return {"code": ErrorCode.INVALID_ACTION, "message": "empty voice request"}
+        if tuning and (action_type not in (ActionType.CALL_VOICE, ActionType.CALL_DIAL) or
+                       any(type(action[k]) is not int or not 50 <= action[k] <= 200 for k in tuning)):
+            return {"code": ErrorCode.INVALID_ACTION, "message": "invalid voice multiplier"}
+        if "voice" in action:
             if (not setting and action_type != ActionType.CALL_DIAL) or action.get("voice") not in ("owner", "vivi"):
                 return {"code": ErrorCode.INVALID_ACTION, "message": "invalid voice"}
         if "ownerVoice" in action and (

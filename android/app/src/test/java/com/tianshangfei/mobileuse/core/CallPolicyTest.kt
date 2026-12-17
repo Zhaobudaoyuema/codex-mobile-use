@@ -26,6 +26,27 @@ class CallPolicyTest {
         assertNotNull(ActionValidator.validate(dial().put("voice", "S_example")))
     }
 
+    @Test fun speechTuningRequiresDirectedSettingsOrDialAndIntegerPercentages() {
+        val set = dial().apply {
+            put("type", "call.voice")
+            remove("number")
+            remove("goal")
+            remove("firstSentence")
+        }
+        assertNotNull(ActionValidator.validate(set))
+        for (field in listOf("speedPct", "volumePct")) {
+            for (value in listOf(50, 100, 150, 200)) {
+                assertNull(ActionValidator.validate(JSONObject(set.toString()).put(field, value)))
+                assertNull(ActionValidator.validate(dial().put(field, value)))
+            }
+            for (bad in listOf(49, 201, 1.5, 100.0, "100", JSONObject.NULL, true, 4294967396L))
+                assertNotNull(ActionValidator.validate(dial().put(field, bad)))
+            assertNotNull(ActionValidator.validate(JSONObject(set.toString()).put(field, 100).put("userDirected", false)))
+            for (type in listOf("call.status", "call.end"))
+                assertNotNull(ActionValidator.validate(JSONObject(set.toString()).put("type", type).put(field, 100)))
+        }
+    }
+
     @Test fun onlyExplicitOrdinaryNumbers() {
         for (n in listOf("110", "120", "10086", "4001234567", "16812345678", "17951123456",
                 "01016812345", "+14155550101", "*21*13800000000#", "13800000000;1", "13800000000\n")) {

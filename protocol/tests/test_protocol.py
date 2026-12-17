@@ -198,3 +198,18 @@ def test_voice_is_a_separate_directed_change():
     assert validate_action(dict(dial, ownerVoice="S_example"))
     assert validate_action(dict(dial, voice="S_example"))
     assert validate_action(_base("call.status", taskKey="a"*32, voice="owner"))
+
+
+def test_voice_tuning_is_bounded_and_task_scoped():
+    change = _base("call.voice", taskKey="a"*32, userDirected=True)
+    assert validate_action(change)
+    for field in ("speedPct", "volumePct"):
+        for value in (50, 100, 150, 200):
+            assert not validate_action(dict(change, **{field: value}))
+        for value in (None, 49, 201, True, 100.0, "150", {}, []):
+            assert validate_action(dict(change, **{field: value}))
+        tuned = dict(change, **{field: 150})
+        assert validate_action(dict(tuned, userDirected=False))
+        for kind in ("call.status", "call.end"):
+            assert validate_action(dict(tuned, type=kind))
+        assert not validate_action(dict(tuned, type="call.dial", number="13800000000", goal="聊天"))

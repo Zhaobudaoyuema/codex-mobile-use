@@ -55,7 +55,7 @@ internal object AgentCalls {
         val service: MobileUseForegroundService, val owner: TaskOwner, val number: String,
         val goal: String, val firstSentence: String,
         val sim: PhoneAccountHandle, val authorized: () -> Boolean,
-        val time: Long, val voiceName: String, val voiceId: String,
+        val time: Long, val voiceName: String, val voiceId: String, val settings: SpeechSettings,
     ) {
         val retain = CallHistory.keepText(service)
         val transcript = Transcript()
@@ -79,7 +79,7 @@ internal object AgentCalls {
         var assistant = ""
         val answers = ArrayDeque<String>()
 
-        fun view() = JSONObject().put("voice", voiceName).put("active", current === this).put("state", state)
+        fun view() = settings.report(JSONObject()).put("voice", voiceName).put("active", current === this).put("state", state)
             .put("answered", connected > 0).put("elapsedSeconds", (now() - started) / 1000)
             .put("remoteSpeech", answers.joinToString("\n").takeLast(1600))
             .put("firstSentenceSent", voice?.firstSentenceSent == true)
@@ -88,7 +88,7 @@ internal object AgentCalls {
             .put("dialogue", transcript.report()).put("keepText", retain && CallHistory.keepText(service))
     }
 
-    private fun voiceStatus(key: VoiceKey) = JSONObject()
+    private fun voiceStatus(key: VoiceKey) = key.speech.report(JSONObject())
         .put("defaultVoice", key.defaultVoice).put("ownerConfigured", key.hasOwner)
 
     fun run(service: MobileUseForegroundService, owner: TaskOwner, action: JSONObject, authorized: () -> Boolean): JSONObject {
@@ -98,7 +98,7 @@ internal object AgentCalls {
             when (action.getString("type")) {
                 ActionType.CALL_VOICE -> {
                     val key = VoiceKey(service)
-                    val name = action.getString("voice")
+                    val name = action.optString("voice", key.defaultVoice)
                     val binding = action.opt("ownerVoice") as? String
                     when {
                         current != null -> fail("phone_busy")
@@ -107,7 +107,7 @@ internal object AgentCalls {
                         !key.configured -> fail("missing_voice_key")
                         name == "owner" && binding == null && !key.hasOwner -> fail("owner_voice_missing")
                         else -> runCatching {
-                            key.select(name, binding)
+                            key.select(name, binding, key.speech.overrideWith(action))
                             voiceStatus(key)
                         }.getOrElse { fail("voice_save_failed") }
                     }
@@ -171,7 +171,7 @@ internal object AgentCalls {
         if (id in recent) return fail("already_dialed")
         if (recent.size >= 100 || recent.values.any { wall - (it as Long) < 15000 }) return fail("dial_rate_limit")
         val job = Job(s, owner, number, action.getString("goal"), action.getString("firstSentence").trim(),
-            sim, authorized, wall, name, voiceId)
+            sim, authorized, wall, name, voiceId, voices.speech.overrideWith(action))
         val extras = Bundle().apply {
             putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, sim)
             putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply { putString(TAG, job.token) })
@@ -266,7 +266,7 @@ internal object AgentCalls {
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
         }, remote = true, firstSentence = j.firstSentence,
-            voice = j.voiceId, transcript = j.transcript, retain = j.retain, tape = j.tape, recognized = { line ->
+            voice = j.voiceId, speech = j.settings, transcript = j.transcript, retain = j.retain, tape = j.tape, recognized = { line ->
             main.post {
                 if (current === j) {
                     if (j.answers.size == 12) j.answers.removeFirst()

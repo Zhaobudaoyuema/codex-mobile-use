@@ -12,7 +12,12 @@ internal object CallPolicy {
         if (setting && (action.opt("userDirected") != true || action.has("number") || action.has("goal"))) return false
         if (action.has("ownerVoice") && (!setting || action.opt("voice") != "owner" ||
                 !ownerId.matches(action.opt("ownerVoice") as? String ?: return false))) return false
-        if (!action.has("voice")) return !setting
+        val tuning = action.has("speedPct") || action.has("volumePct")
+        if (tuning && !setting && action.optString("type") != ActionType.CALL_DIAL) return false
+        for (field in listOf("speedPct", "volumePct")) {
+            if (action.has(field) && (action.opt(field) as? Int ?: return false) !in 50..200) return false
+        }
+        if (!action.has("voice")) return !setting || tuning
         return (setting || action.optString("type") == ActionType.CALL_DIAL) &&
             (action.opt("voice") == "owner" || action.opt("voice") == "vivi")
     }

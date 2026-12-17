@@ -19,6 +19,8 @@
 
 音频异常时 `audioIssue` 区分电话模式或路由变化、取消静音、下行读取失败/超时、上行写入失败/积压、后台助手断开等。`reason` 是补充说明。勿从无转写、失败码、通话时长推断对方是否听见或谁先挂断。
 
+0.20.10 起，`call-voice` 只更新明确指定的默认项，`call-dial` 的同名参数仅覆盖本通。例如“以后说慢点，调到 1.2 倍”用 `call-voice <id> --speed 1.2 --user-directed`，核对 `voiceSettings.speedPct=120`。音量参数 `--volume 1.0` 表示正常合成音量，不改手机系统音量。两者支持 0.50–2.00 倍，百分之一为步长。状态顶层的 `speedPct`、`volumePct` 是这通电话的请求值，嵌套在 `voiceSettings` 中的才是长期默认值。不能据此断言对方听到的实际语速或响度。原速对比用 `--speed 1.0`，禁止为了对比自行拨号。
+
 电话音色在手机上保存，所有已配对的 Agent 共用。先查 `call-status` 的 `voiceSettings.defaultVoice` 和 `ownerConfigured`，字段缺失请升级，禁止试拨。只有机主要求绑定自己已复刻的声音时，才把本人音色 ID 从私密来源经标准输入传入 `call-voice <id> --voice owner --bind-owner-stdin --user-directed`，签名后经 Relay 转发并在手机加密保存。不得把 ID、密钥或录音写入技能、日志和经验。切回 vivi 保留绑定。单通电话传 `--voice` 不修改默认值。音色不可用时告知机主，不换声重拨。
 
 `call-status` 和 `call-end` 使用同一个客户端和任务名，参数为设备 ID。`--wait` 只轮询状态，超时不挂断。接通最多 5 分钟，未接听约 45 秒后结束。识别出的对方文字 `remoteSpeech` 和实时片段 `latestSpeech` 经 Relay 回到当前任务，可能识别有误。结束后手机仅在内存中保留结果 10 分钟。不得将通话数据写入共享记忆。

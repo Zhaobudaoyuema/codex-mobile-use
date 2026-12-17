@@ -526,6 +526,17 @@ def device_status(args):
     return 0 if status == 200 else 1
 
 
+def _speech_percent(value):
+    # Keep the signed wire format integral across Python and Android.
+    if not re.fullmatch(r"[0-2](?:[.][0-9]{1,2})?", value):
+        raise argparse.ArgumentTypeError("expected a multiplier from 0.50 to 2.00")
+    whole, _, decimal = value.partition(".")
+    percent = int(whole) * 100 + int(decimal.ljust(2, "0"))
+    if not 50 <= percent <= 200:
+        raise argparse.ArgumentTypeError("expected a multiplier from 0.50 to 2.00")
+    return percent
+
+
 def phone_command(args):
     """Dial once, then only ask for signed status. Never infer a phone number from UI."""
     if not args.task_id or not args.task_id.strip():
@@ -536,8 +547,16 @@ def phone_command(args):
     task = _task_fields(args)
     session = args.session_id or new_session_id()
     fields = {}
+    tuning = {}
+    if kind in ("call.dial", "call.voice"):
+        if args.voice:
+            fields["voice"] = args.voice
+        tuning = {k: v for k, v in (("speedPct", args.speed), ("volumePct", args.volume)) if v is not None}
+        fields.update(tuning)
     if kind == "call.voice":
-        fields.update(voice=args.voice, userDirected=args.user_directed)
+        if not fields:
+            raise SystemExit("specify --voice, --speed or --volume")
+        fields["userDirected"] = args.user_directed
         if args.bind_owner_stdin:
             if args.voice != "owner" or sys.stdin.isatty():
                 raise SystemExit("pipe the owner's speaker ID to --voice owner --bind-owner-stdin")
@@ -546,8 +565,6 @@ def phone_command(args):
                 raise SystemExit("invalid speaker ID")
             fields["ownerVoice"] = speaker
     if kind == "call.dial":
-        if args.voice:
-            fields["voice"] = args.voice
         number = re.sub(r"[ ()-]", "", args.number)
         if number.startswith("+86"):
             number = number[3:]
@@ -559,7 +576,8 @@ def phone_command(args):
             raise SystemExit("--say requires one spoken line of 1–120 characters; no dial sent")
         fields.update(number=number, goal=args.goal.strip(), firstSentence=args.say.strip(),
                       userDirected=args.user_directed)
-        # Never let an older phone silently discard the actual message.
+    if kind == "call.dial" or tuning:
+        # Reject unsupported options before a dial or any partial settings change.
         probe = dict(type="call.status", actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task)
         try:
             status, body = _dispatch_raw(args.target_id, probe, timeout=22)
@@ -570,7 +588,9 @@ def phone_command(args):
                 raise ValueError()
         except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
             raise SystemExit("direct speech not confirmed; check phone version and connection, no dial sent")
-        if args.voice == "owner" and settings.get("ownerConfigured") is not True:
+        if any(type(settings.get(k)) is not int for k in tuning):
+            raise SystemExit("update phone to 0.20.10 for speech settings; no dial or change sent")
+        if kind == "call.dial" and args.voice == "owner" and settings.get("ownerConfigured") is not True:
             raise SystemExit("owner voice not configured; no dial sent")
     deadline = time.monotonic() + getattr(args, "wait", 0)
     previous = (False, "") if kind == "call.dial" else None
@@ -585,7 +605,8 @@ def phone_command(args):
             print_json({"status": status, "body": body, "next": hint})
             return 1
         result = body.get("result") or {}
-        if kind == "call.voice" and result.get("defaultVoice") != args.voice:
+        if kind == "call.voice" and ((args.voice and result.get("defaultVoice") != args.voice)
+                                     or any(result.get(k) != v for k, v in tuning.items())):
             raise SystemExit("voice change unconfirmed, check call-status")
         # Return control on progress. Only the dialing agent decides whether to
         # wait, continue the conversation, or send an explicit call.end.
@@ -3152,8 +3173,10 @@ def build_parser():
         phone = sub.add_parser(command, help="signed SIM call for one explicitly authorized task")
         phone.add_argument("target_id")
         if command in ("call-dial", "call-voice"):
-            phone.add_argument("--voice", choices=("owner", "vivi"), required=command == "call-voice",
+            phone.add_argument("--voice", choices=("owner", "vivi"),
                                help="override this call only, or select the phone default with call-voice")
+            phone.add_argument("--speed", type=_speech_percent, metavar="MULTIPLIER", help="speech rate 0.50–2.00")
+            phone.add_argument("--volume", type=_speech_percent, metavar="MULTIPLIER", help="voice loudness 0.50–2.00")
         if command == "call-voice":
             phone.add_argument("--bind-owner-stdin", action="store_true", help="bind your own speaker ID from stdin")
             phone.add_argument("--user-directed", action="store_true", required=True,

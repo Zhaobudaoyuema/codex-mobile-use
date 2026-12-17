@@ -1964,3 +1964,42 @@ def test_active_call_returns_control_to_agent_without_ending(monkeypatch, capsys
     assert mobile_operator.phone_command(args) == 0
     assert seen == ["call.status", "call.dial", "call.status"]
     assert json.loads(capsys.readouterr().out)["body"]["result"]["active"]
+
+
+def test_speech_tuning_defaults_and_per_call(monkeypatch):
+    seen = []
+    settings = {"defaultVoice": "owner", "ownerConfigured": True}
+
+    def dispatch(target, action, timeout):
+        seen.append(action)
+        result = {"directSpeech": True, "voiceSettings": settings}
+        if action["type"] == "call.voice":
+            result = dict(settings, speedPct=150)
+        return 200, {"status": "ok", "result": result}
+
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
+    monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
+    prefix = ["--task-id", "speech"]
+    change = prefix + ["call-voice", "dev", "--user-directed"]
+    dial = prefix + ["call-dial", "dev", "--number", "13800000000", "--goal", "聊天",
+                     "--say", "今天怎么样？", "--user-directed"]
+    with pytest.raises(SystemExit):
+        mobile_operator.phone_command(_parse(change))
+    for bad in ("0.49", "2.01", "nan", "1.001", "-1"):
+        with pytest.raises(SystemExit):
+            _parse(change + ["--speed", bad])
+    assert not seen
+    for cmd in (change, dial):
+        with pytest.raises(SystemExit, match="0.20.10"):
+            mobile_operator.phone_command(_parse(cmd + ["--speed", "1.5", "--voice", "vivi"]))
+    assert [a["type"] for a in seen] == ["call.status"] * 2
+    settings.update(speedPct=100, volumePct=100)
+    assert mobile_operator.phone_command(_parse(change + ["--speed", "1.5"])) == 0
+    assert seen[-1]["speedPct"] == 150 and not {"volumePct", "voice", "number"} & seen[-1].keys()
+    assert mobile_operator.phone_command(_parse(dial + ["--speed", "1.25", "--volume", "0.9"])) == 0
+    assert seen[-1]["type"] == "call.dial" and seen[-1]["speedPct"] == 125 and seen[-1]["volumePct"] == 90
+    assert mobile_operator.phone_command(_parse(dial)) == 0
+    assert not {"volumePct", "speedPct", "voice"} & seen[-1].keys()
+    with pytest.raises(SystemExit, match="unconfirmed"):
+        mobile_operator.phone_command(_parse(change + ["--speed", "1.2"]))

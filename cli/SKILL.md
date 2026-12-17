@@ -48,18 +48,20 @@ description: 仅在用户明确要求使用手机或本技能时，通过独立 
 
 已获手机操作授权并确认设备状态后，用 `jev-status` 检查配置和目标列表。普通导航可用 `--local-only`，不调用模型。仅当 `configured=true` 且用户允许使用外部模型时才可省略此参数。仅复用本任务已打开的窗口，未启动时加 `--launch`。敏感任务沿用原操作循环。
 
+天上飞 0.18.0 起，`launch --observe` 和 `navigate --launch` 在启动期间尝试跳过明确的开屏广告。用户需要保留广告、查看启动过程或涉及敏感操作时加 `--no-skip-ad`。若 `splashAdTap=unconfirmed`，先重新观察，禁止重发点击。
+
 ```bash
 python3 <skill目录>/mobile_operator.py jev-status
 python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_id> --app 淘宝 --goal 待发货 --local-only
 ```
 
 - `--goal` 只能填写列表中的单个通用页面名。不要放入用户原话、搜索词、订单、地址或账号。只允许浏览，禁止用于登录、付款、下单、发消息或修改资料。
-- 优先直接点唯一目标。命中本机已核实的多步路径时，天上飞 0.15.1 起可一次下发，手机每步核对应用、页面和唯一按钮。旧版自动逐步执行。首次需要指定中间入口可加 `--via 我的淘宝`，这会跳过历史路径。排查时用 `--no-batch` 禁用批量执行。
+- 优先直接点唯一目标。当前页唯一匹配路线中间页时，从 `resumedAtStep` 所示步骤继续。命中本机已核实的多步路径时，天上飞 0.15.1 起可一次下发，手机每步核对应用、页面和唯一按钮。旧版自动逐步执行。首次需要指定中间入口可加 `--via 我的淘宝`，这会跳过历史路径。排查时用 `--no-batch` 禁用批量执行。
 - `batch.completed` 只统计已确认的点击。若为空、出现 `batch_unconfirmed` 或 `tap_unconfirmed`，先重新观察实际页面，禁止重发或按步数盲目续跑。
 - 允许使用 Jev 时，本地未命中才向 OpenRouter 的 `typesafe/jev-1.14` 询问动作、目标和完成状态。按请求计费，只发送通用目标、白名单导航词和最近几步导航动作。
 - `needs_verification` 仍需核实。先看 `lastObservation` 的选中项和页面特征，证据充分就省去重复观察。仅看到入口或点过按钮不代表到达，必要时用 `observe --crop` 看目标标签是否高亮。
 - 若返回 `stopped`，检查 `actions`，不要重放。遇到 `user_takeover_required` 按下文第 9 步接管，其他情况由当前 Agent 观察处理，禁止循环调用 `navigate`。
-- 若需纠正普通导航，可核实当前页面后用 `tap-id ... --snapshot-id <snap> --observe` 补点唯一的白名单入口。核实结束后立即 `release-display`，结果中附带复盘。只有独立核实已到达目标，才在 `release-display` 后加 `--verified-goal 待发货`。`verifiedRoute` 表示路径已记录到本机，按设备、应用和目标区分，30 天内可复用。
+- 若需纠正普通导航，可核实当前页面后用 `tap-id ... --snapshot-id <snap> --observe` 补点唯一的白名单入口。核实结束后立即 `release-display`，结果中附带复盘。核实已到达目标才加 `--verified-goal 待发货`。若确认回放到了错误页面，用 `--missed-goal 待发货`。断线、验证、页面未加载或无法判断时，两者都不加。`verifiedRoute` 表示路径已记录到本机，按设备、应用和目标区分，30 天内可复用。
 - `watch <device_id> --app 淘宝 --seconds 5` 只返回虚拟屏的变化序号、屏幕编号和节点数。仅在用户明确要求查看实时画面时加 `--video` 并将输出管道接入 MJPEG 播放器。禁止用于敏感页面。
 
 ## 操作循环
@@ -77,11 +79,11 @@ python3 <skill目录>/mobile_operator.py --task-id orders-7f32 navigate <device_
 7. 优先依据节点的 `text`、`contentDescription`、`viewId`、状态和 `bounds` 定位目标；点击 `bounds` 中心。
 8. 普通导航可用 `batch` 合并执行。一次只执行一个不可逆动作。
 9. **征求同意型主屏接管与自动续跑（绝不主动打断主屏、绝不结束对话）**：遇到登录密码、短信验证码、滑块/图形验证、人脸/指纹、扫码或支付时，**必须执行** `handoff-to-main <device_id> --wait --reason "<请用户完成的具体操作>" --compact`（保持当前命令等待，**不要直接结束回复让用户重新发消息**）。手机不会未经允许强抢主屏，而是弹提醒通知与极简悬浮标「⚡ 去验证」；用户方便时点击才会切到真实主屏操作（零 `FLAG_SECURE` 黑屏、原生键盘与短信填充），验证完点「✓ 交还 AI」后命令会自动把原槽位最新页面返回给你，直接接着往下执行，**禁止再次调用 `launch`**。
-10. **先释放，再汇报**。成功、失败或中止时，立即用原任务标识执行 `release-display`，确认 `released=true`。它会自动复盘，返回 `review`（有记录时）。不必先单独调用 `review`，不要等写完回复或空闲超时才释放。未启动成功、用户正在接管或明确要求保留时不要释放。
-11. 用当前上下文核对结果，不调用其他模型。已有明确的经验可在释放时加 `--lesson`，只写已验证的操作或停止条件。交还不代表验证通过，先后顺序也不能证明触发原因。不要为补写经验重跑任务。
+10. **先释放，再汇报**。成功、失败或中止时，立即用原任务标识执行 `release-display <设备码> --outcome <结果>`，确认 `released=true`。它会自动复盘，返回 `review`（有记录时）。不必先单独调用 `review`，不要等写完回复或空闲超时才释放。未启动成功、用户正在接管或明确要求保留时不要释放。
+11. 由当前 Agent 对照用户目标和页面证据给出结果，无需额外调用模型。全部办成用 `done`，只完成一部分用 `partial`，确定失败用 `failed`，证据不足用 `unknown`。点击成功、窗口释放或只打开目标页面都不能证明业务目标完成。已有明确的经验可在释放时加 `--lesson`，只写已验证的操作或停止条件。交还不代表验证通过，先后顺序也不能证明触发原因。不要为补写经验重跑任务。
 
 ```bash
-python3 <skill目录>/mobile_operator.py --task-id orders-7f32 release-display <device_id> --lesson "浏览商品图文详情时逐屏检查，出现登录页立即暂停并交给用户，交还后先核对是否回到详情页。"
+python3 <skill目录>/mobile_operator.py --task-id orders-7f32 release-display <device_id> --outcome partial --lesson "浏览商品图文详情时逐屏检查，出现登录页立即暂停并交给用户，交还后先核对是否回到详情页。"
 ```
 
 同一部手机授权的电脑通过 Relay 共享路径和经验。只写通用操作建议，最多 160 字，禁止复制页面原文、姓名、地址、订单内容、账号、搜索词、链接或凭证。仅本机使用的提示用 `tip-add`。设置环境变量 `MOBILE_USE_NO_MEMORY_SYNC=1` 可关闭经验同步。检查释放结果的 `lessonSaved`、`lessonSkipped` 和 `memorySync`。未提供经验时，CLI 可对登录、验证接管或重复手势生成固定提示。
@@ -132,7 +134,7 @@ python3 <skill目录>/mobile_operator.py input <device_id> "文本" --snapshot-i
 python3 <skill目录>/mobile_operator.py back <device_id> --snapshot-id <snap>
 python3 <skill目录>/mobile_operator.py handoff-to-main <device_id> --wait --reason "请完成登录/滑块验证" --compact
 python3 <skill目录>/mobile_operator.py review <device_id>
-python3 <skill目录>/mobile_operator.py release-display <device_id> [--lesson "<一句话导航/避坑经验>"]
+python3 <skill目录>/mobile_operator.py release-display <device_id> --outcome done|partial|failed|unknown [--verified-goal 页面名 | --missed-goal 页面名] [--lesson "<一句话导航/避坑经验>"]
 ```
 
 完整能力、返回字段与限制见 [能力说明](references/capabilities.md)；后台架构和验收说明见仓库 `docs/BACKGROUND.md`。

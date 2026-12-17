@@ -390,7 +390,7 @@ def test_shortcut_auto_draft_and_circuit_breaker(tmp_path, monkeypatch, capsys):
     mobile_operator.dispatch(_parse(["tap", "dev-1", "300", "400", "--snapshot-id", "s3"]))
     capsys.readouterr()
 
-    mobile_operator.dispatch(_parse(["release-display", "dev-1"]))
+    mobile_operator.dispatch(_parse(["release-display", "dev-1", "--outcome", "done"]))
     rel_out = json.loads(capsys.readouterr().out)["body"]["result"]
     draft = rel_out.get("draftCreated")
     assert draft is not None
@@ -641,7 +641,7 @@ def test_semantic_route_denoise_lesson_and_relay_memory_sync(tmp_path, monkeypat
     capsys.readouterr()
 
     rc = mobile_operator.dispatch(
-        _parse(["--slot", "taobao", "release-display", "dev-1", "--lesson", "查待发货：点底部「我的淘宝」→「待发货」；详情页配料表需看视觉图"])
+        _parse(["--slot", "taobao", "release-display", "dev-1", "--outcome", "done", "--lesson", "查待发货：点底部「我的淘宝」→「待发货」；详情页配料表需看视觉图"])
     )
     assert rc == 0
     rel_out = json.loads(capsys.readouterr().out)["body"]["result"]
@@ -738,7 +738,7 @@ def test_phone_element_shape_edge_taps_and_private_data(monkeypatch, capsys):
                     {"id": 2, "cx": 100, "cy": 600, "label": "用户私密搜索词", "editable": True},
                     {"id": 3, "cx": 100, "cy": 800, "label": "张三"},
                 ],
-                "nodes": [{"text": "搜索", "clickable": True,
+                "nodes": [{"text": action["type"]}, {"text": "搜索", "clickable": True,
                            "bounds": {"x1": 50, "x2": 750, "y1": 0, "y2": 200}}],
             }}
         if method == "POST":
@@ -752,7 +752,7 @@ def test_phone_element_shape_edge_taps_and_private_data(monkeypatch, capsys):
         ["input", "dev-1", "用户私密搜索词", "--snapshot-id", "snap", "--observe"],
         ["tap-id", "dev-1", "3", "--observe"],
         ["wait-for", "dev-1", "--match-text", "张三"],
-        ["release-display", "dev-1", "--lesson", "手机号 13800000000"],
+        ["release-display", "dev-1", "--outcome", "done", "--lesson", "手机号 13800000000"],
     ):
         capsys.readouterr()
         assert mobile_operator.dispatch(_parse(argv)) == 0
@@ -1706,3 +1706,150 @@ def test_heat_gate_never_retries_batch(monkeypatch):
                    '[{"type":"app.launch","packageName":"com.taobao.taobao"}]'])
     assert not mobile_operator._perform_action(args)[2]
     assert sent == ["ui.batch"]
+
+
+@pytest.mark.parametrize("verdict", [None, "failed", "partial", "unknown", "done"])
+def test_release_task_verdict_gates_learning(review_cli, verdict):
+    run, page, _ = review_cli
+    run("launch", "淘宝", "--observe")
+    for label in ("订单", "商品", "详情"):
+        page[:] = [{"text": label}]
+        run("wait-for", "--match-text", label)
+    result = run("release-display", *(["--outcome", verdict] if verdict else []))
+    assert result["review"]["outcome"] == (verdict or "unknown")
+    assert result["review"]["learnable"] == (verdict == "done")
+    assert ("draftCreated" in result) == (verdict == "done")
+    assert ("routeLearned" in result) == (verdict == "done")
+
+
+def _review_shop(*flags):
+    args = _parse(["--slot", "shop", "release-display", "phone", *flags])
+    result = {}
+    mobile_operator._finish_display(args, mobile_operator._get_loop_slot_state("phone", "shop"), result)
+    return result
+
+
+def _shop_route():
+    return next(iter(mobile_operator._load_playbooks()["verifiedRoutes"].values()))
+
+
+def _shop_start(j):
+    j.page("我的淘宝", "首页", verifiedBatchVersion=1)
+    j.pages[0]["elements"][1]["selected"] = True
+
+
+def test_confirmed_miss_and_plan_mismatch_disable_until_relearned(verified_shop):
+    j = verified_shop
+    j.page("订单详情", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    j.run(rc=0)
+    r = _review_shop("--missed-goal", "待发货", "--outcome", "failed")
+    assert r["routeFeedback"] == "miss" and "routeLearned" not in r
+    _shop_start(j)
+    j.page(verifiedBatch=1, completedSteps=1, totalSteps=2, failedStepIndex=1, batchStop="plan_mismatch")
+    assert j.run()["routeFeedback"] == "disabled"
+    _review_shop()
+    _shop_start(j)
+    assert j.run(flags=["--local-only"])["reason"] == "local_only"
+    assert _shop_route()["recent"] == ["ok", "miss", "miss"]
+    _review_shop()
+    _shop_start(j)
+    j.page("我的淘宝", "待发货")
+    j.page("订单详情")
+    j.run(rc=0, flags=["--via", "我的淘宝", "--local-only"])
+    assert _review_shop("--verified-goal", "待发货", "--outcome", "done")["verifiedRoute"]
+    assert not _shop_route().get("disabled")
+
+
+@pytest.mark.parametrize("stop", ["connection", "route_interrupted", "user_takeover_required", "tap_unconfirmed"])
+def test_transient_navigation_stops_do_not_penalize(verified_shop, stop):
+    j = verified_shop
+    before = _shop_route()
+    j.lose_reply = stop == "connection"
+    j.page(verifiedBatch=1, completedSteps=1, totalSteps=2, failedStepIndex=1, batchStop=stop)
+    assert "routeFeedback" not in j.run()
+    _review_shop("--outcome", "failed")
+    assert _shop_route() == before
+
+
+def test_late_feedback_cannot_penalize_replacement(verified_shop):
+    j = verified_shop
+    j.page("订单详情", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    j.run(rc=0)
+    data = mobile_operator._load_playbooks()
+    current = next(iter(data["verifiedRoutes"].values()))
+    current["revision"] = "replacement"
+    mobile_operator._save_playbooks(data)
+    assert _review_shop("--missed-goal", "待发货")["routeFeedback"] == "stale"
+    assert _shop_route() == current
+
+
+def test_warm_page_resumes_unique_verified_suffix_and_keeps_original(jev_cli):
+    j = jev_cli
+    for tab, label in [("首页", "我的淘宝"), ("我的淘宝", "我的订单"), ("我的订单", "待发货")]:
+        j.page(tab, label)
+        j.pages[-1]["elements"][0]["selected"] = True
+    j.page("订单详情")
+    j.run(rc=0, flags=["--via", "我的淘宝", "--via", "我的订单", "--local-only"])
+    before = _review_shop("--verified-goal", "待发货")["verifiedRoute"]
+    j.page("我的淘宝", "我的订单", verifiedBatchVersion=1)
+    j.pages[0]["elements"][0]["selected"] = True
+    j.page("订单详情", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    report = j.run(rc=0, flags=["--local-only"])
+    assert report["resumedAtStep"] == 2 and report["requests"] == 0
+    assert [s["targetLabel"] for s in j.actions[-1]["steps"]] == before[1:]
+    result = _review_shop("--verified-goal", "待发货", "--outcome", "done")
+    assert result["routeFeedback"] == "verified"
+    assert [s["label"] for s in _shop_route()["steps"]] == before
+
+
+def test_splash_only_on_observed_launch_and_uncertain_tap_stops(jev_cli):
+    j = jev_cli
+    assert "skipSplashAd" not in _build_action(_parse(["launch", "phone", "淘宝"]))[1]
+    assert "skipSplashAd" not in _build_action(_parse(["launch", "phone", "淘宝", "--observe", "--no-skip-ad"]))[1]
+    j.page("待发货", splashAdTap="unconfirmed")
+    assert j.run(launch=True)["reason"] == "tap_unconfirmed"
+    assert j.actions[0]["skipSplashAd"] is True and len(j.actions) == 1
+    assert not _review_shop("--outcome", "done")["review"]["learnable"]
+
+
+@pytest.mark.parametrize("state", ["selected", "visible", "other", "partial"])
+def test_automatic_route_confirmation_requires_task_success_and_selected_goal(jev_cli, state):
+    j = jev_cli
+    j.page("待发货")
+    j.page("我的订单", "待发货", "订单详情")
+    if state != "visible":
+        j.pages[-1]["elements"][1]["selected"] = True
+    if state == "other":
+        j.pages[-1]["elements"][0]["selected"] = True
+    j.run(rc=0, flags=["--local-only"])
+    r = _review_shop("--outcome", "partial" if state == "partial" else "done")
+    assert ("verifiedRoute" in r) == (state == "selected")
+    assert r["review"]["navigationEvidence"]["needsVerification"] == (state != "selected")
+
+
+def test_batch_interruption_automatically_records_partial_progress(verified_shop):
+    j = verified_shop
+    j.page(verifiedBatch=1, completedSteps=1, totalSteps=2, failedStepIndex=1, batchStop="route_interrupted")
+    j.run()
+    r = _review_shop()
+    assert r["review"]["outcome"] == "partial" and r["review"]["source"] == "automatic"
+    assert not r["review"]["learnable"] and "routeLearned" not in r
+
+
+def test_failed_task_cannot_promote_verified_goal(verified_shop):
+    j = verified_shop
+    before = _shop_route()
+    j.page("订单详情", verifiedBatch=1, completedSteps=2, totalSteps=2)
+    j.run(rc=0)
+    r = _review_shop("--verified-goal", "待发货", "--outcome", "partial")
+    assert r["verifiedRouteSkipped"] == "task_incomplete"
+    assert _shop_route() == before and "routeLearned" not in r
+
+
+def test_non_batch_drift_hands_back_without_model(verified_shop):
+    j = verified_shop
+    j.page("购物车", "分类")
+    r = j.run(flags=["--no-batch"])
+    assert r["reason"] == "plan_mismatch" and r["routeFeedback"] == "miss"
+    assert len(j.actions) == 2 and not j.sent
+    assert "routeLearned" not in _review_shop("--outcome", "done")

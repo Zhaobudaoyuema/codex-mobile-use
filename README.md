@@ -36,8 +36,8 @@
 - **多屏并发 & 低功耗**：最多 3 块虚拟屏，支持多窗口的 App 可并行 2 个任务（各用独立的 `--task-id`），共享账号数据。收起小窗停止预览，多屏降低分辨率，过热时暂停新任务。
 - **一机一钥零信任**：Skill 包零密钥分发，每台电脑本地生成 Ed25519 私钥，手机端核对设备指纹批准，默认 7 天闲置自动失效，随时一键吊销。
 - **原生安全护栏 & 本地审计**：默认封禁 19 款金融应用与系统敏感页，支付/下单/卸载触发 30 秒手机原生确认卡；全量操作写入手机私有 `actions.jsonl`（绝不上云）。
-- **AI 操控闭环**：`--observe` 单次往返、稀疏页视觉回退、死循环检测、`handoff-to-main` 人工接管验证码、任务结束自动提炼 Shortcut 宏并在连续失败时自动熔断。
-- **开箱运维**：特权静默 OTA 自更新、5 项一键环境自检（多品牌保活直达）、`diag` 真机温度/CPU/WakeLock 实时探针、多电脑 Skill 自动热同步。
+- **AI 操控闭环**：`--observe` 单次往返、稀疏页视觉回退、死循环检测、`handoff-to-main` 人工接管验证码、启动时跳过明确的开屏广告。任务结束按实际结果复盘，已核实的路径可从中途续跑，最近三次有两次失效就停用。
+- **开箱运维**：签名校验及用户确认安装 OTA 更新、5 项一键环境自检（多品牌保活直达）、`diag` 真机温度/CPU/WakeLock 实时探针、多电脑 Skill 自动热同步。
 
 ---
 
@@ -108,7 +108,7 @@ python3 cli/mobile_operator.py input <id> "拿铁" --clear --submit --observe   
 python3 cli/mobile_operator.py scroll-to <id> --match-text "立即结算" --compact          # 滚动查找
 python3 cli/mobile_operator.py handoff-to-main <id> --wait --reason "请完成验证"         # 交主屏人工接管
 python3 cli/mobile_operator.py --task-id orders-7f32 launch <id> 淘宝 --observe --compact        # 同一任务沿用同一标识
-python3 cli/mobile_operator.py --task-id orders-7f32 release-display <id> --lesson "从我的淘宝进入待发货"
+python3 cli/mobile_operator.py --task-id orders-7f32 release-display <id> --outcome done --lesson "从我的淘宝进入待发货"
 python3 cli/mobile_operator.py memory-show 淘宝 --target-id <id>                         # 查看本机缓存
 python3 cli/mobile_operator.py shortcut-drafts / shortcut-list / shortcut-reset <name>   # 宏草稿与熔断管理
 python3 cli/mobile_operator.py diag <id>                                                 # 真机温度/CPU/WakeLock 诊断

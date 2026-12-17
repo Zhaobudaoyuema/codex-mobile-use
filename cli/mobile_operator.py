@@ -1440,6 +1440,8 @@ def _record_slot_state(args, fields, result, action_type):
     if not getattr(args, "foreground", False):
         _track_guard(prev if same_display and not launches else {}, current,
                      action_type, fields, result)
+        if result.get("splashAdTap") == "unconfirmed":
+            result.setdefault("actionStop", "tap_unconfirmed")
     state[slot_key] = current
     _save_json_file(state_path, state)
 
@@ -1661,6 +1663,10 @@ def _learn_action(tr, kind, fields, prev):
 def _record_review(tr, kind, fields, result, prev):
     # Bounded facts only. Never copy UI strings, reasons, inputs or coordinates.
     facts = tr.setdefault("review", {})
+    if result.get("verifiedBatch") == 1 and type(result.get("completedSteps")) is int:
+        facts["confirmedBatchSteps"] = result["completedSteps"]
+        if result.get("batchStop"):
+            facts["batchInterrupted"] = True
     if kind == "ui.swipe":
         swipes = 1
     elif kind == "ui.scroll_to" and type(result.get("swipes")) is int:
@@ -1690,6 +1696,9 @@ def _record_review(tr, kind, fields, result, prev):
             facts["authHandoff"] = True
     if not swipes and kind not in {"ui.observe", "ui.wait_for"}:
         tr["swipeRun"] = 0
+    if result.get("splashAdTap") == "unconfirmed":
+        tr["skipDraft"] = True
+        facts["unconfirmedTap"] = True
     if result.get("actionStop") in ("user_takeover_required", "repeated_gesture"):
         tr["skipDraft"] = True
         facts[result["actionStop"]] = True
@@ -1701,6 +1710,18 @@ def _review_summary(tr):
     facts = tr.get("review", {})
     summary = dict(facts, stagnantWarnings=tr.get("stagnantCount", 0),
                    visionFallbacks=tr.get("visionFallbackCount", 0))
+    # A stop is evidence of an interruption. Absence of a stop proves nothing.
+    summary["outcome"] = "partial" if facts.get("batchInterrupted") and facts.get("confirmedBatchSteps") else "unknown"
+    if tr.get("skipDraft") or tr.get("stagnantCount"):
+        summary["interrupted"] = True
+    pending = tr.get("pendingRoute")
+    if pending:
+        goal = pending["goal"]
+        summary["navigationEvidence"] = {
+            "goal": goal, "replayed": pending.get("replayed") is not None,
+            "selected": goal in pending.get("page", {}).get("selected", []),
+            "needsVerification": True,
+        }
     if not tr.get("skipDraft") and memory.clean_steps(tr.get("semanticSteps")):
         summary["navigation"] = tr["semanticSteps"]
     if facts.get("authHandoff") or facts.get("user_takeover_required"):
@@ -1826,6 +1847,61 @@ def _learn_app(data, target_id, pkg, tr, lesson, now):
     return next((v for v in merged.get("routes", []) if v["steps"] == route), None)
 
 
+def _review_learning(args, tr, slot, routes, pkg, now, summary):
+    """Score navigation separately from the user's overall task. Called under the playbook lock."""
+    goal, missed = args.verified_goal, args.missed_goal
+    if not tr:
+        if goal or missed:
+            summary["verifiedRouteSkipped"] = "no_matching_navigation"
+        return
+    review = summary["review"] = _review_summary(tr)
+    review["source"] = "agent" if args.outcome else "automatic"
+    review["outcome"] = args.outcome or review["outcome"]
+    pending = tr.get("pendingRoute")
+    eligible = (pending and pending["steps"] and not review.get("interrupted")
+                and (pending.get("arrived") or pending.get("corrected"))
+                and 0 <= now - pending["at"] < _SLOT_COLLISION_WINDOW_SEC)
+    # Infer only the destination, never the business result. Tapping an entry
+    # or seeing its name on the page is insufficient.
+    if eligible and args.outcome == "done" and not goal and not missed and pending.get("arrived"):
+        page = pending.get("page", {})
+        target = pending["goal"]
+        if (pending["steps"][-1]["label"] == target and page.get("selected") == [target]
+                and page.get("snapshot") == slot.get("lastSnapshotId")
+                and not any(t[2] == target for t in page["targets"])):
+            goal = target
+            review["navigationEvidence"]["source"] = "selected_goal"
+    review["learnable"] = bool(args.outcome == "done" and not review.get("interrupted") and not missed
+                               and (not pending or eligible and goal == pending["goal"]))
+    if not goal and not missed:
+        return
+    if not eligible or pending["goal"] != (goal or missed):
+        summary["verifiedRouteSkipped"] = "no_matching_navigation"
+        return
+    if goal and args.outcome not in (None, "done"):
+        summary["verifiedRouteSkipped"] = "task_incomplete"
+        return
+    route_key = f"{args.target_id}:{pkg}:{pending['goal']}"
+    revision = pending.get("replayed")
+    if revision is not None:
+        feedback = _route_feedback(routes.get(route_key), revision, bool(goal), now)
+        summary["routeFeedback"] = feedback
+        if feedback == "stale":
+            review["learnable"] = False
+            return
+    elif missed:
+        summary["verifiedRouteSkipped"] = "not_replayed"
+        return
+    else:
+        routes[route_key] = {"steps": pending["steps"], "at": now, "revision": uuid.uuid4().hex,
+                             "recent": ["ok"]}
+        while len(routes) > memory.MAX_APPS * memory.MAX_ROUTES:
+            routes.pop(min(routes, key=lambda k: routes[k]["at"]))
+    if goal:
+        summary["verifiedRoute"] = [s["label"] for s in pending["steps"]]
+        review["navigationEvidence"]["needsVerification"] = False
+
+
 @_locked(_playbooks_file)
 def _finalize_trace_draft(args, slot_before):
     data = _load_playbooks()
@@ -1842,31 +1918,19 @@ def _finalize_trace_draft(args, slot_before):
             summary["lessonSkipped"] = "missing_package"
         _save_playbooks(data)
         return None, summary
-    if tr:
-        summary["review"] = _review_summary(tr)
+    _review_learning(args, tr, slot_before, data["verifiedRoutes"], pkg, now, summary)
     suggestion = summary.get("review", {}).get("suggestedLesson")
     lesson = memory.lesson_text(args.lesson if args.lesson is not None else suggestion)
     if args.lesson and not lesson:
         summary["lessonSkipped"] = "sensitive_or_invalid_lesson"
+    if not summary.get("review", {}).get("learnable"):
+        tr["skipDraft"] = True
     route = _learn_app(data, args.target_id, pkg, tr, lesson, now)
     if lesson:
         summary["lessonSaved"] = {"package": pkg, "text": lesson}
         summary["lessonSource"] = "agent" if args.lesson is not None else "automatic"
     if route:
         summary["routeLearned"] = route
-    goal = getattr(args, "verified_goal", None)
-    if goal:
-        pending = tr.get("pendingRoute")
-        if (pending and pending.get("goal") == goal and pending["steps"] and not tr.get("skipDraft")
-                and (pending.get("arrived") or pending.get("corrected"))
-                and 0 <= now - pending["at"] < _SLOT_COLLISION_WINDOW_SEC):
-            routes = data["verifiedRoutes"]
-            routes[f"{args.target_id}:{pkg}:{goal}"] = {"steps": pending["steps"], "at": now}
-            while len(routes) > memory.MAX_APPS * memory.MAX_ROUTES:
-                routes.pop(min(routes, key=lambda k: routes[k]["at"]))
-            summary["verifiedRoute"] = [s["label"] for s in pending["steps"]]
-        else:
-            summary["verifiedRouteSkipped"] = "no_matching_navigation"
     drafts = data["drafts"]
     for did in list(drafts):
         if now - int(drafts[did].get("createdAt", now)) > _DRAFT_TTL_SEC:
@@ -2073,6 +2137,8 @@ def _build_action(args):
         fields["displaySlot"] = slot
     if getattr(args, "observe", False):
         fields["observeAfter"] = True
+        if args.command_name == "launch" and not args.no_skip_ad and not args.foreground:
+            fields["skipSplashAd"] = True
         if getattr(args, "compact", False):
             fields["pruned"] = True
     if args.command_name in _DISPLAY_SCOPED_COMMANDS:
@@ -2648,6 +2714,7 @@ def _extend_navigation(tr, fields, prev, kind, result):
     if not current:
         return False
     steps.append({"label": names[0], "selected": page["selected"], "visible": page["visible"]})
+    pending.pop("replayed", None)
     pending.update(page=current, corrected=True)
     return True
 
@@ -2665,15 +2732,42 @@ def _jd_orders(page, actions, choices):
 
 
 @_locked(_playbooks_file)
-def _stage_route(args, steps, page, arrived=False):
+def _stage_route(args, steps, page, arrived=False, replayed=None):
     # A model verdict or an ordinary session trace is never a verified path.
     data = _load_playbooks()
     tr = data["traces"].get(f"{args.target_id}:{_state_slot(args)}", {})
     if (not tr.get("skipDraft") and tr.get("displayId") == page["displayId"]
             and tr.get("package") == resolve_package_name(args.app)):
         tr["pendingRoute"] = {"steps": steps, "at": int(time.time()), "goal": args.goal,
-                              "page": _repair_page(page), "arrived": arrived}
+                              "page": _repair_page(page), "arrived": arrived, "replayed": replayed}
         _save_playbooks(data)
+
+
+def _route_feedback(route, revision, ok, now):
+    # Multiple displays may finish out of order. Never score a replacement path.
+    if not isinstance(route, dict) or route.get("revision", route.get("at")) != revision or route.get("disabled"):
+        return "stale"
+    route.setdefault("revision", revision)
+    prior = route.get("recent", [])
+    if not isinstance(prior, list) or any(r not in ("ok", "miss") for r in prior):
+        return "stale"
+    recent = route["recent"] = (prior + ["ok" if ok else "miss"])[-3:]
+    if ok:
+        route["at"] = now
+    if recent.count("miss") >= 2:
+        route["disabled"] = True
+        return "disabled"
+    return "verified" if ok else "miss"
+
+
+@_locked(_playbooks_file)
+def _record_route_mismatch(args, expected):
+    data = _load_playbooks()
+    route = data["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}")
+    feedback = _route_feedback(route, args._revision, False, int(time.time()))
+    if feedback != "stale":
+        _save_playbooks(data)
+    return feedback
 
 
 def _verified_steps(args, expected):
@@ -2682,6 +2776,9 @@ def _verified_steps(args, expected):
     route = _load_playbooks()["verifiedRoutes"].get(f"{args.target_id}:{expected}:{args.goal}")
     if not isinstance(route, dict) or type(route.get("at")) not in (int, float) or not 0 <= time.time() - route["at"] < 30 * 86400:
         return []
+    if route.get("disabled"):
+        return []
+    args._revision = route.get("revision", route["at"])
     saved = route.get("steps")
     if not isinstance(saved, list) or not 1 <= len(saved) <= 8:
         return []
@@ -2747,7 +2844,10 @@ def _navigate_locked(args, key, report):
     expected = resolve_package_name(args.app)
     command = (["launch", args.target_id, expected, "--observe", "--compact"] if args.launch
                else ["observe", args.target_id, "--no-screenshot", "--compact"])
+    if args.launch and args.no_skip_ad:
+        command.append("--no-skip-ad")
     replay = _verified_steps(args, expected)
+    replayed = None
     steps = []
     seen = set()
     history = report["actions"]
@@ -2800,6 +2900,10 @@ def _navigate_locked(args, key, report):
                 or page.get("memoryWarning") or snap == report.get("snapshotId")):
             raise _NavigationStop("missing_snapshot")
         report["snapshotId"] = snap
+        if page.get("splashAdTap"):
+            report["splashAdTap"] = page["splashAdTap"]
+            if page["splashAdTap"] == "unconfirmed":
+                raise _NavigationStop("tap_unconfirmed")
         if page.get("actionStop") == "user_takeover_required":
             raise _NavigationStop("user_takeover_required")
         if page.get("actionStop") or page.get("stagnantWarning") or page["uiHash"] in seen:
@@ -2824,7 +2928,8 @@ def _navigate_locked(args, key, report):
             if (steps and target_tapped and len(steps) == len(history)
                     and len({s["label"] for s in steps}) == len(steps)):
                 try:
-                    _stage_route(args, steps, page, arrived=True)
+                    followed = [s["label"] for s in steps] == [s["label"] for s in replay]
+                    _stage_route(args, steps, page, arrived=True, replayed=replayed if followed else None)
                 except OSError:
                     report["memoryWarning"] = "local_write_failed"
             return
@@ -2843,7 +2948,22 @@ def _navigate_locked(args, key, report):
                 and target in ("我的订单", "全部订单", "订单") and "我的" in selected
                 and _jd_orders(page, actions, choices)):
             choice, source = choices["全部"], "order_row"
+        if (not history and choice and replay and replay[-1]["label"] == options[choice]
+                and replay[-1]["selected"] == selected and replay[-1]["visible"] == labels):
+            # A final direct tap on a warm page must not overwrite the full cold-start path.
+            replay = replay[-1:]
+            replayed = args._revision
         if choice is None and not via and args.goal not in labels and len(history) < len(replay):
+            # A warm display can start mid-route. Resume only from a unique,
+            # exact page signature with a strong anchor and a live safe target.
+            if not history:
+                matches = [i for i, s in enumerate(replay) if s["selected"] == selected and
+                           s["visible"] == labels and (selected or len(labels) >= 3) and s["label"] in choices]
+                if len(matches) == 1 and matches[0]:
+                    report["resumedAtStep"] = matches[0] + 1
+                    replay = replay[matches[0]:]
+                elif len(matches) > 1:
+                    raise _NavigationStop("ambiguous_route")
             # Match the page again at every step. No stored IDs or coordinates.
             saved = replay[len(history)]
             same_context = (saved["selected"] == selected and
@@ -2852,7 +2972,13 @@ def _navigate_locked(args, key, report):
             if same_context and (not alias or saved.get("visible") == labels):
                 choice = choices.get(saved["label"])
                 source = "verified"
+                if choice is not None:
+                    replayed = args._revision
         seen.add(page["uiHash"])
+        if replayed is not None and choice is None and history and actions and args.goal not in labels:
+            # After a verified tap, the next expected screen no longer matches.
+            # Hand control back instead of silently choosing a different path.
+            raise _NavigationStop("plan_mismatch")
         if choice is None and via:
             raise _NavigationStop("plan_mismatch")
         if not actions:
@@ -2907,6 +3033,13 @@ def navigate(args):
             try:
                 _navigate_locked(args, key, report)
             except _NavigationStop as exc:
+                if (str(exc) == "plan_mismatch" and hasattr(args, "_revision") and
+                        (report.get("batch", {}).get("completed") is not None or
+                         any(a["source"] == "verified" for a in report["actions"]))):
+                    try:
+                        report["routeFeedback"] = _record_route_mismatch(args, resolve_package_name(args.app))
+                    except OSError:
+                        report["memoryWarning"] = "local_write_failed"
                 if getattr(args, "_repair", None) and str(exc) in {
                         "no_safe_candidates", "plan_mismatch", "local_only", "low_confidence",
                         "step_limit", "ambiguous_goal", "inconsistent_decision"}:
@@ -2985,6 +3118,7 @@ def build_parser():
     launch = sub.add_parser("launch", help="launch an app on the background virtual display")
     launch.add_argument("target_id")
     launch.add_argument("package_name")
+    launch.add_argument("--no-skip-ad", action="store_true", help="disable launch-time splash dismissal")
     launch.add_argument("--force-slot", action="store_true", help="allow replacing another recently active app in the default slot")
     launch.add_argument("--timeout", type=float, default=10)
     launch.add_argument("--wait-slot", type=int, choices=range(0, 181), metavar="0..180", default=60,
@@ -3024,6 +3158,7 @@ def build_parser():
     nav.add_argument("--launch", action="store_true", help="start a new app and use its first observation directly")
     nav.add_argument("--via", action="append", default=[], help="ordered public navigation waypoint, repeatable")
     nav.add_argument("--local-only", action="store_true", help="never send a decision to OpenRouter")
+    nav.add_argument("--no-skip-ad", action="store_true", help="disable splash dismissal with --launch")
     nav.add_argument("--no-batch", action="store_true", help="execute even verified routes one tap at a time")
     stream = sub.add_parser("watch", help="watch changes to an already open background app")
     stream.add_argument("target_id")
@@ -3036,7 +3171,11 @@ def build_parser():
 
     release = sub.add_parser("release-display", help="immediately destroy the active background virtual display and restore muted audio")
     release.add_argument("target_id")
-    release.add_argument("--verified-goal", help="confirm the latest navigation after checking the destination")
+    release.add_argument("--outcome", choices=("done", "partial", "failed", "unknown"),
+                         help="task verdict from the current agent, separate from navigation")
+    verdict = release.add_mutually_exclusive_group()
+    verdict.add_argument("--missed-goal", help="confirmed wrong destination after replay")
+    verdict.add_argument("--verified-goal", help="confirm the latest navigation after checking the destination")
     release.add_argument("--lesson", default=None, help="optional concise 1-line App navigation lesson/pitfall to remember & share across computers")
     release.add_argument("--package-name", default=None, help="optional package name to attach --lesson to")
     release.add_argument("--timeout", type=float, default=10)

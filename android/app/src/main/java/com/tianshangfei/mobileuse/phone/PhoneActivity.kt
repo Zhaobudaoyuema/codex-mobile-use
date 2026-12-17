@@ -36,6 +36,16 @@ class PhoneActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var access: TextView
     private lateinit var keyButton: TextView
+    private lateinit var settings: LinearLayout
+    private lateinit var manual: LinearLayout
+    private lateinit var mode: TextView
+    private lateinit var helperState: TextView
+    private lateinit var simState: TextView
+    private lateinit var history: LinearLayout
+    private lateinit var clear: TextView
+    private var limit = 10
+    private var loadGeneration = 0
+    private var detail: AlertDialog? = null
     private var foreground = false
     private var confirmation: AlertDialog? = null
 
@@ -50,7 +60,8 @@ class PhoneActivity : Activity() {
         root.addView(row().apply {
             addView(label("‹ 返回", 15, R.color.text_secondary).tap { finish() })
             addView(label("AI 电话", 19, bold = true).apply { gravity = Gravity.CENTER }, weight())
-            addView(label("检测", 15, R.color.text_secondary).tap { if (session == null) CallAudioCheck.show(this@PhoneActivity, it) })
+            mode = label("手动接管", 14, R.color.text_secondary).tap { showManual(manual.visibility != View.VISIBLE) }
+            addView(mode)
         })
         content = column()
         live = column().apply {
@@ -68,17 +79,69 @@ class PhoneActivity : Activity() {
             addView(column().apply { addView(content); addView(live) })
         }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        card("Agent 自动外拨").apply {
+        settings = column()
+        manual = column().apply { visibility = View.GONE }
+        content.addView(settings)
+        content.addView(manual)
+        card("通话设置", settings).apply {
+            keyButton = setting("豆包 · Seeduplex 3.0") { editKey() }
+            helperState = setting("无线调试助手") {
+                startActivity(Intent(this@PhoneActivity, com.tianshangfei.mobileuse.wireless.WirelessDebugActivity::class.java))
+            }
+            simState = setting("默认通话卡") {
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS)) }
+                    .onFailure { status.text = "请在系统设置中指定默认通话卡" }
+            }
+            val retention = android.widget.Switch(this@PhoneActivity).apply {
+                text = "保存任务和通话原文"
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 15f
+                minimumHeight = dp(48)
+                setPadding(dp(4), 0, dp(4), 0)
+                isChecked = CallHistory.keepText(this@PhoneActivity)
+                filterTouchesWhenObscured = true
+                setOnCheckedChangeListener { _, checked ->
+                    if (display?.displayId != android.view.Display.DEFAULT_DISPLAY) return@setOnCheckedChangeListener
+                    CallHistory.setKeepText(this@PhoneActivity, checked)
+                    status.text = if (checked) "新通话将加密保存原文" else "新通话只留概况，已有记录不变"
+                }
+            }
+            addView(retention)
             access = button(AgentAccess.label(this@PhoneActivity)) {
                 AgentAccess.configure(this@PhoneActivity, access, status)
+            }.apply {
+                background = rounded(R.color.control_primary, 13)
+                setTextColor(getColor(R.color.surface))
             }
-            addView(access)
-            addView(label("一次授权后，已配对电脑可直接拨打你指定的普通号码。请先设置默认通话 SIM 卡。", 13, R.color.text_secondary))
+            addView(access, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            addView(row().apply {
+                addView(label("测试语音连接", 14, R.color.accent_dark).tap {
+                    if (!key.configured) editKey()
+                    else AlertDialog.Builder(this@PhoneActivity).setTitle("测试豆包语音？")
+                        .setMessage("只发送测试句和静音，不拨号、不写入通话记录。免费额度用完后可能产生费用。")
+                        .setNegativeButton("取消", null).setPositiveButton("开始测试") { _, _ -> begin(true) }.show()
+                }, weight())
+                addView(label("检测通话能力", 14, R.color.text_secondary).tap {
+                    CallAudioCheck.show(this@PhoneActivity, it)
+                }, weight())
+            })
         }
-        content.addView(label("手动接管", 16, bold = true))
+        settings.addView(row().apply {
+            addView(label("通话记录", 17, bold = true), weight())
+            clear = label("清空", 14, R.color.accent_dark).tap { confirmDelete(null) }
+            clear.visibility = View.GONE
+            addView(clear)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        history = column().apply {
+            background = rounded(R.color.surface, 18)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        settings.addView(history)
+        settings.addView(label("最近 ${CallHistory.LIMIT} 通仅在本机加密保存，不保存录音。语音由豆包处理，外拨时对方答复会返回发起任务的助手。", 12, R.color.text_secondary))
+        manual.addView(label("手动接管", 16, bold = true))
         val incoming = label("接听", 15, bold = true)
         val dial = label("拨打", 15, bold = true)
-        content.addView(row().apply {
+        manual.addView(row().apply {
             background = rounded(R.color.surface_subtle, 14)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             addView(incoming, weight())
@@ -107,24 +170,23 @@ class PhoneActivity : Activity() {
             addView(goal)
             addView(instructions)
         }
-        card("豆包 · Seeduplex 3.0").apply {
-            addView(row().apply {
-                keyButton = button(keyLabel()) { editKey() }
-                val test = button("测试连接") { begin(true) }
-                addView(keyButton, weight())
-                addView(View(this@PhoneActivity), LinearLayout.LayoutParams(dp(8), 1))
-                addView(test, weight())
+        status = label("", 13, R.color.text_secondary).apply {
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    visibility = if (s.isNullOrBlank()) View.GONE else View.VISIBLE
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {}
             })
-            addView(label("测试只发送固定测试句和静音。使用按量计费，免费额度耗尽后可能扣费。", 13, R.color.text_secondary))
         }
-        content.addView(label("仅支持当前单路手机通话。AI 会先说明身份。天上飞不保存录音或通话文字。", 13, R.color.text_secondary))
-        status = label(if (key.configured) "准备就绪 · 可先测试连接" else "请先配置豆包语音 API Key", 14)
-        status.gravity = Gravity.CENTER
         root.addView(status)
         action = label("让 AI 接管当前通话", 16, R.color.surface, true).tap {
             if (session != null) stop() else confirm()
         }
         action.background = rounded(R.color.control_primary, 16)
+        action.visibility = View.GONE
         root.addView(action, LinearLayout.LayoutParams(-1, dp(52)))
         setContentView(root)
     }
@@ -137,7 +199,131 @@ class PhoneActivity : Activity() {
         else status.text = "未授权电话权限，无法启用外拨"
     }
 
-    private fun keyLabel() = if (key.configured) "管理密钥" else "配置密钥"
+    private fun LinearLayout.setting(name: String, onClick: () -> Unit): TextView {
+        val value = label("", 14, R.color.text_secondary).apply { maxWidth = dp(145) }
+        addView(row().apply {
+            minimumHeight = dp(48)
+            addView(label(name, 15), weight())
+            addView(value)
+            filterTouchesWhenObscured = true
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            setOnClickListener { onClick() }
+        })
+        addView(View(this@PhoneActivity).apply { setBackgroundColor(getColor(R.color.divider)) },
+            LinearLayout.LayoutParams(-1, dp(1)))
+        return value
+    }
+
+    internal fun refreshSettings() {
+        keyButton.text = keyLabel()
+        access.text = AgentAccess.label(this)
+        val ready = BackgroundHelperHub.get(this).ready
+        helperState.text = if (ready) "已连接  ›" else "去连接  ›"
+        helperState.setTextColor(getColor(if (ready) R.color.status_ok else R.color.status_attention))
+        simState.text = if (checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) "授权后检测  ›" else runCatching {
+            val sim = getSystemService(android.telecom.TelecomManager::class.java)?.getDefaultOutgoingPhoneAccount("tel")
+            val radio = sim?.let { getSystemService(android.telephony.TelephonyManager::class.java)?.createForPhoneAccountHandle(it) }
+            when {
+                radio == null -> "去设置  ›"
+                radio.isNetworkRoaming -> "漫游中  ›"
+                else -> radio.simOperatorName.orEmpty().take(10).ifBlank { "已设置" } + "  ›"
+            }
+        }.getOrDefault("查看设置  ›")
+    }
+
+    private fun showManual(show: Boolean) {
+        if (session != null) return
+        manual.visibility = if (show) View.VISIBLE else View.GONE
+        settings.visibility = if (show) View.GONE else View.VISIBLE
+        mode.text = if (show) "设置与记录" else "手动接管"
+        action.visibility = manual.visibility
+        status.text = ""
+        scroll.scrollTo(0, 0)
+        if (!show) {
+            getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(action.windowToken, 0)
+            refreshSettings()
+        }
+    }
+
+    private fun CallRecord.heading() = if (tail.isEmpty()) "手动接管" else "尾号 $tail"
+    private fun CallRecord.info() = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+        .format(java.util.Date(time)) + "   ·   $source   ·   ${seconds / 60} 分 ${seconds % 60} 秒"
+
+    private fun loadHistory() {
+        val generation = ++loadGeneration
+        CallHistory.load(this, limit) { records, more, error ->
+            if (!foreground || isDestroyed || generation != loadGeneration) return@load
+            history.removeAllViews()
+            clear.visibility = if (records.isEmpty() && !error) View.GONE else View.VISIBLE
+            if (error) history.addView(label("有记录保存或读取失败，请检查手机存储和锁屏密钥。", 13, R.color.status_attention))
+            if (records.isEmpty() && !error) history.addView(label("暂无通话记录\nAI 通话结束后，可在这里查看详情。", 14, R.color.text_secondary)
+                .apply { gravity = Gravity.CENTER; setPadding(0, dp(22), 0, dp(22)) })
+            records.forEachIndexed { i, record ->
+                if (i > 0) history.addView(View(this).apply { setBackgroundColor(getColor(R.color.divider)) },
+                    LinearLayout.LayoutParams(-1, dp(1)))
+                history.addView(column().apply {
+                    addView(row().apply {
+                        addView(label(record.heading(), 15, bold = true), weight())
+                        addView(label(record.outcome.substringBefore(" · ").take(10) + "  ›", 13, R.color.text_secondary))
+                    })
+                    record.goal?.let { addView(label(it, 14).apply {
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(dp(4), 0, dp(4), 0)
+                    }) }
+                    addView(label(record.info(), 12, R.color.text_secondary))
+                    filterTouchesWhenObscured = true
+                    setOnClickListener { showDetail(record) }
+                })
+            }
+            if (more) history.addView(button("查看更多记录") { limit += 10; loadHistory() })
+        }
+    }
+
+    private fun showDetail(record: CallRecord) {
+        val body = column().apply {
+            setPadding(dp(20), dp(8), dp(20), dp(12))
+            addView(label(record.info(), 13, R.color.text_secondary))
+            addView(label(record.outcome, 14, R.color.text_secondary))
+            record.goal?.let { addView(label("任务 · $it", 15, bold = true)) }
+            addView(label("通话原文", 17, bold = true))
+            if (record.lines.isEmpty()) {
+                addView(label(if (record.goal == null) "本次未开启原文保存" else "本次没有收到转写文字", 14, R.color.text_secondary))
+            } else {
+                addView(label("语音转写可能有误。AI 文字可能包含被打断、未播完的内容。", 12, R.color.text_secondary))
+                record.lines.forEach { line ->
+                    val role = if (line.assistant) "AI 助手" else "对方"
+                    addView(label(role + if (line.partial) " · 片段" else "", 13,
+                        if (line.assistant) R.color.accent_dark else R.color.text_secondary, true))
+                    addView(label(line.text, 16).apply { setPadding(dp(4), 0, dp(4), dp(6)) })
+                }
+            }
+        }
+        detail = AlertDialog.Builder(this).setTitle(record.heading())
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("删除记录") { _, _ -> confirmDelete(record.id) }
+            .setPositiveButton("关闭", null).create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                setOnDismissListener { detail = null }
+                show()
+            }
+    }
+
+    private fun confirmDelete(id: String?) {
+        AlertDialog.Builder(this).setTitle(if (id == null) "清空全部 AI 电话记录？" else "删除这条记录？")
+            .setMessage("将删除本机对应的任务和通话原文，无法恢复。不会更改系统通话记录。")
+            .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ ->
+                CallHistory.delete(this, id) { success ->
+                    if (!isDestroyed && foreground) {
+                        status.text = if (success) "已删除" else "删除失败，请重试"
+                        loadHistory()
+                    }
+                }
+            }.show()
+    }
+
+    private fun keyLabel() = if (key.configured) "管理密钥  ›" else "配置密钥  ›"
 
     private fun editKey() {
         val box = column().apply { setPadding(dp(24), dp(4), dp(24), 0) }
@@ -185,8 +371,9 @@ class PhoneActivity : Activity() {
             goal.error = "请先写下本次交代"
             return
         }
+        val retentionNotice = if (CallHistory.keepText(this)) "本机会加密保存任务及通话原文，请确认对方已同意转写和保存。" else "本机只保存通话概况。"
         confirmation = AlertDialog.Builder(this).setTitle("只接管当前这通电话？")
-            .setMessage("请核对系统通话对象，确认只有一通已接通的非紧急电话，并已征得对方同意。\n\n本次交代和对方声音会实时发送给火山引擎，按量计费。离开此页、取消静音或满 5 分钟即停止，电话不会挂断。")
+            .setMessage("请核对系统通话对象，确认只有一通已接通的非紧急电话，并已征得对方同意。\n\n本次交代和对方声音会实时发送给火山引擎，按量计费。${retentionNotice}离开此页、取消静音或满 5 分钟即停止，电话不会挂断。")
             .setNegativeButton("取消", null).setPositiveButton("对方已同意，启动") { _, _ -> begin(false) }.show()
     }
 
@@ -202,9 +389,17 @@ class PhoneActivity : Activity() {
         }
         val task = if (testOnly) "仅做语音连接测试。" else goal.text.toString().trim()
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(action.windowToken, 0)
+        val transcript = if (!testOnly && CallHistory.keepText(this)) Transcript() else null
+        val started = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
         val run = VoiceSession(route, task, { message ->
             runOnUiThread { if (session != null && !isDestroyed) status.text = message }
         }, { reason ->
+            if (!testOnly) {
+                val text = transcript?.takeIf { CallHistory.keepText(this) }
+                CallHistory.add(this, CallRecord(started, "", "本机", text?.let { task },
+                    (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, reason, text?.snapshot().orEmpty()))
+            }
             runOnUiThread {
                 session = null
                 live.visibility = View.GONE
@@ -213,12 +408,14 @@ class PhoneActivity : Activity() {
                 if (!isDestroyed) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     content.visibility = View.VISIBLE
+                    mode.visibility = View.VISIBLE
+                    action.visibility = manual.visibility
                     action.text = "让 AI 接管当前通话"
                     action.background = rounded(R.color.control_primary, 16)
                     status.text = reason + if (testOnly) "" else "。如需自己说话，请回系统电话取消静音。"
                 }
             }
-        }, captions = { caller, answer ->
+        }, transcript = transcript, captions = { caller, answer ->
             runOnUiThread {
                 if (session != null && foreground && !isDestroyed) {
                     heard.text = caller.ifBlank { "等待对方说话…" }
@@ -227,6 +424,9 @@ class PhoneActivity : Activity() {
             }
         })
         session = run
+        action.visibility = View.VISIBLE
+        mode.visibility = View.INVISIBLE
+        scroll.scrollTo(0, 0)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (!testOnly) {
             content.visibility = View.GONE
@@ -257,10 +457,15 @@ class PhoneActivity : Activity() {
             return
         }
         foreground = true
-        access.text = AgentAccess.label(this)
+        refreshSettings()
+        CallHistory.listen { loadHistory() }
+        loadHistory()
     }
     override fun onPause() {
         foreground = false
+        CallHistory.listen(null)
+        detail?.dismiss()
+        history.removeAllViews()
         heard.text = ""
         spoken.text = ""
         confirmation?.dismiss()
@@ -276,11 +481,11 @@ class PhoneActivity : Activity() {
     }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-    private fun card(title: String) = column().apply {
+    private fun card(title: String, parent: LinearLayout = manual) = column().apply {
         setPadding(dp(16), dp(6), dp(16), dp(14))
         background = rounded(R.color.surface, 18)
         addView(label(title, 16, bold = true))
-        content.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
     }
 
     private fun label(value: String, size: Int, color: Int = R.color.text_primary, bold: Boolean = false) =

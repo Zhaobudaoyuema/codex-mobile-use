@@ -75,11 +75,11 @@ class VoiceSessionTest {
         override fun close() { closed++ }
     }
 
-    private inner class Run(val route: FakeRoute?, remote: Boolean = false) : WebSocket.Factory, WebSocket {
+    private inner class Run(val route: FakeRoute?, remote: Boolean = false, transcript: Transcript? = null) : WebSocket.Factory, WebSocket {
         val events = CopyOnWriteArrayList<JSONObject>()
         val done = CountDownLatch(1)
         val sent = CountDownLatch(1)
-        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote)
+        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote, transcript = transcript)
         var result = ""
         var cancelled = false
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
@@ -130,6 +130,24 @@ class VoiceSessionTest {
         run.voice.stop()
         run.await()
         assertArrayEquals(ByteArray(640) { 7 }, Base64.getDecoder().decode(run.events.last().getString("audio")))
+    }
+
+    @Test fun transcriptReceivesFullTextEvenBetweenCaptionRefreshes() {
+        for (remote in listOf(true, false)) {
+            val transcript = Transcript()
+            val run = Run(FakeRoute(), remote, transcript)
+            run.begin()
+            run.waitForFrame()
+            assertTrue(run.events[1].getString("text").contains("保存"))
+            val original = "对方原文".repeat(100)
+            run.voice.onMessage(run, JSONObject().put("type", "conversation.item.input_audio_transcription.completed")
+                .put("transcript", original).toString())
+            run.voice.onMessage(run, """{"type":"response.output_text.delta","delta":"收到"}""")
+            run.voice.onMessage(run, """{"type":"response.output_text.done"}""")
+            run.voice.stop()
+            run.await()
+            assertEquals(listOf(original, "收到"), transcript.snapshot().map { it.text })
+        }
     }
 
     @Test fun rejectedCallNeverContactsCloud() {

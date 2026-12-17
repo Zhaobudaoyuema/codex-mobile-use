@@ -13,34 +13,50 @@ import javax.crypto.spec.GCMParameterSpec
 /** One device only. Never pass credentials to the helper, logs, or Relay. */
 internal class VoiceKey(context: Context) {
     private val prefs = context.getSharedPreferences("phone_private", Context.MODE_PRIVATE)
-    private val alias = "phone.seeduplex.key.v1"
-    private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private val cipher = PhoneCipher("phone.seeduplex.key.v1")
     val configured get() = prefs.contains("sealed")
 
     fun save(value: String) {
         require(DuplexProtocol.validKey(value))
+        check(prefs.edit().putString("sealed", cipher.encrypt(value)).commit())
+    }
+
+    fun read() = cipher.decrypt(requireNotNull(prefs.getString("sealed", null)))
+
+    fun clear() {
+        cipher.clear()
+        check(prefs.edit().clear().commit())
+    }
+}
+
+internal class PhoneCipher(private val alias: String) {
+    private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    fun clear() = store().deleteEntry(alias)
+    fun encrypt(value: String): String {
         val key = store().getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256).build())
             generateKey()
         }
+        return encrypt(value, key)
+    }
+
+    internal fun encrypt(value: String, key: SecretKey): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         require(cipher.iv.size == 12)
         val sealed = cipher.iv + cipher.doFinal(value.toByteArray())
-        check(prefs.edit().putString("sealed", Base64.getEncoder().encodeToString(sealed)).commit())
+        return Base64.getEncoder().encodeToString(sealed)
     }
 
-    fun read(): String {
-        val data = Base64.getDecoder().decode(requireNotNull(prefs.getString("sealed", null)))
+    fun decrypt(value: String) = decrypt(value, store().getKey(alias, null) as SecretKey)
+
+    internal fun decrypt(value: String, key: SecretKey): String {
+        val data = Base64.getDecoder().decode(value)
+        require(data.size >= 28)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, store().getKey(alias, null), GCMParameterSpec(128, data, 0, 12))
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
         return String(cipher.doFinal(data, 12, data.size - 12), Charsets.UTF_8)
-    }
-
-    fun clear() {
-        store().deleteEntry(alias)
-        check(prefs.edit().clear().commit())
     }
 }

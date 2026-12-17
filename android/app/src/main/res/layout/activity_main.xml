@@ -275,7 +275,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="豆包实时语音 ›"
+                    android:text="设置与通话记录 ›"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
             </LinearLayout>

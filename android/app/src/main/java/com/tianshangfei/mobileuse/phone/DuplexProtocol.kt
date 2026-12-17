@@ -37,8 +37,16 @@ internal object DuplexProtocol {
         return event("input_audio_buffer.append").put("audio", Base64.getEncoder().encodeToString(data)).toString()
     }
 
-    fun greeting(test: Boolean, remote: Boolean = false) = event("speech_text_buffer.commit")
-        .put("text", if (test) "你好，这是语音连接测试。" else if (remote) GREETING + "通话文字会转给机主的助手，请问您方便继续吗？" else GREETING).toString()
+    fun greeting(test: Boolean, remote: Boolean = false, retain: Boolean = false): String {
+        val disclosure = when {
+            retain && remote -> "文字会保存在机主手机并转给助手，方便继续吗？"
+            remote -> "通话文字会转给机主的助手，请问您方便继续吗？"
+            retain -> "通话文字会保存在机主手机上。"
+            else -> ""
+        }
+        return event("speech_text_buffer.commit")
+            .put("text", if (test) "你好，这是语音连接测试。" else GREETING + disclosure).toString()
+    }
 }
 
 /** Bounded PCM buffer. Retire interrupted responses even if more audio arrives late. */

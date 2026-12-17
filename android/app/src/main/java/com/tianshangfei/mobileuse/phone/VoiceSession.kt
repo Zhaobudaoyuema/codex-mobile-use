@@ -25,6 +25,7 @@ internal class VoiceSession(
     private val factory: WebSocket.Factory = client,
     private val remote: Boolean = false,
     private val recognized: (String) -> Unit = {},
+    private val transcript: Transcript? = null,
     private val captions: (String, String) -> Unit = { _, _ -> },
 ) : WebSocketListener() {
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
@@ -41,6 +42,7 @@ internal class VoiceSession(
     private var playing = false
     private var mode = ""
     private val subtitles = CallCaptions()
+    private val greeting = DuplexProtocol.greeting(route == null, remote, transcript != null)
 
     fun start(key: String) {
         require(DuplexProtocol.validKey(key))
@@ -80,11 +82,14 @@ internal class VoiceSession(
         try {
             require(text.length <= 73728)
             val frame = JSONObject(text)
-            if (route != null && ready.get()) subtitles.accept(frame)
+            if (route != null && ready.get()) {
+                subtitles.accept(frame)
+                transcript?.accept(frame)
+            }
             when (frame.getString("type")) {
                 "session.created" -> {
                     check(!ready.get())
-                    check(webSocket.send(DuplexProtocol.greeting(route == null, remote)))
+                    check(webSocket.send(greeting))
                     ready.set(true)
                 }
                 "response.output_audio.done" -> announced.set(true)
@@ -113,7 +118,7 @@ internal class VoiceSession(
             if (!received.get() && seconds >= 12) return stop("未收到豆包语音，请检查网络和额度")
             val output = audio.next()
             if (output.audible) {
-                received.set(true)
+                if (!received.getAndSet(true)) transcript?.greeting(JSONObject(greeting).getString("text"))
                 if (route == null) return stop("测试成功 · 已收到豆包返回的语音")
             }
             val input = if (route == null) ByteArray(DuplexProtocol.INPUT_BYTES) else

@@ -38,12 +38,14 @@ internal object AgentAccess {
         if (activity.display?.displayId != android.view.Display.DEFAULT_DISPLAY) return
         if (prefs(activity).getBoolean("cleanup", false)) return apply(activity, button, status, false)
         if (ready(activity)) return apply(activity, button, status, false)
-        if (!VoiceKey(activity).configured) {
+        if (!enabled(activity) && !VoiceKey(activity).configured) {
             status.text = "请先保存豆包语音密钥"
             return
         }
+        val retain = CallHistory.keepText(activity)
+        val notice = if (retain) "本机加密保存任务和通话原文。" else "本机只保存通话概况。"
         val prompt = AlertDialog.Builder(activity).setTitle("允许已配对的 Agent 直接打电话？")
-            .setMessage("所有已配对电脑可用默认 SIM 卡拨出普通国内电话，无需逐通确认，可能产生话费和模型费。请只配对可信电脑。\n\n允许电话权限，并通过无线调试助手注册本应用为通话伴侣，保留系统拨号器。接通后自动静音并向对方说明 AI 身份，对话由豆包处理，文字经中转返回发起任务。不会自动接听来电。可在此关闭。")
+            .setMessage("所有已配对电脑可用默认 SIM 卡拨出普通国内电话，无需逐通确认，可能产生话费和模型费。请只配对可信电脑。\n\n允许电话权限，并通过无线调试助手注册本应用为通话伴侣，保留系统拨号器。接通后自动静音并向对方说明 AI 身份，对话由豆包处理，文字经中转返回发起任务。${notice}不会自动接听来电。可在此关闭。")
             .setNegativeButton("取消", null)
             .setPositiveButton("允许外拨") { _, _ ->
                 if (!granted(activity)) activity.requestPermissions(required, REQUEST)
@@ -62,6 +64,7 @@ internal object AgentAccess {
 
     @Synchronized private fun register(c: Context, on: Boolean): Boolean {
         val prefs = prefs(c)
+        if (!prefs.contains("keep_text")) CallHistory.setKeepText(c, CallHistory.keepText(c))
         if (!on) {
             prefs.edit().putBoolean("enabled", false).remove("registered").putBoolean("cleanup", true).commit()
             AgentCalls.cancel()
@@ -88,6 +91,7 @@ internal object AgentAccess {
                 if (activity.isDestroyed) return@runOnUiThread
                 button.isEnabled = true
                 button.text = label(c)
+                (activity as? PhoneActivity)?.refreshSettings()
                 status.text = when {
                     !ok && !on -> "已停用外拨。请重连后台助手后完成移除"
                     !ok -> "注册失败，请检查电话权限与无线调试。部分系统不支持电话伴侣"

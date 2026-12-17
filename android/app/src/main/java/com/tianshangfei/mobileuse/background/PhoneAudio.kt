@@ -16,6 +16,8 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import com.tianshangfei.mobileuse.phone.DuplexProtocol
+import com.tianshangfei.mobileuse.phone.AudioIssue
+import com.tianshangfei.mobileuse.phone.AudioWindow
 
 /** Only the local, UID-checked Binder is allowed to lease a muted cellular call. */
 internal class PhoneAudio(private val context: Context) {
@@ -24,6 +26,11 @@ internal class PhoneAudio(private val context: Context) {
             ?: AudioManager::class.java.getConstructor(Context::class.java).newInstance(context)
     }
     private var current: Lease? = null
+    private var failedOwner: IBinder? = null
+    private var lastIssue = AudioIssue.UNKNOWN
+
+    @Synchronized fun failure(owner: IBinder): String =
+        if (failedOwner === owner) lastIssue.name else AudioIssue.OWNER_LOST.name
 
     private fun eligible() = manager.mode == AudioManager.MODE_IN_CALL && manager.isMicrophoneMute
 
@@ -58,29 +65,36 @@ internal class PhoneAudio(private val context: Context) {
 
     @Synchronized private fun checkLease(lease: Lease): Boolean {
         if (current !== lease) return false
-        if (!runCatching { lease.valid() }.getOrDefault(false)) stopAll()
+        runCatching { lease.invalid() }.getOrDefault(AudioIssue.UNKNOWN)?.let { stopAll(it) }
         return current != null
     }
 
     @Synchronized fun exchange(owner: IBinder, playback: ByteArray, flush: Boolean): ByteArray? {
         val lease = current?.takeIf { it.owner === owner } ?: return null
         return try {
-            check(lease.valid() && playback.size == DuplexProtocol.OUTPUT_BYTES)
+            val issue = lease.invalid() ?: if (playback.size != DuplexProtocol.OUTPUT_BYTES) AudioIssue.FRAME_SIZE else null
+            if (issue != null) {
+                stopAll(issue)
+                return null
+            }
             lease.frame(playback, flush)
         } catch (_: Exception) {
-            stopAll()
+            stopAll(lease.failure)
             null
         }
     }
 
     @Synchronized fun close(owner: IBinder) {
         if (current?.owner === owner) stopAll()
+        if (failedOwner === owner) failedOwner = null
     }
 
-    @Synchronized fun stopAll() {
-        val old = current
+    @Synchronized fun stopAll(issue: AudioIssue = AudioIssue.HELPER_RELEASED) {
+        val old = current ?: return
+        failedOwner = old.owner
+        lastIssue = issue
         current = null
-        old?.release()
+        old.release()
     }
 
     private inner class Lease(val owner: IBinder) : IBinder.DeathRecipient {
@@ -91,15 +105,22 @@ internal class PhoneAudio(private val context: Context) {
         private var redirect = false
         private var filled = 0
         private val input = ByteArray(DuplexProtocol.INPUT_BYTES)
-        private var remaining = ByteArray(0)
-        private var lastRead = start
+        private lateinit var window: AudioWindow
+        var failure = AudioIssue.UNKNOWN
+            private set
 
         override fun binderDied() = close(owner)
 
-        fun valid(): Boolean {
+        fun invalid(): AudioIssue? {
             val now = SystemClock.elapsedRealtime()
-            return now - start < DuplexProtocol.MAX_SECONDS * 1000L && now - last < 1500 &&
-                owner.isBinderAlive && eligible()
+            return when {
+                now - start >= DuplexProtocol.MAX_SECONDS * 1000L -> AudioIssue.SESSION_LIMIT
+                !owner.isBinderAlive -> AudioIssue.OWNER_LOST
+                manager.mode != AudioManager.MODE_IN_CALL -> AudioIssue.CALL_MODE_LOST
+                !manager.isMicrophoneMute -> AudioIssue.UNMUTED
+                now - last >= 1500 -> AudioIssue.FRAME_TIMEOUT
+                else -> null
+            }
         }
 
         fun start(redirect: Boolean) {
@@ -151,7 +172,7 @@ internal class PhoneAudio(private val context: Context) {
                 SystemClock.sleep(20)
                 if (routed(down, up)) {
                     last = SystemClock.elapsedRealtime()
-                    lastRead = last
+                    window = AudioWindow(last)
                     return
                 }
             }
@@ -169,23 +190,29 @@ internal class PhoneAudio(private val context: Context) {
             val down = checkNotNull(recorder)
             val up = checkNotNull(player)
             last = SystemClock.elapsedRealtime()
-            check(routed(down, up) && down.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            failure = AudioIssue.ROUTE_CHANGED
+            check(routed(down, up))
+            failure = AudioIssue.RECORDER_STOPPED
+            check(down.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            failure = AudioIssue.WRITE_ERROR
             if (flush) {
                 up.pause()
                 up.flush()
-                remaining = ByteArray(0)
+                window.resetPlayback()
                 up.play()
             }
-            val pending = if (remaining.isEmpty()) bytes else remaining + bytes
-            check(pending.size <= 9600)
-            val written = up.write(pending, 0, pending.size, AudioTrack.WRITE_NON_BLOCKING)
-            check(written >= 0)
-            remaining = pending.copyOfRange(written, pending.size)
+            window.play(bytes) { up.write(it, 0, it.size, AudioTrack.WRITE_NON_BLOCKING) }?.let {
+                failure = it
+                error(it.name)
+            }
+            failure = AudioIssue.READ_ERROR
             val read = down.read(input, filled, input.size - filled, AudioRecord.READ_NON_BLOCKING)
-            check(read >= 0 && last - lastRead < 1200)
+            window.read(last, read, filled + read == input.size)?.let {
+                failure = it
+                error(it.name)
+            }
             filled += read
             if (filled < input.size) return ByteArray(input.size)
-            lastRead = last
             filled = 0
             return input.copyOf()
         }

@@ -633,6 +633,7 @@ class FlyShellService(
     override fun openVoiceCall(owner: android.os.IBinder) = voice.open(owner)
     override fun exchangeVoiceFrame(owner: android.os.IBinder, playback: ByteArray, flush: Boolean) =
         voice.exchange(owner, playback, flush)
+    override fun voiceFrameFailure(owner: android.os.IBinder) = voice.failure(owner)
     override fun closeVoiceCall(owner: android.os.IBinder) = voice.close(owner)
 
     override fun releaseAll() {

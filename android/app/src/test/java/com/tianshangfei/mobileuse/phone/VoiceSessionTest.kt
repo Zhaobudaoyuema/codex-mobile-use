@@ -109,6 +109,8 @@ class VoiceSessionTest {
     private class FakeRoute(val result: String = "direct", val hello: Boolean = false) : VoiceRoute {
         var closed = 0
         var frames = 0
+        var failureCode = AudioIssue.UNKNOWN
+        override fun failure() = failureCode
         @Volatile var lost = false
         override fun open() = result
         override fun exchange(output: ReplyAudio.Output): ByteArray? {
@@ -287,6 +289,20 @@ class VoiceSessionTest {
             run.await()
             assertTrue(run.events.isEmpty())
             assertEquals(1, run.route!!.closed)
+        }
+    }
+
+    @Test fun helperFailuresPreserveExactCodeAndStopOnlyOnce() {
+        for (issue in listOf(AudioIssue.READ_TIMEOUT, AudioIssue.ROUTE_CHANGED, AudioIssue.UNMUTED,
+                AudioIssue.WRITE_BACKLOG, AudioIssue.UNKNOWN)) {
+            val route = FakeRoute().apply { failureCode = issue; lost = true }
+            val run = Run(route, remote = true)
+            run.begin()
+            run.await()
+            assertEquals(issue, run.voice.audioIssue)
+            assertEquals(issue.label, run.result)
+            assertEquals(1, route.closed)
+            assertTrue(run.events.none { it.getString("type") == "input_audio_buffer.append" })
         }
     }
 

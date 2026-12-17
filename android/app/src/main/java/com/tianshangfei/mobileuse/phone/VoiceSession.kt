@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal interface VoiceRoute {
     fun open(): String
     fun exchange(output: ReplyAudio.Output): ByteArray?
+    fun failure(): AudioIssue = AudioIssue.UNKNOWN
     fun close()
 }
 
@@ -35,6 +36,12 @@ internal class VoiceSession(
     private val received = AtomicBoolean()
     private val audio = ReplyAudio()
     @Volatile private var socket: WebSocket? = null
+    @Volatile var audioIssue: AudioIssue? = null
+        private set
+    private fun audioFailure(issue: AudioIssue) {
+        audioIssue = issue
+        stop(issue.label)
+    }
     private val firstTurn = FirstTurn()
     @Volatile private var firstLine: String? = null
     @Volatile private var listening = !remote
@@ -126,7 +133,11 @@ internal class VoiceSession(
             if (route == null && received.get() && output.drained) return stop(TEST_PASSED)
             if (route == null && seconds >= 15) return stop("语音响应不完整，请检查网络")
             val input = if (route == null) ByteArray(DuplexProtocol.INPUT_BYTES) else
-                route.exchange(output) ?: return stop("通话结束、静音已取消或电话通道不可用")
+                try {
+                    route.exchange(output) ?: return audioFailure(route.failure())
+                } catch (_: Exception) {
+                    return audioFailure(AudioIssue.HELPER_LOST)
+                }
             if (stopped.get()) return
             val cue = if (remote && firstLine == null)
                 firstTurn.observe(input, (now - started) / 1_000_000) else FirstTurn.Cue.INITIATE

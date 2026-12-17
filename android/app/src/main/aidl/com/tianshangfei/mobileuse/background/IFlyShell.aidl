@@ -37,4 +37,5 @@ interface IFlyShell {
     byte[] exchangeVoiceFrame(IBinder owner, in byte[] playback, boolean flush) = 30;
     void closeVoiceCall(IBinder owner) = 31;
     boolean setPhoneCompanion(boolean enabled) = 32;
+    String voiceFrameFailure(IBinder owner) = 33;
 }

@@ -4,6 +4,10 @@
 
 `call-dial` 经签名调用系统电话，可能在主屏显示正常通话界面。使用已授权的默认 SIM 和手机本地豆包语音密钥。可能产生运营商话费、模型费。一个任务只拨一次。系统未返回匹配通话时不接管也不挂断未知电话。请用户核实，禁止重试。通话过程中手机取消静音表示人工接手。
 
+0.20.5 起，Agent 外拨结束时 `call-status` 返回 `outcome`、接通时长 `connectedSeconds` 和系统结束原因 `disconnectCause`（有原始码时附 `disconnectCode`）。以 `answered=true` 且 `hangupBy=remote` 判断对方挂断。仅凭系统 remote 码也可能是未接听。`hangupBy=local` 表示本机侧，不能断定本人手动操作。`disconnectRequestedBy` 的 agent、app、none 分别表示助手、天上飞保护机制发出请求、没有记录到请求。即使发过请求，最终仍可能是对方先挂断。无明确证据报无法确定。本人接手不等于挂断。旧版没有这些字段，不能追溯。
+
+音频异常时 `audioIssue` 区分电话模式或路由变化、取消静音、下行读取失败/超时、上行写入失败/积压、后台助手断开等。`reason` 是补充说明。勿从无转写、失败码、通话时长推断对方是否听见或谁先挂断。
+
 电话音色在手机上保存，所有已配对的 Agent 共用。先查 `call-status` 的 `voiceSettings.defaultVoice` 和 `ownerConfigured`，字段缺失请升级，禁止试拨。只有机主要求绑定自己已复刻的声音时，才把本人音色 ID 从私密来源经标准输入传入 `call-voice <id> --voice owner --bind-owner-stdin --user-directed`，签名后经 Relay 转发并在手机加密保存。不得把 ID、密钥或录音写入技能、日志和经验。切回 vivi 保留绑定。单通电话传 `--voice` 不修改默认值。音色不可用时告知机主，不换声重拨。
 
 `call-status` 和 `call-end` 使用同一个客户端和任务名，参数为设备 ID。`--wait` 只轮询状态，超时不挂断。接通最多 5 分钟，未接听约 45 秒后结束。识别出的对方文字 `remoteSpeech` 和实时片段 `latestSpeech` 经 Relay 回到当前任务，可能识别有误。结束后手机仅在内存中保留结果 10 分钟。不得将通话数据写入共享记忆。

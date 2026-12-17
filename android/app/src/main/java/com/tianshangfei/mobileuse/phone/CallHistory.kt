@@ -116,7 +116,7 @@ internal data class CallRecord(
 
         fun result(state: String, answered: Boolean): String = when (state) {
             "ended" -> "通话结束"
-            "ended_by_agent" -> if (answered) "助手挂断" else "拨号取消"
+            "ended_by_agent" -> if (answered) "助手请求挂断" else "取消拨号"
             "not_connected", "no_answer" -> "未接通"
             "user_takeover" -> "本人接手"
             "cancelled" -> "已取消"

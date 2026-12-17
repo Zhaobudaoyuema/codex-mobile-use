@@ -66,8 +66,12 @@ internal object AgentCalls {
         var voice: VoiceSession? = null
         var requestedMute = false
         var ending = false
+        var endCommand = false
         var finalState: String? = null
         var finalReason = ""
+        var requestedBy: String? = null
+        var voiceFailure: String? = null
+        var handingOff = false
         var speech = ""
         var assistant = ""
         val answers = ArrayDeque<String>()
@@ -109,6 +113,7 @@ internal object AgentCalls {
                     .put("voiceSettings", voiceStatus(VoiceKey(service)))
                 ActionType.CALL_END -> if (job == null) results[owner] ?: fail("no_owned_call")
                     else {
+                        job.endCommand = true
                         job.ending = true
                         if (job.call != null) finish(job, "ended_by_agent", true) else job.state = "cancelling"
                         results[owner] ?: job.view()
@@ -189,10 +194,7 @@ internal object AgentCalls {
     fun observe(service: AgentInCallService, call: Call) {
         val j = current ?: return
         runCatching {
-            if (j.call === call && call.details.state == Call.STATE_DISCONNECTED) {
-                complete(j, j.finalState ?: if (j.connected > 0) "ended" else "not_connected", j.finalReason)
-                return
-            }
+            if (j.call === call && terminal(j, call)) return
             if (j.finalState != null) return
             if (!matches(j, call)) {
                 if (j.call === call) finish(j, "call_changed", false)
@@ -206,10 +208,8 @@ internal object AgentCalls {
     }
 
     private fun advance(j: Job, call: Call, service: AgentInCallService) {
+        if (terminal(j, call) || j.handingOff || j.voiceFailure != null) return
         val state = call.details.state
-        if (state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING) {
-            return finish(j, if (j.connected > 0) "ended" else "not_connected", false)
-        }
         val active = state == Call.STATE_ACTIVE
         if (active && j.connected == 0L) j.connected = now()
         val muted = service.getSystemService(AudioManager::class.java)?.isMicrophoneMute == true
@@ -218,12 +218,13 @@ internal object AgentCalls {
         when (CallPolicy.decide(allowed, single, active, j.connected != 0L, muted, j.voice != null,
             j.requestedMute, now() - j.connected)) {
             CallPolicy.Decision.END -> return finish(j, when {
+                j.endCommand -> "ended_by_agent"
                 !allowed -> "cancelled"
                 !single -> "multiple_calls"
                 !active -> "call_interrupted"
                 else -> "mute_failed"
             }, true)
-            CallPolicy.Decision.RELEASE -> return finish(j, "user_takeover", false)
+            CallPolicy.Decision.RELEASE -> return handOff(j)
             CallPolicy.Decision.MUTE -> {
                 j.requestedMute = true
                 j.state = "muting"
@@ -237,14 +238,20 @@ internal object AgentCalls {
         val key = VoiceKey(service).read()
         j.state = "connecting_voice"
         val session = VoiceSession(LocalCallRoute(helper), j.goal, {
-            main.post { if (current === j) j.state = "talking" }
+            main.post { if (current === j && j.finalState == null && !j.handingOff) j.state = "talking" }
         }, { reason ->
             main.post {
-                if (current === j) {
-                    val takeover = !runCatching { service.getSystemService(AudioManager::class.java)?.isMicrophoneMute == true }
-                        .getOrDefault(true)
-                    finish(j, if (takeover) "user_takeover" else "voice_stopped", !takeover, reason)
-                }
+                if (current !== j || j.finalState != null || j.handingOff) return@post
+                // Audio shutdown can precede Telecom's disconnect callback. Stop streaming
+                // immediately, then let the final call state win before requesting a hangup.
+                j.voiceFailure = reason
+                j.state = "voice_stopping"
+                main.postDelayed({
+                    if (current !== j || j.finalState != null || j.handingOff || terminal(j, call)) return@postDelayed
+                    val stillMuted = runCatching { service.getSystemService(AudioManager::class.java)?.isMicrophoneMute }.getOrNull()
+                    if (stillMuted == false || j.voice?.audioIssue == AudioIssue.UNMUTED) handOff(j)
+                    else finish(j, "voice_stopped", true, reason)
+                }, 500)
             }
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
@@ -268,6 +275,7 @@ internal object AgentCalls {
             when {
                 c == null && elapsed > 12000 -> finish(j, "unverified_call_check_system_dialer", false)
                 c == null -> if (!j.authorized()) j.ending = true
+                terminal(j, c) -> return
                 !matches(j, c) -> finish(j, "call_changed", false)
                 j.connected == 0L && elapsed > 45000 -> finish(j, "no_answer", true)
                 j.connected > 0 && now() - j.connected >= 300000 -> finish(j, "time_limit", true)
@@ -277,7 +285,45 @@ internal object AgentCalls {
         if (current === j) main.postDelayed({ watch(j) }, 250)
     }
 
-    fun removed(c: Call) { current?.takeIf { it.call === c }?.let { complete(it, it.finalState ?: if (it.connected > 0) "ended" else "not_connected", it.finalReason) } }
+    private fun naturalState(j: Job) = if (j.connected > 0) "ended" else "not_connected"
+
+    private fun handOff(j: Job) {
+        if (j.handingOff || j.finalState != null) return
+        j.handingOff = true
+        j.voice?.stop()
+        j.state = "user_takeover"
+        // Mute may also clear as a call ends. Never disconnect once control is released.
+        main.postDelayed({
+            if (current === j && j.finalState == null && j.call?.let { terminal(j, it) } != true)
+                complete(j, "user_takeover", "")
+        }, 600)
+    }
+
+    private fun terminal(j: Job, call: Call): Boolean {
+        when (call.details.state) {
+            Call.STATE_DISCONNECTED -> complete(j, j.finalState ?: naturalState(j), j.finalReason)
+            Call.STATE_DISCONNECTING -> if (j.finalState == null) waitForDisconnect(j, naturalState(j), "")
+            else -> return false
+        }
+        return true
+    }
+
+    private fun waitForDisconnect(j: Job, state: String, reason: String) {
+        j.state = "disconnecting"
+        j.finalState = state
+        j.finalReason = reason
+        j.voice?.stop()
+        main.postDelayed({
+            if (current === j) {
+                if (j.call?.details?.state == Call.STATE_DISCONNECTED) complete(j, state, reason)
+                else complete(j, "disconnect_unconfirmed_check_system_dialer", reason)
+            }
+        }, 4000)
+    }
+
+    fun removed(c: Call) {
+        current?.takeIf { it.call === c }?.let { complete(it, it.finalState ?: naturalState(it), it.finalReason) }
+    }
     fun detached(s: AgentInCallService) { current?.takeIf { it.companion === s }?.let { complete(it, "service_lost_check_system_dialer", "") } }
     fun cancel(s: MobileUseForegroundService? = null) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { cancel(s) }; return }
@@ -290,16 +336,17 @@ internal object AgentCalls {
 
     private fun finish(j: Job, state: String, disconnect: Boolean, reason: String = "") {
         if (current !== j || j.finalState != null) return
-        j.voice?.stop()
         val call = j.call
+        if (call != null && terminal(j, call)) return
+        if (j.handingOff) return
         if (disconnect && call != null) {
-            j.state = "disconnecting"
-            j.finalState = state
-            j.finalReason = reason
-            runCatching { if (matches(j, call)) call.disconnect() }
-            main.postDelayed({
-                if (current === j) complete(j, "disconnect_unconfirmed_check_system_dialer", reason)
-            }, 4000)
+            waitForDisconnect(j, state, reason)
+            runCatching {
+                if (matches(j, call)) {
+                    call.disconnect()
+                    j.requestedBy = if (state == "ended_by_agent") "agent" else "app"
+                }
+            }
         } else complete(j, state, reason)
     }
 
@@ -311,11 +358,14 @@ internal object AgentCalls {
         // Telecom restores mute on disconnect. Never unmute a replacement or ambiguous call.
         val text = j.transcript?.takeIf { CallHistory.keepText(j.service) }
         val seconds = if (j.connected == 0L) 0L else (now() - j.connected) / 1000
-        val outcome = CallRecord.result(state, j.connected > 0) +
-            if (reason.isNotBlank()) " · $reason" else ""
+        val code = j.call?.details?.let { CallEnding.confirmedCode(it.state, it.disconnectCause?.code) }
+        val ending = CallEnding(j.connected > 0, code, j.requestedBy)
+        val detail = reason.ifBlank { j.voiceFailure ?: j.voice?.audioIssue?.label.orEmpty() }
+        val outcome = ending.summary(state, detail)
         CallHistory.add(j.service, CallRecord(j.time, j.number.takeLast(4), j.source,
             text?.let { j.goal }, seconds, outcome, text?.snapshot().orEmpty()))
-        val report = j.view().put("reason", reason)
+        val report = ending.report(j.view()).put("reason", detail).put("outcome", outcome)
+            .put("connectedSeconds", seconds).put("audioIssue", j.voice?.audioIssue?.name)
         results[j.owner] = report
         main.postDelayed({ if (results[j.owner] === report) results.remove(j.owner) }, 600000)
     }

@@ -68,7 +68,7 @@ internal class VoiceSession(
                 socket = ws
                 if (stopped.get()) ws.cancel() else tick(ws)
             } catch (_: Exception) {
-                stop("初始化失败，请检查网络并重连后台助手")
+                stop(if (route == null) "无法连接豆包，请检查网络" else "初始化失败，请检查网络并重连后台助手")
             }
         }
     }
@@ -119,7 +119,7 @@ internal class VoiceSession(
             val output = audio.next()
             if (output.audible) {
                 if (!received.getAndSet(true)) transcript?.greeting(JSONObject(greeting).getString("text"))
-                if (route == null) return stop("测试成功 · 已收到豆包返回的语音")
+                if (route == null) return stop(TEST_PASSED)
             }
             val input = if (route == null) ByteArray(DuplexProtocol.INPUT_BYTES) else
                 route.exchange(output) ?: return stop("通话结束、静音已取消或电话通道不可用")
@@ -147,7 +147,7 @@ internal class VoiceSession(
             val delay = (20_000_000L - (System.nanoTime() - now)).coerceAtLeast(0)
             if (!stopped.get()) worker.schedule({ tick(ws) }, delay, TimeUnit.NANOSECONDS)
         } catch (_: Exception) {
-            stop("通话连接中断，请重连后台助手")
+            stop(if (route == null) "语音连接中断，请检查网络" else "通话连接中断，请重连后台助手")
         }
     }
 
@@ -175,6 +175,14 @@ internal class VoiceSession(
     }
 
     companion object {
+        const val TEST_PASSED = "测试成功 · 已收到豆包返回的语音"
+        const val TEST_CANCELLED = "测试已停止"
+        fun testMessage(reason: String, elapsedMs: Long) = when (reason) {
+            TEST_PASSED -> "连接成功 · ${elapsedMs} 毫秒\n已收到豆包语音。本次测试不播放声音。"
+            TEST_CANCELLED -> reason
+            else -> "连接失败 · $reason"
+        }
+
         private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).pingInterval(5, TimeUnit.SECONDS).build()
     }

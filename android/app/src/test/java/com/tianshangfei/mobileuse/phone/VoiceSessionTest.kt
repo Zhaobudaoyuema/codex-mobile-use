@@ -112,7 +112,49 @@ class VoiceSessionTest {
         run.voice.onMessage(run, delta("test", byteArrayOf(1, 2)).toString())
         run.await()
         assertTrue(run.cancelled && run.result.contains("测试成功"))
+        val message = VoiceSession.testMessage(run.result, 459)
+        assertTrue(message.contains("连接成功") && message.contains("459 毫秒") && message.contains("不播放"))
         assertArrayEquals(ByteArray(640), Base64.getDecoder().decode(run.events[2].getString("audio")))
+    }
+
+    @Test fun testCancellationIgnoresLateAudioAndNetworkFailure() {
+        val run = Run(null)
+        run.begin()
+        run.waitForFrame()
+        run.voice.stop(VoiceSession.TEST_CANCELLED)
+        run.voice.onMessage(run, delta("late", byteArrayOf(1, 2)).toString())
+        run.voice.onFailure(run, Exception("private details"), null)
+        run.await()
+        assertTrue(run.cancelled)
+        assertEquals("测试已停止", VoiceSession.testMessage(run.result, 15))
+    }
+
+    @Test fun testFailureExplainsAuthenticationRateLimitAndNetworkProblems() {
+        for ((code, hint) in listOf(401 to "鉴权", 403 to "鉴权", 429 to "限流", 502 to "连接中断")) {
+            val run = Run(null)
+            run.begin()
+            run.waitForFrame()
+            val response = Response.Builder().request(Request.Builder().url(DuplexProtocol.URL).build())
+                .protocol(Protocol.HTTP_1_1).code(code).message("hidden").build()
+            run.voice.onFailure(run, Exception("hidden"), response)
+            run.await()
+            val message = VoiceSession.testMessage(run.result, 100)
+            assertTrue(message.startsWith("连接失败") && message.contains(hint))
+            assertFalse(message.contains("hidden"))
+        }
+    }
+
+    @Test fun connectivityTestStaysInSettingsAndNeverTouchesCallState() {
+        val ui = File("src/main/java/com/tianshangfei/mobileuse/phone/PhoneActivity.kt").readText()
+        val probe = ui.substringAfter("private fun toggleVoiceTest()").substringBefore("private fun beginManualCall()")
+        assertTrue(probe.contains("VoiceSession(null,"))
+        assertTrue(probe.contains("showTestResult(VoiceSession.testMessage"))
+        assertTrue(probe.contains("testResult.visibility = View.VISIBLE"))
+        for (unwanted in listOf("live.visibility", "content.visibility", "CallHistory", "LocalCallRoute",
+            "startActivity(", "finish()", "scrollTo(", "View.GONE")) {
+            assertFalse(unwanted, probe.contains(unwanted))
+        }
+        assertTrue(ui.substringAfter("private fun stop()").contains("voiceTest?.stop("))
     }
 
     @Test fun remoteCallSendsSilenceUntilGreetingPlayed() {

@@ -25,6 +25,9 @@ import com.tianshangfei.mobileuse.background.BackgroundHelperHub
 class PhoneActivity : Activity() {
     private val key by lazy { VoiceKey(this) }
     private var session: VoiceSession? = null
+    private var voiceTest: VoiceSession? = null
+    private lateinit var testButton: TextView
+    private lateinit var testResult: TextView
     private lateinit var status: TextView
     private lateinit var action: TextView
     private lateinit var content: LinearLayout
@@ -115,16 +118,19 @@ class PhoneActivity : Activity() {
             }
             addView(access, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
             addView(row().apply {
-                addView(label("测试语音连接", 14, R.color.accent_dark).tap {
-                    if (!key.configured) editKey()
-                    else AlertDialog.Builder(this@PhoneActivity).setTitle("测试豆包语音？")
-                        .setMessage("只发送测试句和静音，不拨号、不写入通话记录。免费额度用完后可能产生费用。")
-                        .setNegativeButton("取消", null).setPositiveButton("开始测试") { _, _ -> begin(true) }.show()
-                }, weight())
+                testButton = label("测试语音连接", 14, R.color.accent_dark).tap { toggleVoiceTest() }
+                addView(testButton, weight())
                 addView(label("检测通话能力", 14, R.color.text_secondary).tap {
                     CallAudioCheck.show(this@PhoneActivity, it)
                 }, weight())
             })
+            testResult = label("", 14).apply {
+                visibility = View.GONE
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                background = rounded(R.color.surface_subtle, 12)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+            addView(testResult)
         }
         settings.addView(row().apply {
             addView(label("通话记录", 17, bold = true), weight())
@@ -233,7 +239,7 @@ class PhoneActivity : Activity() {
     }
 
     private fun showManual(show: Boolean) {
-        if (session != null) return
+        if (session != null || voiceTest != null) return
         manual.visibility = if (show) View.VISIBLE else View.GONE
         settings.visibility = if (show) View.GONE else View.VISIBLE
         mode.text = if (show) "设置与记录" else "手动接管"
@@ -326,6 +332,7 @@ class PhoneActivity : Activity() {
     private fun keyLabel() = if (key.configured) "管理密钥  ›" else "配置密钥  ›"
 
     private fun editKey() {
+        if (voiceTest != null) return
         val box = column().apply { setPadding(dp(24), dp(4), dp(24), 0) }
         val field = input("粘贴豆包语音 API Key", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, 1024)
         box.addView(label(if (key.configured) "已在本机加密保存。填入新密钥可替换。" else "仅在本机加密保存，直连火山引擎。", 14))
@@ -337,6 +344,7 @@ class PhoneActivity : Activity() {
         val dialog = AlertDialog.Builder(this).setTitle("豆包语音").setView(box)
             .setNegativeButton("取消", null).setPositiveButton("保存", null)
         if (key.configured) dialog.setNeutralButton("移除") { _, _ ->
+            testResult.visibility = View.GONE
             status.text = runCatching { key.clear(); "已移除本机密钥" }.getOrDefault("移除失败，请重试")
             keyButton.text = keyLabel()
         }
@@ -350,6 +358,7 @@ class PhoneActivity : Activity() {
             else runCatching { key.save(value) }.onSuccess {
                 view.dismiss()
                 keyButton.text = keyLabel()
+                testResult.visibility = View.GONE
                 status.text = "已保存 · 请测试连接"
             }.onFailure { field.error = "密钥保存失败，请重试" }
         }
@@ -374,32 +383,79 @@ class PhoneActivity : Activity() {
         val retentionNotice = if (CallHistory.keepText(this)) "本机会加密保存任务及通话原文，请确认对方已同意转写和保存。" else "本机只保存通话概况。"
         confirmation = AlertDialog.Builder(this).setTitle("只接管当前这通电话？")
             .setMessage("请核对系统通话对象，确认只有一通已接通的非紧急电话，并已征得对方同意。\n\n本次交代和对方声音会实时发送给火山引擎，按量计费。${retentionNotice}离开此页、取消静音或满 5 分钟即停止，电话不会挂断。")
-            .setNegativeButton("取消", null).setPositiveButton("对方已同意，启动") { _, _ -> begin(false) }.show()
+            .setNegativeButton("取消", null).setPositiveButton("对方已同意，启动") { _, _ -> beginManualCall() }.show()
     }
 
-    private fun begin(testOnly: Boolean) {
-        if (!foreground || session != null) return
+    private fun toggleVoiceTest() {
+        voiceTest?.let {
+            testButton.isEnabled = false
+            it.stop(VoiceSession.TEST_CANCELLED)
+            return
+        }
+        if (!key.configured) return editKey()
+        confirmation = AlertDialog.Builder(this).setTitle("测试豆包语音？")
+            .setMessage("只发送测试句和静音，不拨号、不播放声音、不写入通话记录。免费额度用完后可能产生费用。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始测试") { _, _ -> startVoiceTest() }.show()
+    }
+
+    private fun showTestResult(message: String, color: Int) {
+        testResult.setTextColor(getColor(color))
+        testResult.text = message
+        testResult.visibility = View.VISIBLE
+    }
+
+    // A connectivity probe stays in settings. No call controls, helper or history.
+    private fun startVoiceTest() {
+        if (!foreground || session != null || voiceTest != null) return
+        status.text = ""
+        val credential = runCatching { key.read() }.getOrNull()?.takeIf(DuplexProtocol::validKey)
+            ?: return showTestResult("无法读取密钥，请重新保存后再试", R.color.status_attention)
+        val started = android.os.SystemClock.elapsedRealtime()
+        val probe = VoiceSession(null, "仅做语音连接测试。", {}, { reason ->
+            val elapsed = android.os.SystemClock.elapsedRealtime() - started
+            runOnUiThread {
+                voiceTest = null
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                testButton.isEnabled = true
+                testButton.text = "重新测试"
+                mode.isEnabled = true
+                mode.alpha = 1f
+                val color = when (reason) {
+                    VoiceSession.TEST_PASSED -> R.color.status_ok
+                    VoiceSession.TEST_CANCELLED -> R.color.text_secondary
+                    else -> R.color.status_attention
+                }
+                showTestResult(VoiceSession.testMessage(reason, elapsed), color)
+            }
+        })
+        voiceTest = probe
+        mode.isEnabled = false
+        mode.alpha = 0.45f
+        testButton.text = "停止测试"
+        showTestResult("正在连接豆包，等待语音返回…", R.color.text_secondary)
+        probe.start(credential)
+    }
+
+    private fun beginManualCall() {
+        if (!foreground || session != null || voiceTest != null) return
         if (!key.configured) return editKey()
         val credential = runCatching { key.read() }.getOrNull()?.takeIf(DuplexProtocol::validKey)
             ?: return run { status.text = "请重新保存密钥" }
-        val route = if (testOnly) null else {
-            val helper = BackgroundHelperHub.get(this).shellOrNull()
-                ?: return run { status.text = "请先重连无线调试后台助手" }
-            LocalCallRoute(helper)
-        }
-        val task = if (testOnly) "仅做语音连接测试。" else goal.text.toString().trim()
+        val helper = BackgroundHelperHub.get(this).shellOrNull()
+            ?: return run { status.text = "请先重连无线调试后台助手" }
+        val route = LocalCallRoute(helper)
+        val task = goal.text.toString().trim()
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(action.windowToken, 0)
-        val transcript = if (!testOnly && CallHistory.keepText(this)) Transcript() else null
+        val transcript = if (CallHistory.keepText(this)) Transcript() else null
         val started = System.currentTimeMillis()
         val elapsed = android.os.SystemClock.elapsedRealtime()
         val run = VoiceSession(route, task, { message ->
             runOnUiThread { if (session != null && !isDestroyed) status.text = message }
         }, { reason ->
-            if (!testOnly) {
-                val text = transcript?.takeIf { CallHistory.keepText(this) }
-                CallHistory.add(this, CallRecord(started, "", "本机", text?.let { task },
-                    (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, reason, text?.snapshot().orEmpty()))
-            }
+            val text = transcript?.takeIf { CallHistory.keepText(this) }
+            CallHistory.add(this, CallRecord(started, "", "本机", text?.let { task },
+                (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, reason, text?.snapshot().orEmpty()))
             runOnUiThread {
                 session = null
                 live.visibility = View.GONE
@@ -412,7 +468,7 @@ class PhoneActivity : Activity() {
                     action.visibility = manual.visibility
                     action.text = "让 AI 接管当前通话"
                     action.background = rounded(R.color.control_primary, 16)
-                    status.text = reason + if (testOnly) "" else "。如需自己说话，请回系统电话取消静音。"
+                    status.text = reason + "。如需自己说话，请回系统电话取消静音。"
                 }
             }
         }, transcript = transcript, captions = { caller, answer ->
@@ -428,25 +484,18 @@ class PhoneActivity : Activity() {
         mode.visibility = View.INVISIBLE
         scroll.scrollTo(0, 0)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (!testOnly) {
-            content.visibility = View.GONE
-            live.visibility = View.VISIBLE
-            heard.text = "等待对方说话…"
-            spoken.text = "正在连接…"
-            scroll.scrollTo(0, 0)
-        } else {
-            content.visibility = View.GONE
-            live.visibility = View.VISIBLE
-            heard.text = "仅发送静音，不采集声音"
-            spoken.text = "你好，这是语音连接测试。"
-        }
-        status.text = if (testOnly) "正在测试语音收发…" else "正在检查电话通道…"
-        action.text = if (testOnly) "停止测试" else "停止 AI，自己接管"
+        content.visibility = View.GONE
+        live.visibility = View.VISIBLE
+        heard.text = "等待对方说话…"
+        spoken.text = "正在连接…"
+        status.text = "正在检查电话通道…"
+        action.text = "停止 AI，自己接管"
         action.background = rounded(R.color.accent_dark, 16)
         run.start(credential)
     }
 
     private fun stop() {
+        voiceTest?.stop(VoiceSession.TEST_CANCELLED)
         session?.stop()
     }
 

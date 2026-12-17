@@ -59,18 +59,63 @@ class VoiceSessionTest {
     @Test fun malformedAndExcessAudioRejected() {
         val audio = ReplyAudio()
         assertThrows(IllegalArgumentException::class.java) { audio.accept(delta("a", byteArrayOf(1))) }
-        repeat(4) { audio.accept(delta("a", ByteArray(48000))) }
-        assertThrows(IllegalArgumentException::class.java) { audio.accept(delta("a", ByteArray(2))) }
+        repeat(16) { audio.accept(delta("a", ByteArray(48000))) }
+        assertThrows(ReplyAudio.BacklogExceeded::class.java) { audio.accept(delta("a", ByteArray(2))) }
     }
 
-    private class FakeRoute(val result: String = "direct") : VoiceRoute {
+    @Test fun nineSecondBurstDrainsEveryByteBeforeCompletion() {
+        // Byte counts only, from the original 1.5-second server burst. No recorded speech.
+        val packets = listOf(
+            16384, 20480, 18432, 20480, 18432, 18432, 20480, 18432,
+            20480, 18432, 18432, 20480, 18432, 20480, 18432, 18432,
+            20480, 18432, 20480, 18432, 20480, 18432, 10240, 1538,
+        )
+        val audio = ReplyAudio()
+        assertFalse(audio.next().drained)
+        val expected = java.io.ByteArrayOutputStream()
+        packets.forEachIndexed { i, n ->
+            val bytes = ByteArray(n) { (i+1).toByte() }
+            expected.write(bytes)
+            audio.accept(delta("burst", bytes))
+        }
+        audio.accept(JSONObject().put("type","response.output_audio.done").put("response_id","burst"))
+        val output = java.io.ByteArrayOutputStream()
+        repeat((expected.size()+959)/960) {
+            val frame = audio.next()
+            assertFalse(frame.drained)
+            output.write(frame.pcm)
+        }
+        assertTrue(audio.next().drained)
+        assertEquals(433666, expected.size())
+        assertArrayEquals(expected.toByteArray(), output.toByteArray().copyOf(expected.size()))
+    }
+
+    @Test fun localTurnDetectorWaitsForPauseButDoesNotStallOnNoise() {
+        val voice = ByteArray(640) { if (it % 4 == 1) 12 else 0 }
+        val quiet = ByteArray(640) { 7 } // DC offset only
+        val gate = FirstTurn()
+        for (t in 0L..200L step 20L) assertEquals(FirstTurn.Cue.WAIT, gate.observe(voice,t))
+        assertEquals(FirstTurn.Cue.WAIT, gate.observe(quiet,320))
+        assertEquals(FirstTurn.Cue.REPLY, gate.observe(quiet,340))
+        val click = FirstTurn()
+        click.observe(voice,0)
+        assertEquals(FirstTurn.Cue.WAIT, click.observe(quiet,900))
+        assertEquals(FirstTurn.Cue.INITIATE, click.observe(quiet,960))
+        val noise = FirstTurn()
+        for(t in 0L..2180L step 20L) assertEquals(FirstTurn.Cue.WAIT, noise.observe(voice,t))
+        assertEquals(FirstTurn.Cue.REPLY, noise.observe(voice,2200))
+    }
+
+    private class FakeRoute(val result: String = "direct", val hello: Boolean = false) : VoiceRoute {
         var closed = 0
         var frames = 0
         @Volatile var lost = false
         override fun open() = result
         override fun exchange(output: ReplyAudio.Output): ByteArray? {
             frames++
-            return if (lost) null else ByteArray(640) { 7 }
+            if (lost) return null
+            if (hello && frames <= 6) return ByteArray(640) { if (it % 4 == 1) 12 else 0 }
+            return ByteArray(640) { 7 }
         }
         override fun close() { closed++ }
     }
@@ -79,6 +124,8 @@ class VoiceSessionTest {
         val events = CopyOnWriteArrayList<JSONObject>()
         val done = CountDownLatch(1)
         val sent = CountDownLatch(1)
+        val speech = CountDownLatch(1)
+        val heard = CountDownLatch(1)
         val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote, transcript = transcript)
         var result = ""
         var cancelled = false
@@ -91,7 +138,11 @@ class VoiceSessionTest {
         override fun send(text: String): Boolean {
             val event = JSONObject(text)
             events.add(event)
-            if (event.getString("type") == "input_audio_buffer.append") sent.countDown()
+            if (event.getString("type") == "speech_text_buffer.commit") speech.countDown()
+            if (event.getString("type") == "input_audio_buffer.append") {
+                sent.countDown()
+                if (Base64.getDecoder().decode(event.getString("audio")).any { it != 0.toByte() }) heard.countDown()
+            }
             return true
         }
         override fun send(bytes: ByteString) = false
@@ -100,6 +151,15 @@ class VoiceSessionTest {
         override fun queueSize() = 0L
         override fun request() = error("unused")
         fun begin() = voice.start("offline-test")
+        fun line(): String {
+            assertTrue(speech.await(3, TimeUnit.SECONDS))
+            return events.single { it.getString("type") == "speech_text_buffer.commit" }.getString("text")
+        }
+        fun playLine() {
+            voice.onMessage(this, delta("first", ByteArray(960) { 1 }).toString())
+            voice.onMessage(this, """{"type":"response.output_audio.done"}""")
+            assertTrue(heard.await(2, TimeUnit.SECONDS))
+        }
         fun await() = assertTrue(done.await(3, TimeUnit.SECONDS))
         fun waitForFrame() = assertTrue(sent.await(3, TimeUnit.SECONDS))
     }
@@ -110,6 +170,8 @@ class VoiceSessionTest {
         run.waitForFrame()
         assertEquals(1, run.done.count.toInt())
         run.voice.onMessage(run, delta("test", byteArrayOf(1, 2)).toString())
+        assertFalse(run.done.await(100, TimeUnit.MILLISECONDS))
+        run.voice.onMessage(run, """{"type":"response.output_audio.done"}""")
         run.await()
         assertTrue(run.cancelled && run.result.contains("测试成功"))
         val message = VoiceSession.testMessage(run.result, 459)
@@ -157,21 +219,35 @@ class VoiceSessionTest {
         assertTrue(ui.substringAfter("private fun stop()").contains("voiceTest?.stop("))
     }
 
-    @Test fun remoteCallSendsSilenceUntilGreetingPlayed() {
-        val run = Run(FakeRoute(), remote = true)
-        run.begin()
-        run.waitForFrame()
-        assertTrue(run.events[1].getString("text").contains("AI"))
-        assertArrayEquals(ByteArray(640), Base64.getDecoder().decode(run.events[2].getString("audio")))
-        run.voice.onMessage(run, delta("greeting", ByteArray(960) { 1 }).toString())
-        run.voice.onMessage(run, """{"type":"response.output_audio.done"}""")
-        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (System.nanoTime() < until && run.events.none { it.optString("audio") == Base64.getEncoder().encodeToString(ByteArray(640) { 7 }) }) {
-            Thread.sleep(20)
+    @Test fun remoteCallsAdaptToWhoSpeaksFirstAndNeverReplayTheFirstHello() {
+        for (hello in listOf(true, false)) {
+            val run = Run(FakeRoute(hello = hello), remote = true)
+            run.begin()
+            run.waitForFrame()
+            assertEquals("input_audio_buffer.append", run.events[1].getString("type"))
+            val line = run.line()
+            assertTrue(line.startsWith(if (hello) "您好" else "喂"))
+            assertTrue(line.contains("AI") && line.contains("转成文字") && line.length < 28)
+            assertEquals(1L, run.heard.count)
+            run.playLine()
+            run.voice.stop()
+            run.await()
+            val chunks = run.events.filter { it.has("audio") }.map { Base64.getDecoder().decode(it.getString("audio")) }
+            assertTrue(chunks.first().all { it.toInt() == 0 })
+            assertTrue(chunks.all { bytes -> bytes.all { it.toInt() == 0 } || bytes.all { it.toInt() == 7 } })
+            assertEquals(1, run.events.count { it.getString("type") == "speech_text_buffer.commit" })
         }
-        run.voice.stop()
+    }
+
+    @Test fun interruptedFirstLineNeverOpensUplink() {
+        val run = Run(FakeRoute(hello = true), remote = true)
+        run.begin()
+        run.line()
+        run.voice.onMessage(run, delta("first", ByteArray(960) { 1 }).toString())
+        run.voice.onMessage(run, """{"type":"response.canceled","response_id":"first"}""")
         run.await()
-        assertArrayEquals(ByteArray(640) { 7 }, Base64.getDecoder().decode(run.events.last().getString("audio")))
+        assertTrue(run.result.contains("打断"))
+        assertEquals(1L, run.heard.count)
     }
 
     @Test fun transcriptReceivesFullTextEvenBetweenCaptionRefreshes() {
@@ -180,7 +256,9 @@ class VoiceSessionTest {
             val run = Run(FakeRoute(), remote, transcript)
             run.begin()
             run.waitForFrame()
-            assertTrue(run.events[1].getString("text").contains("保存"))
+            val line = run.line()
+            assertTrue(line.contains("保存"))
+            if (remote) run.playLine()
             val original = "对方原文".repeat(100)
             run.voice.onMessage(run, JSONObject().put("type", "conversation.item.input_audio_transcription.completed")
                 .put("transcript", original).toString())
@@ -188,7 +266,7 @@ class VoiceSessionTest {
             run.voice.onMessage(run, """{"type":"response.output_text.done"}""")
             run.voice.stop()
             run.await()
-            assertEquals(listOf(original, "收到"), transcript.snapshot().map { it.text })
+            assertEquals((if (remote) listOf(line) else emptyList()) + listOf(original, "收到"), transcript.snapshot().map { it.text })
         }
     }
 

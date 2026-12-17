@@ -34,7 +34,9 @@ internal class VoiceSession(
     private val received = AtomicBoolean()
     private val audio = ReplyAudio()
     @Volatile private var socket: WebSocket? = null
-    private val announced = AtomicBoolean()
+    private val firstTurn = FirstTurn()
+    @Volatile private var firstLine: String? = null
+    @Volatile private var listening = !remote
     private var listenAfter = Long.MAX_VALUE
     private var started = 0L
     private var lastSecond = -1L
@@ -42,7 +44,6 @@ internal class VoiceSession(
     private var playing = false
     private var mode = ""
     private val subtitles = CallCaptions()
-    private val greeting = DuplexProtocol.greeting(route == null, remote, transcript != null)
 
     fun start(key: String) {
         require(DuplexProtocol.validKey(key))
@@ -82,28 +83,28 @@ internal class VoiceSession(
         try {
             require(text.length <= 73728)
             val frame = JSONObject(text)
-            if (route != null && ready.get()) {
+            if (route != null && ready.get() && listening) {
                 subtitles.accept(frame)
                 transcript?.accept(frame)
             }
             when (frame.getString("type")) {
                 "session.created" -> {
                     check(!ready.get())
-                    check(webSocket.send(greeting))
                     ready.set(true)
                 }
-                "response.output_audio.done" -> announced.set(true)
-                "conversation.item.input_audio_transcription.completed" -> if (remote) {
+                "conversation.item.input_audio_transcription.completed" -> if (remote && listening) {
                     subtitles.lastCaller()?.let(recognized)
                 }
                 "error", "session.closed", "conversation.item.input_audio_transcription.failed" ->
                     stop("语音服务中断，请检查模型权限、额度和网络")
-                "response.output_audio.started", "response.output_audio.delta",
+                "response.output_audio.started", "response.output_audio.delta", "response.output_audio.done",
                 "conversation.item.input_audio_transcription.started", "response.canceled" -> {
                     check(ready.get())
-                    audio.accept(frame)
+                    if (firstLine != null) audio.accept(frame)
                 }
             }
+        } catch (_: ReplyAudio.BacklogExceeded) {
+            stop("待播放语音超过 16 秒，已停止")
         } catch (_: Exception) {
             stop("语音数据异常，已停止")
         }
@@ -117,19 +118,38 @@ internal class VoiceSession(
             if (seconds >= DuplexProtocol.MAX_SECONDS) return stop("已达到 5 分钟上限")
             if (!received.get() && seconds >= 12) return stop("未收到豆包语音，请检查网络和额度")
             val output = audio.next()
-            if (output.audible) {
-                if (!received.getAndSet(true)) transcript?.greeting(JSONObject(greeting).getString("text"))
-                if (route == null) return stop(TEST_PASSED)
+            if (output.audible && !received.getAndSet(true)) {
+                firstLine?.let { transcript?.greeting(it) }
             }
+            // A probe must exercise the full response, including any bursts after the first packet.
+            if (route == null && received.get() && output.drained) return stop(TEST_PASSED)
+            if (route == null && seconds >= 15) return stop("语音响应不完整，请检查网络")
             val input = if (route == null) ByteArray(DuplexProtocol.INPUT_BYTES) else
                 route.exchange(output) ?: return stop("通话结束、静音已取消或电话通道不可用")
             if (stopped.get()) return
+            val cue = if (remote && firstLine == null)
+                firstTurn.observe(input, (now - started) / 1_000_000) else FirstTurn.Cue.INITIATE
             if (ready.get()) {
-                // Do not forward the called party's audio during the initial disclosure.
-                if (remote && announced.get() && received.get() && !output.audible && listenAfter == Long.MAX_VALUE)
-                    listenAfter = now + 300_000_000L
-                if (remote && seconds >= 15 && listenAfter == Long.MAX_VALUE) return stop("开场白未完成")
-                val frame = if (remote && now < listenAfter) ByteArray(input.size) else input
+                if (firstLine == null && cue != FirstTurn.Cue.WAIT) {
+                    val line = if (route == null) "你好，这是语音连接测试。"
+                        else DuplexProtocol.firstLine(remote, transcript != null, cue == FirstTurn.Cue.REPLY)
+                    firstLine = line
+                    if (!ws.send(DuplexProtocol.speak(line))) return stop("语音连接中断")
+                }
+                // Wait for both the provider's end marker and local playout. Never
+                // forward or replay the caller's initial salutation during this phase.
+                if (!listening) {
+                    if (output.reset) return stop("语音提示被打断，已停止")
+                    if (received.get() && output.drained) {
+                        if (listenAfter == Long.MAX_VALUE) listenAfter = now + 300_000_000L
+                        if (now >= listenAfter) listening = true
+                    } else {
+                        listenAfter = Long.MAX_VALUE
+                    }
+                    if (!listening && seconds >= 15) return stop("语音提示未完成，已停止")
+                    lastActivity = seconds
+                }
+                val frame = if (listening) input else ByteArray(input.size)
                 if (ws.queueSize() > 32000 || !ws.send(DuplexProtocol.audio(frame))) return stop("网络拥堵，已停止")
                 if (route != null) {
                     subtitles.consume()?.let { (caller, answer) -> captions(caller, answer) }
@@ -138,7 +158,11 @@ internal class VoiceSession(
                     if (lastSecond != seconds || output.audible != playing) {
                         lastSecond = seconds
                         playing = output.audible
-                        val phase = if (playing) "AI 正在说话" else "正在听"
+                        val phase = when {
+                            playing -> "AI 正在说话"
+                            !listening -> "等待接话"
+                            else -> "正在听"
+                        }
                         update("$mode · $phase · ${seconds} 秒")
                     }
                 }

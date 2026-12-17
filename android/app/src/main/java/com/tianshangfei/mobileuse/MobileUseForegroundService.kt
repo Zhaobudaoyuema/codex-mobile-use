@@ -306,6 +306,7 @@ class MobileUseForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        com.tianshangfei.mobileuse.phone.AgentCalls.cancel(this)
         mainHandler.removeCallbacks(idleWatchRunnable)
         cancelHeartbeatAlarm()
         unregisterScreenOffWatch()
@@ -542,6 +543,26 @@ class MobileUseForegroundService : Service() {
         }
         val target = ExecutionTarget.from(action)
         val type = action.optString("type")
+        if (type in ActionType.CALLS) {
+            if (owner.clientId.isBlank() || !relay.isCurrent(socket)) {
+                return errorResult(action, ErrorCode.NOT_ALLOWED, "paired client required")
+            }
+            val reply = com.tianshangfei.mobileuse.phone.AgentCalls.run(this, owner, action) {
+                relay.isCurrent(socket) && !isPaused() && relayEnabled() && backgroundEnabled() &&
+                    (allowWhileLockedEnabled() || !isKeyguardLocked()) && activeTakeoverId == null &&
+                    com.tianshangfei.mobileuse.core.ClientAuthPolicy.checkAuthorization(
+                        clientsStore.getClient(owner.clientId), System.currentTimeMillis()
+                    ) == com.tianshangfei.mobileuse.core.ClientAuthPolicy.CheckResult.Allowed
+            }
+            val failure = reply.optString("failure")
+            if (type != ActionType.CALL_STATUS) {
+                recordAuditEntry(clientId = owner.clientId, clientName = verified.clientName.orEmpty(),
+                    slot = "phone", type = type, pkg = "", detail = if (type == ActionType.CALL_DIAL)
+                        "尾号 " + action.optString("number").takeLast(4) else "",
+                    outcome = if (failure.isEmpty()) "ok" else "error", errorCode = failure, costMs = 0L)
+            }
+            return if (failure.isEmpty()) okResult().put("result", reply) else errorResult(action, failure, "check call-status; never redial")
+        }
         val result = withTaskSlot(action, type, target.slot, owner) {
             dispatchAction(action, requestId, socket, target, type, owner)
         }
@@ -2418,6 +2439,7 @@ class MobileUseForegroundService : Service() {
 
     /** 一键暂停让开：彻底销毁虚拟屏、还原静音、关闭 helper 与 Relay，方便使用支付宝/银行等敏感 App。 */
     fun stepAside() {
+        com.tianshangfei.mobileuse.phone.AgentCalls.cancel(this)
         prefs.edit().putBoolean(KEY_PAUSED, true).commit()
         WirelessAdbManager.get(this).cancelConnect()
         if (::previewController.isInitialized) previewController.hide()

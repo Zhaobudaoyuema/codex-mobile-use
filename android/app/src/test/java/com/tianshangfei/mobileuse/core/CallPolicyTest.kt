@@ -1,0 +1,57 @@
+package com.tianshangfei.mobileuse.core
+
+import com.tianshangfei.mobileuse.core.CallPolicy.Decision
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class CallPolicyTest {
+    private val number = "13800000000"
+    private fun dial() = JSONObject().put("type", "call.dial").put("actionId", "test").put("sessionId", "s")
+        .put("timeout", 10).put("taskKey", "a".repeat(32)).put("number", number)
+        .put("userDirected", true).put("goal", "询问时间")
+
+    @Test fun onlyExplicitOrdinaryNumbers() {
+        for (n in listOf("110", "120", "10086", "4001234567", "16812345678", "17951123456",
+                "01016812345", "+14155550101", "*21*13800000000#", "13800000000;1", "13800000000\n")) {
+            assertEquals(n, ErrorCode.INVALID_ACTION, ActionValidator.validate(dial().put("number", n)))
+        }
+        assertNull(ActionValidator.validate(dial()))
+        assertNull(ActionValidator.validate(dial().put("number", "01088880000")))
+        for (field in listOf("taskKey", "userDirected", "goal", "number")) {
+            assertNotNull(ActionValidator.validate(dial().apply { remove(field) }))
+        }
+        assertNotNull(ActionValidator.validate(dial().put("userDirected", "true")))
+    }
+
+    @Test fun neverAdoptAnotherCall() {
+        fun match(token: String? = "expected", sim: Boolean = true, outgoing: Boolean = true,
+                  gateway: Boolean = false, actual: String = "+86 138-0000-0000") =
+            CallPolicy.correlated("expected", token, sim, number, actual, outgoing, gateway)
+        assertTrue(match())
+        assertFalse(match(null))
+        assertFalse(match("stale"))
+        assertFalse(match(sim = false))
+        assertFalse(match(outgoing = false))
+        assertFalse(match(gateway = true))
+        assertFalse(match(actual = "13900000000"))
+    }
+
+    @Test fun muteOnceThenReleaseWhenHumanTakesOver() {
+        fun step(muted: Boolean, speaking: Boolean = false, requested: Boolean = false, ms: Long = 0) =
+            CallPolicy.decide(true, true, true, true, muted, speaking, requested, ms)
+        assertEquals(Decision.MUTE, step(false))
+        assertEquals(Decision.WAIT, step(false, requested = true))
+        assertEquals(Decision.END, step(false, requested = true, ms = 2600))
+        assertEquals(Decision.CONNECT, step(true))
+        assertEquals(Decision.RUN, step(true, true))
+        assertEquals(Decision.RELEASE, step(false, true))
+    }
+
+    @Test fun noVoiceBeforeAnswerOrOnHoldRevocationOrSecondCall() {
+        assertEquals(Decision.WAIT, CallPolicy.decide(true, true, false, false, true, false, false, 0))
+        assertEquals(Decision.END, CallPolicy.decide(true, true, false, true, true, true, true, 0))
+        assertEquals(Decision.END, CallPolicy.decide(false, true, true, true, true, true, true, 0))
+        assertEquals(Decision.END, CallPolicy.decide(true, false, true, true, true, true, true, 0))
+    }
+}

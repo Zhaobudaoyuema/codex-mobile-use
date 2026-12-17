@@ -34,6 +34,7 @@ class PhoneActivity : Activity() {
     private lateinit var heard: TextView
     private lateinit var spoken: TextView
     private lateinit var scroll: ScrollView
+    private lateinit var access: TextView
     private lateinit var keyButton: TextView
     private var foreground = false
     private var confirmation: AlertDialog? = null
@@ -67,6 +68,14 @@ class PhoneActivity : Activity() {
             addView(column().apply { addView(content); addView(live) })
         }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        card("Agent 自动外拨").apply {
+            access = button(AgentAccess.label(this@PhoneActivity)) {
+                AgentAccess.configure(this@PhoneActivity, access, status)
+            }
+            addView(access)
+            addView(label("一次授权后，已配对电脑可直接拨打你指定的普通号码。请先设置默认通话 SIM 卡。", 13, R.color.text_secondary))
+        }
+        content.addView(label("手动接管", 16, bold = true))
         val incoming = label("接听", 15, bold = true)
         val dial = label("拨打", 15, bold = true)
         content.addView(row().apply {
@@ -118,6 +127,14 @@ class PhoneActivity : Activity() {
         action.background = rounded(R.color.control_primary, 16)
         root.addView(action, LinearLayout.LayoutParams(-1, dp(52)))
         setContentView(root)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != AgentAccess.REQUEST) return
+        if (grantResults.size == 2 && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED })
+            AgentAccess.apply(this, access, status, true)
+        else status.text = "未授权电话权限，无法启用外拨"
     }
 
     private fun keyLabel() = if (key.configured) "管理密钥" else "配置密钥"
@@ -233,7 +250,15 @@ class PhoneActivity : Activity() {
         session?.stop()
     }
 
-    override fun onResume() { super.onResume(); foreground = true }
+    override fun onResume() {
+        super.onResume()
+        if (display?.displayId != android.view.Display.DEFAULT_DISPLAY) {
+            finish()
+            return
+        }
+        foreground = true
+        access.text = AgentAccess.label(this)
+    }
     override fun onPause() {
         foreground = false
         heard.text = ""

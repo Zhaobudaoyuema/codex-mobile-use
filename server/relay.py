@@ -337,7 +337,9 @@ class MobileRelay:
         action_id = action["actionId"]
         # 幂等:同一 actionId 在缓存窗口内只转发一次,返回已缓存结果。
         cache_key = (target_id, action_id)
-        cached = self._idempotency.get(cache_key)
+        # Call results are task-private and transient. The phone deduplicates dials.
+        private = action["type"] in ActionType.CALLS
+        cached = None if private else self._idempotency.get(cache_key)
         if cached is not None:
             self._idempotency.move_to_end(cache_key)
             return cached
@@ -372,7 +374,8 @@ class MobileRelay:
             self._pending.pop((target_id, request_id), None)
 
         result = self._normalize_result(raw, action_id, target_id)
-        self._remember_idempotent(cache_key, result)
+        if not private:
+            self._remember_idempotent(cache_key, result)
         return result
 
     def _normalize_result(self, raw: dict[str, Any], action_id: str, target_id: str) -> dict[str, Any]:

@@ -383,6 +383,14 @@ async def dispatch_action(
     _require_target_access(client, payload.target_id)
     relay = _relay_from_request(request)
     action = dict(payload.action)
+    if isinstance(action.get("type"), str) and action["type"] in ActionType.CALLS:
+        env = action.pop("_e2e", None)
+        if (not client or not isinstance(env, dict) or env.get("v") != 2 or not client.get("client_id")
+                or env.get("clientId") != client["client_id"]):
+            raise HTTPException(status_code=403, detail="call_client_mismatch")
+        if env.get("payload") != json.dumps(action, sort_keys=True, ensure_ascii=False, separators=(",", ":")):
+            raise HTTPException(status_code=400, detail="call_payload_mismatch")
+        action["_e2e"] = env
     src_ip = _real_client_ip(request)
     if src_ip:
         action["_sourceIp"] = src_ip

@@ -30,6 +30,12 @@ object ActionValidator {
             if (action.optString("snapshotId", "").isEmpty()) return ErrorCode.MISSING_SNAPSHOT
         }
 
+        if (type in ActionType.CALLS) {
+            if (action.opt("taskKey") !is String || !Regex("[0-9a-f]{32}").matches(action.getString("taskKey"))) {
+                return ErrorCode.INVALID_ACTION
+            }
+            if (type == ActionType.CALL_DIAL && !CallPolicy.valid(action)) return ErrorCode.INVALID_ACTION
+        }
         return when (type) {
             ActionType.APP_LAUNCH -> {
                 val packageName = action.optString("packageName", "")

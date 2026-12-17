@@ -3,6 +3,7 @@
 以下实现使用了第三方开源代码。
 
 - **Mika**，`https://github.com/wangzan101/Mika`，版本 `604fcd6`，Copyright 2026 wangzan101，Apache License 2.0。
+  - `AgentAccess.kt`、`FlyShellService.kt` 和 `AgentCalls.kt` 参考 Mika 通话伴侣注册及外拨匹配逻辑，仅授权指定应用，保留系统拨号界面。
   - `PhoneAudio.kt` 参考并改编了 ShellCallAudio 的电话上下行路由，改为单次前台授权、按帧交换，依赖用户手动静音。
 
 - **Mika**，`https://github.com/wangzan101/Mika`，参考版本 `ebb0e44`（0.1.33），Copyright 2026 wangzan101，Apache License 2.0。

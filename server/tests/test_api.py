@@ -205,3 +205,34 @@ def test_live_transport_end_to_end(mode, monkeypatch):
     monkeypatch.setattr(mobile_stream, "build_opener", lambda *args: Opener())
     result = list(mobile_stream.frames("https://test", "test", target, signed))
     assert result == ([jpeg] if mode == "video" else [{"seq":1,"nodeCount":9,"displayId":3}])
+
+
+def test_call_binding_and_result_isolation(monkeypatch):
+    from cli.e2e_signer import sign_action
+    from httpx import ASGITransport, AsyncClient
+    import server.main as main
+    target = "simulated-call"
+    monkeypatch.setattr(main, "_require_operator_token", lambda *args: {"client_id": "abc", "target_id": target})
+    async def run():
+        relay = app.state.mobile_relay = MobileRelay()
+        class Phone(_FakeWS):
+            async def send_json(self, msg):
+                self.sent.append(msg["action"]["type"])
+                list(relay._pending.values())[0].set_result({"status": "ok", "result": {"turn": len(self.sent)}})
+        ws = Phone()
+        await relay.attach(ws, target, None)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            async def send(a):
+                return await ac.post("/api/mobile/dispatch", json={"target_id": target, "action": a})
+            base = dict(type="call.dial", taskKey="a"*32, number="13800000000", goal="问时间",
+                        userDirected=True, actionId="act-call", sessionId="session", timeout=10)
+            signed = sign_action(target, base, "22"*32, client_id="abc")
+            assert (await send(base)).status_code == 403
+            assert (await send(sign_action(target, base, "22"*32, client_id="other"))).status_code == 403
+            assert (await send(dict(signed, number="13900000000"))).status_code == 400
+            for n, kind in enumerate(("call.dial", "call.status", "call.end"), 1):
+                result = await send(sign_action(target, dict(base, type=kind), "22"*32, client_id="abc"))
+                assert result.json()["result"]["turn"] == n
+            assert not relay._idempotency
+            assert ws.sent == ["call.dial", "call.status", "call.end"]
+    asyncio.run(run())

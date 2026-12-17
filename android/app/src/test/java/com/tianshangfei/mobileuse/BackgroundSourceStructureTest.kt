@@ -8,6 +8,16 @@ import java.io.File
 /** 平台连接处的静态防回归检查，确保 v0.9.0 零无障碍、零短信、防抢焦点与保活边界不被破坏。 */
 class BackgroundSourceStructureTest {
     @Test
+    fun simChecksUseTheSelectedSubscriptionWithoutPrivilegedAccountAccess() {
+        val calls = File("src/main/java/com/tianshangfei/mobileuse/phone/AgentCalls.kt").readText()
+        assertTrue(calls.contains("createForPhoneAccountHandle(sim)"))
+        assertTrue(calls.contains("tel.isInCall"))
+        assertFalse(calls.contains("isOutgoingCallPermitted("))
+        assertFalse(calls.contains("getPhoneAccount("))
+        assertFalse(File("src/main/AndroidManifest.xml").readText().contains("READ_PHONE_NUMBERS"))
+    }
+
+    @Test
     fun callPreflightHasNoAudioCaptureOrTelephonyActions() {
         val root = File("src/main/java/com/tianshangfei/mobileuse")
         val check = listOf("CallAudioCheck.kt", "background/CallAudioProbe.kt", "core/CallAudioReport.kt")
@@ -17,7 +27,9 @@ class BackgroundSourceStructureTest {
             assertFalse(api, check.contains(api))
         }
         val manifest = File("src/main/AndroidManifest.xml").readText()
-        for (permission in listOf("CALL_PHONE", "RECORD_AUDIO", "READ_PHONE_STATE", "ANSWER_PHONE_CALLS")) {
+        assertTrue(manifest.contains("android.permission.BIND_INCALL_SERVICE"))
+        assertTrue(manifest.contains("android.telecom.IN_CALL_SERVICE_UI"))
+        for (permission in listOf("RECORD_AUDIO", "READ_CALL_LOG", "ANSWER_PHONE_CALLS")) {
             assertFalse(permission, manifest.contains("android.permission.$permission"))
         }
     }

@@ -75,11 +75,11 @@ class VoiceSessionTest {
         override fun close() { closed++ }
     }
 
-    private inner class Run(val route: FakeRoute?) : WebSocket.Factory, WebSocket {
+    private inner class Run(val route: FakeRoute?, remote: Boolean = false) : WebSocket.Factory, WebSocket {
         val events = CopyOnWriteArrayList<JSONObject>()
         val done = CountDownLatch(1)
         val sent = CountDownLatch(1)
-        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this)
+        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote)
         var result = ""
         var cancelled = false
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
@@ -113,6 +113,23 @@ class VoiceSessionTest {
         run.await()
         assertTrue(run.cancelled && run.result.contains("测试成功"))
         assertArrayEquals(ByteArray(640), Base64.getDecoder().decode(run.events[2].getString("audio")))
+    }
+
+    @Test fun remoteCallSendsSilenceUntilGreetingPlayed() {
+        val run = Run(FakeRoute(), remote = true)
+        run.begin()
+        run.waitForFrame()
+        assertTrue(run.events[1].getString("text").contains("AI"))
+        assertArrayEquals(ByteArray(640), Base64.getDecoder().decode(run.events[2].getString("audio")))
+        run.voice.onMessage(run, delta("greeting", ByteArray(960) { 1 }).toString())
+        run.voice.onMessage(run, """{"type":"response.output_audio.done"}""")
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (System.nanoTime() < until && run.events.none { it.optString("audio") == Base64.getEncoder().encodeToString(ByteArray(640) { 7 }) }) {
+            Thread.sleep(20)
+        }
+        run.voice.stop()
+        run.await()
+        assertArrayEquals(ByteArray(640) { 7 }, Base64.getDecoder().decode(run.events.last().getString("audio")))
     }
 
     @Test fun rejectedCallNeverContactsCloud() {

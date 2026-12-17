@@ -526,6 +526,42 @@ def device_status(args):
     return 0 if status == 200 else 1
 
 
+def phone_command(args):
+    """Dial once, then only ask for signed status. Never infer a phone number from UI."""
+    if not args.task_id or not args.task_id.strip():
+        raise SystemExit("call commands require an explicit --task-id")
+    if not operator_client_id() or not operator_private_key():
+        raise SystemExit("call commands require a paired client")
+    kind = {"call-dial": "call.dial", "call-status": "call.status", "call-end": "call.end"}[args.command_name]
+    task = _task_fields(args)
+    session = args.session_id or new_session_id()
+    fields = {}
+    if kind == "call.dial":
+        number = re.sub(r"[ ()-]", "", args.number)
+        if number.startswith("+86"):
+            number = number[3:]
+        if (not re.fullmatch(r"(?:1[3-9][0-9]{9}|0(?:10|2[0-57-9]|[3-9][0-9]{2})[2-8][0-9]{6,7})", number) or number.startswith(("168", "179"))
+                or not args.goal.strip() or len(args.goal.encode("utf-16-le")) > 1000):
+            raise SystemExit("expected a mainland mobile or landline with area code and a 1–500 character goal")
+        fields.update(number=number, goal=args.goal.strip(), userDirected=args.user_directed)
+    deadline = time.monotonic() + getattr(args, "wait", 0)
+    while True:
+        action = dict(type=kind, actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task, **fields)
+        try:
+            status, body = _dispatch_raw(args.target_id, action, timeout=22)
+        except (OSError, http.client.HTTPException, ValueError):
+            status, body = 0, {}
+        if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
+            print_json({"status": status, "body": body, "next": "call-status with the same --task-id; never retry a dial"})
+            return 1
+        result = body.get("result") or {}
+        if not result.get("active") or time.monotonic() >= deadline:
+            print_json({"status": status, "body": body})
+            return 0
+        time.sleep(2)
+        kind, fields = "call.status", {}
+
+
 def dispatch(args):
     if args.command_name == "device-status":
         try:
@@ -3075,6 +3111,17 @@ def build_parser():
     status = sub.add_parser("status", help="show one device status")
     status.add_argument("target_id")
 
+    for command in ("call-dial", "call-status", "call-end"):
+        phone = sub.add_parser(command, help="signed SIM call for one explicitly authorized task")
+        phone.add_argument("target_id")
+        if command == "call-dial":
+            phone.add_argument("--number", required=True)
+            phone.add_argument("--goal", required=True)
+            phone.add_argument("--user-directed", action="store_true", required=True,
+                               help="the user explicitly asked to call this exact number in this task")
+        if command != "call-end":
+            phone.add_argument("--wait", type=int, default=0, help="poll status for up to this many seconds")
+
     executor_status = sub.add_parser("device-status", help="query live executor and background-display status")
     executor_status.add_argument("target_id")
     executor_status.add_argument("--timeout", type=float, default=10)
@@ -3404,6 +3451,8 @@ def main():
         return memory_show(args)
     if args.command_name == "review":
         return review(args)
+    if args.command_name in {"call-dial", "call-status", "call-end"}:
+        return phone_command(args)
     if args.command_name == "jev-status":
         print_json({"model": _JEV_MODEL, "configured": bool(_jev_key()), "goals": sorted(_JEV_LABELS)})
         return 0

@@ -607,6 +607,27 @@ class FlyShellService(
 
     override fun identity(): IntArray = intArrayOf(Process.myUid(), Process.myPid())
 
+    // A local opt-in from PhoneActivity only. No caller-supplied package, UID or shell command.
+    @Synchronized override fun setPhoneCompanion(enabled: Boolean): Boolean {
+        if (myUser != 0 || Build.VERSION.SDK_INT < 31) return false
+        val pkg = "com.tianshangfei.mobileuse"
+        val op = "MANAGE_ONGOING_CALLS"
+        fun companion(value: String) = runCommandSuccess("cmd", "telecom", "add-or-remove-call-companion-app", pkg, value)
+        fun mode(value: String) = runCommandSuccess("cmd", "appops", "set", "--user", "0", pkg, op, value)
+        val current = runCommandOutput(3, "cmd", "appops", "get", "--user", "0", pkg, op)
+        val previous = Regex("MANAGE_ONGOING_CALLS: ([a-z]+)").find(current)?.groupValues?.get(1)
+            ?: if (current.contains("No operations")) "default" else return false
+        if (!enabled) {
+            val removed = companion("0")
+            return (previous != "allow" || mode("default")) && removed
+        }
+        if (previous !in setOf("default", "allow")) return false
+        if (previous == "default" && !mode("allow")) return false
+        if (companion("1")) return true
+        if (previous == "default") mode("default")
+        return false
+    }
+
     private val voice = PhoneAudio(context)
 
     override fun openVoiceCall(owner: android.os.IBinder) = voice.open(owner)

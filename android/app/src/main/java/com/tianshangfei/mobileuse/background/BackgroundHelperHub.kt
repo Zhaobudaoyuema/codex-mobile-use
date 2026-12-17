@@ -11,6 +11,7 @@ import android.os.IBinder
 import com.tianshangfei.mobileuse.MobileUseForegroundService
 import com.tianshangfei.mobileuse.core.HandoffPolicy
 import com.tianshangfei.mobileuse.core.NonceGate
+import com.tianshangfei.mobileuse.phone.AgentAccess
 import java.security.MessageDigest
 
 /** App 进程中的 helper 落点。普通 App 被 Provider 权限和 UID 双重拒绝。 */
@@ -89,6 +90,7 @@ class BackgroundHelperHub private constructor(context: Context) {
             return reject("binder_dead")
         }
         replaceLocked(candidate)
+        Thread { runCatching { AgentAccess.restoreIfNeeded(app) } }.start()
         runCatching {
             candidate.setAudioMuteEnabled(prefs.getBoolean(MobileUseForegroundService.KEY_AUDIO_MUTE, true))
         }

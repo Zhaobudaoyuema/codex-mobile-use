@@ -168,3 +168,19 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("number", ["110", "119", "120", "10086", "95555", "4008888888", "8000000000",
+                                    "+12125550123", "16812345678", "008613800000000", "13800000000,1",
+                                    "*21*13800000000#", "13800000000\n", "01016812345", 13800000000])
+def test_reject_nonordinary_calls(number):
+    assert validate_action(_base("call.dial", taskKey="a"*32, userDirected=True, goal="test", number=number))
+
+
+def test_call_payload():
+    a = _base("call.dial", taskKey="a"*32, userDirected=True, goal="test", number="01088880000")
+    assert not validate_action(a)
+    for k, v in (("taskKey", None), ("userDirected", 1), ("goal", " "), ("goal", "😄"*251)):
+        assert validate_action(dict(a, **{k: v}))
+    assert not validate_action(_base("call.status", taskKey="0"*32))
+    assert validate_action(_base("call.end"))

@@ -23,6 +23,8 @@ internal class VoiceSession(
     private val update: (String) -> Unit,
     private val finished: (String) -> Unit,
     private val factory: WebSocket.Factory = client,
+    private val remote: Boolean = false,
+    private val recognized: (String) -> Unit = {},
     private val captions: (String, String) -> Unit = { _, _ -> },
 ) : WebSocketListener() {
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
@@ -31,6 +33,8 @@ internal class VoiceSession(
     private val received = AtomicBoolean()
     private val audio = ReplyAudio()
     @Volatile private var socket: WebSocket? = null
+    private val announced = AtomicBoolean()
+    private var listenAfter = Long.MAX_VALUE
     private var started = 0L
     private var lastSecond = -1L
     private var lastActivity = 0L
@@ -68,7 +72,7 @@ internal class VoiceSession(
     }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal))) stop("连接已结束")
+        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote))) stop("连接已结束")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -80,8 +84,12 @@ internal class VoiceSession(
             when (frame.getString("type")) {
                 "session.created" -> {
                     check(!ready.get())
-                    check(webSocket.send(DuplexProtocol.greeting(route == null)))
+                    check(webSocket.send(DuplexProtocol.greeting(route == null, remote)))
                     ready.set(true)
+                }
+                "response.output_audio.done" -> announced.set(true)
+                "conversation.item.input_audio_transcription.completed" -> if (remote) {
+                    subtitles.lastCaller()?.let(recognized)
                 }
                 "error", "session.closed", "conversation.item.input_audio_transcription.failed" ->
                     stop("语音服务中断，请检查模型权限、额度和网络")
@@ -112,7 +120,12 @@ internal class VoiceSession(
                 route.exchange(output) ?: return stop("通话结束、静音已取消或电话通道不可用")
             if (stopped.get()) return
             if (ready.get()) {
-                if (ws.queueSize() > 32000 || !ws.send(DuplexProtocol.audio(input))) return stop("网络拥堵，已停止")
+                // Do not forward the called party's audio during the initial disclosure.
+                if (remote && announced.get() && received.get() && !output.audible && listenAfter == Long.MAX_VALUE)
+                    listenAfter = now + 300_000_000L
+                if (remote && seconds >= 15 && listenAfter == Long.MAX_VALUE) return stop("开场白未完成")
+                val frame = if (remote && now < listenAfter) ByteArray(input.size) else input
+                if (ws.queueSize() > 32000 || !ws.send(DuplexProtocol.audio(frame))) return stop("网络拥堵，已停止")
                 if (route != null) {
                     subtitles.consume()?.let { (caller, answer) -> captions(caller, answer) }
                     if (input.any { it.toInt() != 0 }) lastActivity = seconds

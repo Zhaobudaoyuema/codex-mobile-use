@@ -1853,3 +1853,33 @@ def test_non_batch_drift_hands_back_without_model(verified_shop):
     assert r["reason"] == "plan_mismatch" and r["routeFeedback"] == "miss"
     assert len(j.actions) == 2 and not j.sent
     assert "routeLearned" not in _review_shop("--outcome", "done")
+
+
+def test_phone_only_dials_once(monkeypatch):
+    seen = []
+    def dispatch(target, action, timeout):
+        seen.append(action)
+        return 200, {"status": "ok", "result": {"active": len(seen) == 1}}
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
+    monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
+    dial = ["call-dial", "dev", "--number", "+86 138-0000-0000", "--goal", "测试", "--user-directed", "--wait", "30"]
+    with pytest.raises(SystemExit):
+        mobile_operator.phone_command(_parse(dial))
+    prefix = ["--task-id", "t1"]
+    for bad in ("110", "4001234567", "13800000000#"):
+        with pytest.raises(SystemExit):
+            mobile_operator.phone_command(_parse(prefix + dial[:3] + [bad] + dial[4:]))
+    assert not seen
+    assert mobile_operator.phone_command(_parse(prefix + dial)) == 0
+    assert [a["type"] for a in seen] == ["call.dial", "call.status"]
+    assert seen[0]["number"] == "13800000000" and "number" not in seen[1]
+    assert seen[0]["taskKey"] == seen[1]["taskKey"]
+    seen.clear()
+    def offline(target, action, timeout):
+        seen.append(action)
+        raise TimeoutError()
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", offline)
+    assert mobile_operator.phone_command(_parse(prefix + dial)) == 1
+    assert len(seen) == 1

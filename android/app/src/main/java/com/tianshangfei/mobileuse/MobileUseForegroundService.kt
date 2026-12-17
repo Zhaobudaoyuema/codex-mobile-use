@@ -52,6 +52,7 @@ import com.tianshangfei.mobileuse.core.SafetyGatePolicy
 import com.tianshangfei.mobileuse.core.SnapshotStore
 import com.tianshangfei.mobileuse.core.ClientAuthPolicy
 import com.tianshangfei.mobileuse.core.WatchPolicy
+import com.tianshangfei.mobileuse.core.SplashSkip
 import com.tianshangfei.mobileuse.core.VerifiedBatch
 import com.tianshangfei.mobileuse.core.ThermalDiagnostics
 import com.tianshangfei.mobileuse.core.ThermalPolicy
@@ -640,7 +641,7 @@ class MobileUseForegroundService : Service() {
                     )
                 } else {
                     when (type) {
-                        ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""), target.slot)
+                        ActionType.APP_LAUNCH -> handleBackgroundLaunch(action, action.optString("packageName", ""), target.slot, clientId, socket)
                         ActionType.APP_OPEN_URL -> handleBackgroundOpenUrl(
                             action,
                             action.optString("url", ""),
@@ -977,7 +978,9 @@ class MobileUseForegroundService : Service() {
     private fun handleBackgroundLaunch(
         action: JSONObject,
         packageName: String,
-        slotKey: String = ExecutionTarget.DEFAULT_SLOT,
+        slotKey: String,
+        clientId: String? = null,
+        socket: okhttp3.WebSocket? = null,
     ): JSONObject {
         if (!allowlist.isAllowed(packageName)) {
             return errorResult(action, ErrorCode.NOT_ALLOWED, "package not allowlisted: $packageName")
@@ -1033,7 +1036,24 @@ class MobileUseForegroundService : Service() {
                         .put("displaySlot", slot.key)
                         .put("displayId", displayId)
                     if (action.optBoolean("observeAfter", false)) {
-                        waitForBackgroundUiChange(displayId, null, action.optLong("waitForChangeMs", 1800L).coerceIn(0L, 5000L))
+                        val skip = if (action.opt("skipSplashAd") == true && clientId != null && socket != null)
+                            SplashSkip(packageName, slot.display.width, slot.display.height) else null
+                        val wait = action.optLong("waitForChangeMs", 1800L).coerceIn(0L, 5000L)
+                        val until = SystemClock.elapsedRealtime() + minOf(wait, 2500L)
+                        waitForBackgroundUiChange(displayId, null, wait) inspect@{ tree ->
+                            val button = skip?.sample(tree) ?: return@inspect false
+                            if (clientId == null || socket == null || !relay.isCurrent(socket) || heat.mode.pauseNewTasks ||
+                                lockedSlot(slotKey) !== slot || slot.display.displayId != displayId ||
+                                isKeyguardLocked() || isPaused() || activeTakeoverId != null ||
+                                ClientAuthPolicy.checkAuthorization(clientsStore.getClient(clientId), System.currentTimeMillis()) !is ClientAuthPolicy.CheckResult.Allowed ||
+                                !allowlist.isAllowed(packageName) ||
+                                SafetyGatePolicy.effectiveAppRule(packageName, safetyStore.rulesSnapshot()) != SafetyGatePolicy.AppRule.NORMAL ||
+                                backgroundRejection(action, ActionType.UI_TAP, true, packageName, displayId) != null ||
+                                currentPackageOn(displayId) != packageName || SystemClock.elapsedRealtime() >= until) return@inspect false
+                            val tapped = slotExecutor(slot).tap((button.left + button.right) / 2f, (button.top + button.bottom) / 2f)
+                            baseRes.put("splashAdTap", if (tapped is ExecuteResult.Completed) "sent" else "unconfirmed")
+                            true
+                        }
                         mergeObserveAfterLocked(action, slot, baseRes)
                     }
                     okResult().put("result", baseRes)
@@ -1618,25 +1638,27 @@ class MobileUseForegroundService : Service() {
         }
     }
 
-    private fun backgroundTreeSignature(displayId: Int?): String? {
+    private fun backgroundTreeSignature(displayId: Int?, inspect: ((JSONObject?) -> Boolean)? = null): String? {
         if (displayId == null) return null
-        val shell = helperHub.shellOrNull() ?: return null
         diagnostics.treePolls.incrementAndGet()
-        val raw = runCatching { shell.observeDisplay(displayId) }.getOrNull() ?: return null
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val raw = runCatching { helperHub.shellOrNull()?.observeDisplay(displayId) }.getOrNull()
+        val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (inspect?.invoke(obj) == true || obj == null || raw == null) return null // Ignore the pre-tap frame.
         val pkg = obj.optString("package", "")
         val count = obj.optInt("nodeCount", 0)
         return "$pkg#$count#${raw.length}"
     }
 
-    private fun waitForBackgroundUiChange(displayId: Int?, beforeSig: String?, maxWaitMs: Long) {
+    private fun waitForBackgroundUiChange(
+        displayId: Int?, beforeSig: String?, maxWaitMs: Long, inspect: ((JSONObject?) -> Boolean)? = null,
+    ) {
         if (displayId == null || maxWaitMs <= 0) return
         val deadline = SystemClock.elapsedRealtime() + maxWaitMs
         var previous: String? = null
         var unchanged = 0
         Thread.sleep(minOf(140L, maxWaitMs))
         while (SystemClock.elapsedRealtime() < deadline) {
-            val cur = backgroundTreeSignature(displayId)
+            val cur = backgroundTreeSignature(displayId, inspect)
             if (cur != null && cur != beforeSig && cur == previous &&
                 (cur.split('#').getOrNull(1)?.toIntOrNull() ?: 0) >= 8) return
             unchanged = if (cur == previous) unchanged + 1 else 0

@@ -68,9 +68,9 @@ class CallHistoryTest {
     }
 
     @Test fun retainedTextIsDisclosedAndUnknownCallsStayUnknown() {
-        val saved = DuplexProtocol.firstLine(remote = true, retain = true, replying = true)
-        assertTrue(saved.contains("保存") && saved.contains("转成文字给机主"))
-        assertFalse(DuplexProtocol.firstLine(remote = true, retain = false, replying = false).contains("保存"))
+        val saved = DuplexProtocol.manualGreeting(retain = true, recording = false)
+        assertTrue(saved.contains("保存") && saved.contains("转写"))
+        assertFalse(DuplexProtocol.manualGreeting(retain = false, recording = false).contains("保存"))
         assertEquals("未接通", CallRecord.result("no_answer", false))
         assertEquals("本人接手", CallRecord.result("user_takeover", true))
         assertTrue(CallRecord.result("disconnect_unconfirmed_check_system_dialer", true).contains("未确认"))

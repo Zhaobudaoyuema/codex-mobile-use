@@ -34,6 +34,8 @@ object ActionValidator {
             if (action.opt("taskKey") !is String || !Regex("[0-9a-f]{32}").matches(action.getString("taskKey"))) {
                 return ErrorCode.INVALID_ACTION
             }
+            if (type != ActionType.CALL_DIAL && action.has("firstSentence"))
+                return ErrorCode.INVALID_ACTION
             if (!CallPolicy.validVoice(action)) return ErrorCode.INVALID_ACTION
             if (type == ActionType.CALL_DIAL && !CallPolicy.valid(action)) return ErrorCode.INVALID_ACTION
         }

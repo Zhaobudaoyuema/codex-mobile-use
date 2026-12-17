@@ -27,6 +27,7 @@ internal class VoiceSession(
     private val finished: (String) -> Unit,
     private val factory: WebSocket.Factory = client,
     private val remote: Boolean = false,
+    private val firstSentence: String? = null,
     private val recognized: (String) -> Unit = {},
     private val transcript: Transcript? = null,
     private val voice: String = DuplexProtocol.VIVI,
@@ -55,6 +56,9 @@ internal class VoiceSession(
     private var lastActivity = 0L
     private var playing = false
     private var firstAudio = true
+    private var firstWritten = false
+    @Volatile var firstSentenceSent = false
+        private set
     private var playingId: String? = null
     private var trailingSilence = 0
     private var hasSignal = false
@@ -78,7 +82,10 @@ internal class VoiceSession(
         } else if (playingId != null) {
             trailingSilence += output.pcm.size
             if (output.drained && route != null && route.pendingBytes() in 0..trailingSilence) {
-                if (hasSignal) text.playback(output.id, firstAudio, true)
+                if (hasSignal) {
+                    text.playback(output.id, firstAudio, true)
+                    if (firstAudio) firstWritten = true
+                }
                 playingId = null
                 firstAudio = false
                 hasSignal = false
@@ -89,6 +96,7 @@ internal class VoiceSession(
     private val subtitles = CallCaptions()
 
     fun start(key: String) {
+        require(!remote || !firstSentence.isNullOrBlank())
         require(DuplexProtocol.validKey(key))
         require(goal.isNotBlank() && goal.length <= 500)
         worker.execute {
@@ -118,7 +126,7 @@ internal class VoiceSession(
     }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote, voice, tape?.enabled == true))) stop("连接已结束")
+        if (stopped.get() || !webSocket.send(DuplexProtocol.create(goal, remote, voice, firstSentence))) stop("连接已结束")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -177,8 +185,11 @@ internal class VoiceSession(
                 firstTurn.observe(input, (now - started) / 1_000_000) else FirstTurn.Cue.INITIATE
             if (ready.get()) {
                 if (firstLine == null && cue != FirstTurn.Cue.WAIT) {
-                    val line = if (route == null) "你好，这是语音连接测试。"
-                        else DuplexProtocol.firstLine(remote, retain, cue == FirstTurn.Cue.REPLY, tape?.enabled == true)
+                    val line = when {
+                        route == null -> "你好，这是语音连接测试。"
+                        remote -> checkNotNull(firstSentence)
+                        else -> DuplexProtocol.manualGreeting(retain, tape?.enabled == true)
+                    }
                     if (route != null) transcript?.greeting(line)
                     firstLine = line
                     if (!ws.send(DuplexProtocol.speak(line))) return stop("语音连接中断")
@@ -193,10 +204,11 @@ internal class VoiceSession(
                     } else {
                         listenAfter = Long.MAX_VALUE
                     }
-                    if (!listening && seconds >= 15) return stop("语音提示未完成，已停止")
+                    if (!listening && seconds >= 32) return stop("首句未确认播完，已停止")
                     lastActivity = seconds
                 }
-                // Use exactly the same disclosure boundary for the local and provider tracks.
+                // A progress signal for the dialing agent, never a reason to end a call.
+                if (remote && firstWritten && listening) firstSentenceSent = true
                 val caller = input.takeIf { listening }
                 if (route != null) tape?.frame(now - started, caller, route.acceptedAudio())
                 val frame = caller ?: ByteArray(input.size)

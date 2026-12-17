@@ -53,7 +53,8 @@ internal object AgentCalls {
 
     private class Job(
         val service: MobileUseForegroundService, val owner: TaskOwner, val number: String,
-        val goal: String, val sim: PhoneAccountHandle, val authorized: () -> Boolean,
+        val goal: String, val firstSentence: String,
+        val sim: PhoneAccountHandle, val authorized: () -> Boolean,
         val time: Long, val voiceName: String, val voiceId: String,
     ) {
         val retain = CallHistory.keepText(service)
@@ -81,6 +82,7 @@ internal object AgentCalls {
         fun view() = JSONObject().put("voice", voiceName).put("active", current === this).put("state", state)
             .put("answered", connected > 0).put("elapsedSeconds", (now() - started) / 1000)
             .put("remoteSpeech", answers.joinToString("\n").takeLast(1600))
+            .put("firstSentenceSent", voice?.firstSentenceSent == true)
             .put("latestSpeech", speech).put("assistant", assistant)
             .put("audioSignal", tape.signal().let { JSONObject().put("caller", it.caller).put("assistant", it.assistant) })
             .put("dialogue", transcript.report()).put("keepText", retain && CallHistory.keepText(service))
@@ -115,6 +117,8 @@ internal object AgentCalls {
                     .put("keepText", CallHistory.keepText(service))
                     .put("keyConfigured", VoiceKey(service).configured)
                     .put("helperReady", BackgroundHelperHub.get(service).ready))
+                    .put("directSpeech", true)
+                    .put("recordAudio", CallHistory.keepAudio(service))
                     .put("voiceSettings", voiceStatus(VoiceKey(service)))
                 ActionType.CALL_END -> if (job == null) results[owner] ?: fail("no_owned_call")
                     else {
@@ -166,7 +170,8 @@ internal object AgentCalls {
         val recent = ledger.all.filterValues { it is Long && wall - it < 86400000L }
         if (id in recent) return fail("already_dialed")
         if (recent.size >= 100 || recent.values.any { wall - (it as Long) < 15000 }) return fail("dial_rate_limit")
-        val job = Job(s, owner, number, action.getString("goal"), sim, authorized, wall, name, voiceId)
+        val job = Job(s, owner, number, action.getString("goal"), action.getString("firstSentence").trim(),
+            sim, authorized, wall, name, voiceId)
         val extras = Bundle().apply {
             putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, sim)
             putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply { putString(TAG, job.token) })
@@ -260,7 +265,8 @@ internal object AgentCalls {
             }
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
-        }, remote = true, voice = j.voiceId, transcript = j.transcript, retain = j.retain, tape = j.tape, recognized = { line ->
+        }, remote = true, firstSentence = j.firstSentence,
+            voice = j.voiceId, transcript = j.transcript, retain = j.retain, tape = j.tape, recognized = { line ->
             main.post {
                 if (current === j) {
                     if (j.answers.size == 12) j.answers.removeFirst()

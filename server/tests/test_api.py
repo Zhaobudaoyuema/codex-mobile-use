@@ -230,8 +230,12 @@ def test_call_binding_and_result_isolation(monkeypatch):
             assert (await send(base)).status_code == 403
             assert (await send(sign_action(target, base, "22"*32, client_id="other"))).status_code == 403
             assert (await send(dict(signed, number="13900000000"))).status_code == 400
+            direct = dict(base, firstSentence="周六几点见？")
+            direct_signed = sign_action(target, direct, "22"*32, client_id="abc")
+            assert (await send(dict(direct_signed, firstSentence="改写内容"))).status_code == 400
             for n, kind in enumerate(("call.dial", "call.status", "call.end"), 1):
-                result = await send(sign_action(target, dict(base, type=kind), "22"*32, client_id="abc"))
+                action = direct if kind == "call.dial" else dict(base, type=kind)
+                result = await send(sign_action(target, action, "22"*32, client_id="abc"))
                 assert result.json()["result"]["turn"] == n
             change = dict(type="call.voice", taskKey="b"*32, userDirected=True, voice="owner",
                           ownerVoice="S_example", actionId="act-voice", sessionId="voice", timeout=10)

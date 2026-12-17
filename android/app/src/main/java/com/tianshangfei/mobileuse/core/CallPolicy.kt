@@ -20,6 +20,8 @@ internal object CallPolicy {
     fun valid(action: JSONObject): Boolean {
         val number = action.opt("number") as? String ?: return false
         val goal = action.opt("goal") as? String ?: return false
+        val sentence = action.opt("firstSentence") as? String ?: return false
+        if (sentence.isBlank() || sentence.length > 120 || sentence.any { it.isISOControl() }) return false
         return action.opt("userDirected") == true && ordinary.matches(number) && !number.startsWith("168") && !number.startsWith("179") &&
             goal.isNotBlank() && goal.length <= 500
     }

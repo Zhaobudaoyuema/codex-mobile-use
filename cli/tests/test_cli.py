@@ -1859,12 +1859,12 @@ def test_phone_only_dials_once(monkeypatch):
     seen = []
     def dispatch(target, action, timeout):
         seen.append(action)
-        return 200, {"status": "ok", "result": {"active": len(seen) == 1}}
+        return 200, {"status": "ok", "result": {"active": len(seen) == 2, "directSpeech": True, "voiceSettings": {}}}
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
     monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
     monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
     monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
-    dial = ["call-dial", "dev", "--number", "+86 138-0000-0000", "--goal", "测试", "--user-directed", "--wait", "30"]
+    dial = ["call-dial", "dev", "--number", "+86 138-0000-0000", "--goal", "测试", "--say", "快递到了。", "--user-directed", "--wait", "30"]
     with pytest.raises(SystemExit):
         mobile_operator.phone_command(_parse(dial))
     prefix = ["--task-id", "t1"]
@@ -1873,16 +1873,21 @@ def test_phone_only_dials_once(monkeypatch):
             mobile_operator.phone_command(_parse(prefix + dial[:3] + [bad] + dial[4:]))
     assert not seen
     assert mobile_operator.phone_command(_parse(prefix + dial)) == 0
-    assert [a["type"] for a in seen] == ["call.dial", "call.status"]
-    assert seen[0]["number"] == "13800000000" and "number" not in seen[1]
-    assert seen[0]["taskKey"] == seen[1]["taskKey"]
+    assert [a["type"] for a in seen] == ["call.status", "call.dial", "call.status"]
+    assert seen[1]["number"] == "13800000000"
+    assert seen[1]["firstSentence"] == "快递到了。"
+    assert seen[1]["goal"] == "测试"
+    assert all("number" not in a and "firstSentence" not in a for a in seen[::2])
+    assert len({a["taskKey"] for a in seen}) == 1
     seen.clear()
     def offline(target, action, timeout):
         seen.append(action)
+        if action["type"] == "call.status":
+            return 200, {"status": "ok", "result": {"directSpeech": True, "voiceSettings": {}}}
         raise TimeoutError()
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", offline)
     assert mobile_operator.phone_command(_parse(prefix + dial)) == 1
-    assert len(seen) == 1
+    assert [a["type"] for a in seen] == ["call.status", "call.dial"]
 
 
 def test_voice_settings_are_signed_separately_and_never_dial(monkeypatch, capsys):
@@ -1891,7 +1896,7 @@ def test_voice_settings_are_signed_separately_and_never_dial(monkeypatch, capsys
 
     def dispatch(target, action, timeout):
         seen.append(action)
-        return 200, {"status": "ok", "result": {"defaultVoice": action.get("voice"), "voiceSettings": {"ownerConfigured": False}}}
+        return 200, {"status": "ok", "result": {"directSpeech": True, "defaultVoice": action.get("voice"), "voiceSettings": {"ownerConfigured": False}}}
 
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
     monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
@@ -1906,13 +1911,52 @@ def test_voice_settings_are_signed_separately_and_never_dial(monkeypatch, capsys
     assert not {"number", "goal"} & set(seen[0])
     for voice in ([], ["--voice", "vivi"]):
         params = ["--task-id", "dial", "call-dial", "dev", "--number", "13800000000",
-                  "--goal", "test", "--user-directed"] + voice
+                  "--goal", "test", "--say", "几点见？", "--user-directed"] + voice
         assert mobile_operator.phone_command(_parse(params)) == 0
-    assert "voice" not in seen[1] and seen[2]["type"] == "call.status"
-    assert seen[3]["voice"] == "vivi" and "ownerVoice" not in seen[3]
+    assert "voice" not in seen[2] and seen[3]["type"] == "call.status"
+    assert seen[4]["voice"] == "vivi" and "ownerVoice" not in seen[4]
     with pytest.raises(SystemExit, match="no dial sent"):
         mobile_operator.phone_command(_parse(params[:-1] + ["owner"]))
     assert seen[-1]["type"] == "call.status"
     monkeypatch.setattr(mobile_operator, "_dispatch_raw", lambda *a, **k: (200, {"status": "ok", "result": {}}))
     with pytest.raises(SystemExit, match="no dial sent"):
         mobile_operator.phone_command(_parse(params))
+
+def test_direct_speech_rejects_bad_or_unsupported_first_line_without_dial(monkeypatch):
+    seen = []
+    def legacy(target, action, timeout):
+        seen.append(action)
+        return 200, {"status": "ok", "result": {"voiceSettings": {"ownerConfigured": True}}}
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", legacy)
+    monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
+    monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
+    dial = ["--task-id", "dial", "call-dial", "dev", "--number", "13800000000",
+            "--goal", "勿朗读", "--user-directed", "--say"]
+    for line in [" ", "a\nb", "x"*121, "😄"*61]:
+        with pytest.raises(SystemExit, match="no dial sent"):
+            mobile_operator.phone_command(_parse(dial + [line]))
+    assert not seen
+    with pytest.raises(SystemExit, match="0.20.8"):
+        mobile_operator.phone_command(_parse(dial + ["十点见。"]))
+    assert [a["type"] for a in seen] == ["call.status"]
+
+@pytest.mark.parametrize("event", [{"firstSentenceSent": True}, {"remoteSpeech": "哪件快递？"}])
+def test_active_call_returns_control_to_agent_without_ending(monkeypatch, capsys, event):
+    import json
+    seen = []
+    def dispatch(target, action, timeout):
+        seen.append(action["type"])
+        assert len(seen) <= 3, "did not yield control to the agent"
+        result = {"active": True, "answered": True, "voiceSettings": {}, "directSpeech": True}
+        if len(seen) == 3:
+            result.update(event)
+        return 200, {"status": "ok", "result": result}
+    monkeypatch.setattr(mobile_operator, "_dispatch_raw", dispatch)
+    monkeypatch.setattr(mobile_operator, "operator_client_id", lambda: "cli-test")
+    monkeypatch.setattr(mobile_operator, "operator_private_key", lambda: "fake")
+    monkeypatch.setattr(mobile_operator.time, "sleep", lambda _: None)
+    args = _parse(["--task-id", "outbound", "call-dial", "dev", "--number", "13800000000",
+                   "--goal", "仅转达", "--say", "快递收到了。", "--user-directed", "--wait", "15"])
+    assert mobile_operator.phone_command(args) == 0
+    assert seen == ["call.status", "call.dial", "call.status"]
+    assert json.loads(capsys.readouterr().out)["body"]["result"]["active"]

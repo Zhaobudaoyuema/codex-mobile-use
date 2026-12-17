@@ -58,8 +58,8 @@ class CallTapeTest {
         assertTrue(result.lines.isEmpty())
         assertEquals("saved", result.audio)
         assertEquals("对方声音很轻", result.soundHint)
-        assertTrue(DuplexProtocol.firstLine(true, false, false, true).contains("录音"))
-        assertFalse(DuplexProtocol.firstLine(true, true, false, false).contains("录音"))
+        assertTrue(DuplexProtocol.manualGreeting(false, true).contains("录音"))
+        assertFalse(DuplexProtocol.manualGreeting(true, false).contains("录音"))
     }
 
     private val id = "123-" + UUID.randomUUID()

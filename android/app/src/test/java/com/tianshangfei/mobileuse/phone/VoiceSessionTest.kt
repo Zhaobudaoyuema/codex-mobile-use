@@ -99,11 +99,11 @@ class VoiceSessionTest {
         assertEquals(FirstTurn.Cue.REPLY, gate.observe(quiet,340))
         val click = FirstTurn()
         click.observe(voice,0)
-        assertEquals(FirstTurn.Cue.WAIT, click.observe(quiet,900))
-        assertEquals(FirstTurn.Cue.INITIATE, click.observe(quiet,960))
+        assertEquals(FirstTurn.Cue.WAIT, click.observe(quiet,240))
+        assertEquals(FirstTurn.Cue.INITIATE, click.observe(quiet,260))
         val noise = FirstTurn()
-        for(t in 0L..2180L step 20L) assertEquals(FirstTurn.Cue.WAIT, noise.observe(voice,t))
-        assertEquals(FirstTurn.Cue.REPLY, noise.observe(voice,2200))
+        for(t in 0L..1480L step 20L) assertEquals(FirstTurn.Cue.WAIT, noise.observe(voice,t))
+        assertEquals(FirstTurn.Cue.REPLY, noise.observe(voice,1500))
     }
 
     private class FakeRoute(val result: String = "direct", val hello: Boolean = false) : VoiceRoute {
@@ -133,7 +133,9 @@ class VoiceSessionTest {
         val sent = CountDownLatch(1)
         val speech = CountDownLatch(1)
         val heard = CountDownLatch(1)
-        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote, transcript = transcript, tape = tape)
+        val voice = VoiceSession(route, "模拟测试", {}, { result = it; done.countDown() }, this, remote = remote,
+            firstSentence = if (remote) "快递收到了，谢谢啦。" else null,
+            transcript = transcript, tape = tape)
         var result = ""
         var cancelled = false
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
@@ -214,7 +216,7 @@ class VoiceSessionTest {
     }
 
     @Test fun personalVoiceOnlyChangesSessionOutput() {
-        fun session(voice: String) = JSONObject(DuplexProtocol.create("test", true, voice)).getJSONObject("session")
+        fun session(voice: String) = JSONObject(DuplexProtocol.create("test", true, voice, "几点到？")).getJSONObject("session")
         val personal = session("S_example")
         val standard = session(DuplexProtocol.VIVI)
         assertEquals("S_example", personal.getJSONObject("audio").getJSONObject("output").getString("voice"))
@@ -243,8 +245,11 @@ class VoiceSessionTest {
             run.waitForFrame()
             assertEquals("input_audio_buffer.append", run.events[1].getString("type"))
             val line = run.line()
-            assertTrue(line.startsWith(if (hello) "您好" else "喂"))
-            assertTrue(line.contains("AI") && line.contains("转成文字") && line.length < 28)
+            assertEquals("快递收到了，谢谢啦。", line)
+            val prompt = run.events.first().getJSONObject("session").getString("instructions")
+            assertFalse(prompt.contains("同意后"))
+            assertTrue(prompt.contains(line))
+            assertFalse(line.contains("模拟测试"))
             assertEquals(1L, run.heard.count)
             run.playLine()
             run.voice.stop()
@@ -274,7 +279,7 @@ class VoiceSessionTest {
             run.begin()
             run.waitForFrame()
             val line = run.line()
-            assertTrue(line.contains("保存"))
+            if (remote) assertEquals("快递收到了，谢谢啦。", line) else assertTrue(line.contains("保存"))
             if (remote) run.playLine()
             val original = "对方原文".repeat(100)
             run.voice.onMessage(run, JSONObject().put("type", "conversation.item.input_audio_transcription.completed")
@@ -361,7 +366,7 @@ class VoiceSessionTest {
         val tape = CallTape(true)
         val run = Run(FakeRoute(hello = true), true, tape = tape)
         run.begin()
-        assertTrue(run.line().contains("录音"))
+        assertEquals("快递收到了，谢谢啦。", run.line())
         run.playLine()
         run.voice.stop()
         run.await()
@@ -372,5 +377,37 @@ class VoiceSessionTest {
         assertTrue(right.isNotEmpty())
         assertTrue(left.first() > right.last())
         assertTrue(left.all { bytes[it] == 7.toByte() })
+    }
+
+    @Test fun evenAShortNoticeKeepsListeningUntilTheAgentEndsIt() {
+        val transcript = Transcript()
+        val run = Run(FakeRoute(), true, transcript)
+        run.begin()
+        assertEquals("快递收到了，谢谢啦。", run.line())
+        assertFalse(run.voice.firstSentenceSent)
+        run.playLine()
+        assertTrue(run.voice.firstSentenceSent)
+        assertFalse(run.done.await(1450, TimeUnit.MILLISECONDS))
+        run.voice.onMessage(run, """{"type":"conversation.item.input_audio_transcription.completed","text":"哪件快递？"}""")
+        assertEquals("哪件快递？", transcript.snapshot().last().text)
+        assertEquals(Transcript.Delivery.SENT, transcript.snapshot().first().delivery)
+        run.voice.stop()
+        run.await()
+        assertEquals(1, run.route!!.closed)
+    }
+
+    @Test fun silentOrUnconfirmedSpeechDoesNotClaimSuccessOrHangUp() {
+        for (silent in listOf(true, false)) {
+            val run = Run(FakeRoute().apply { backlog = if (silent) 0 else -1 }, true, Transcript())
+            run.begin()
+            run.line()
+            run.voice.onMessage(run, delta("first", ByteArray(960) { if (silent) 0 else 3 }).toString())
+            run.voice.onMessage(run, """{"type":"response.output_audio.done"}""")
+            assertTrue(run.heard.await(2, TimeUnit.SECONDS))
+            assertFalse(run.voice.firstSentenceSent)
+            assertFalse(run.cancelled)
+            run.voice.stop()
+            run.await()
+        }
     }
 }

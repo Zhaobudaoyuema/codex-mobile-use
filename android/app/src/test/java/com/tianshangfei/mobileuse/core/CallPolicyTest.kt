@@ -9,10 +9,10 @@ class CallPolicyTest {
     private val number = "13800000000"
     private fun dial() = JSONObject().put("type", "call.dial").put("actionId", "test").put("sessionId", "s")
         .put("timeout", 10).put("taskKey", "a".repeat(32)).put("number", number)
-        .put("userDirected", true).put("goal", "询问时间")
+        .put("userDirected", true).put("goal", "询问时间").put("firstSentence", "周六几点见？")
 
     @Test fun voiceChangesCannotDialAndRawIdsCannotOverrideCalls() {
-        val set = dial().apply { put("type", "call.voice"); remove("number"); remove("goal"); put("voice", "owner") }
+        val set = dial().apply { put("type", "call.voice"); remove("number"); remove("goal"); remove("firstSentence"); put("voice", "owner") }
         assertNull(ActionValidator.validate(set))
         assertNull(ActionValidator.validate(set.put("ownerVoice", "S_example")))
         for (field in listOf("number", "goal")) {
@@ -33,10 +33,16 @@ class CallPolicyTest {
         }
         assertNull(ActionValidator.validate(dial()))
         assertNull(ActionValidator.validate(dial().put("number", "01088880000")))
-        for (field in listOf("taskKey", "userDirected", "goal", "number")) {
+        for (field in listOf("taskKey", "userDirected", "goal", "number", "firstSentence")) {
             assertNotNull(ActionValidator.validate(dial().apply { remove(field) }))
         }
         assertNotNull(ActionValidator.validate(dial().put("userDirected", "true")))
+    }
+
+    @Test fun firstSentenceIsSeparateFromInstructionsAndDialOnly() {
+        for (bad in listOf("", "  ", "话".repeat(121), "x\ny", 7))
+            assertNotNull(ActionValidator.validate(dial().put("firstSentence", bad)))
+        assertNotNull(ActionValidator.validate(dial().put("type", "call.status")))
     }
 
     @Test fun neverAdoptAnotherCall() {

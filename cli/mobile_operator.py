@@ -554,20 +554,26 @@ def phone_command(args):
         if (not re.fullmatch(r"(?:1[3-9][0-9]{9}|0(?:10|2[0-57-9]|[3-9][0-9]{2})[2-8][0-9]{6,7})", number) or number.startswith(("168", "179"))
                 or not args.goal.strip() or len(args.goal.encode("utf-16-le")) > 1000):
             raise SystemExit("expected a mainland mobile or landline with area code and a 1–500 character goal")
-        fields.update(number=number, goal=args.goal.strip(), userDirected=args.user_directed)
-    if kind == "call.dial" and args.voice:
-        # Older phones ignore new dial fields. Check before placing an irreversible call.
+        if (not args.say.strip() or len(args.say.encode("utf-16-le")) > 240
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", args.say)):
+            raise SystemExit("--say requires one spoken line of 1–120 characters; no dial sent")
+        fields.update(number=number, goal=args.goal.strip(), firstSentence=args.say.strip(),
+                      userDirected=args.user_directed)
+        # Never let an older phone silently discard the actual message.
         probe = dict(type="call.status", actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task)
         try:
             status, body = _dispatch_raw(args.target_id, probe, timeout=22)
             settings = body["result"]["voiceSettings"]
+            if body["result"].get("directSpeech") is not True:
+                raise SystemExit("update phone to 0.20.8 or newer for direct speech; no dial sent")
             if status != 200 or body.get("status") != "ok" or not isinstance(settings, dict):
                 raise ValueError()
         except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
-            raise SystemExit("voice selection not confirmed; check phone version and connection, no dial sent")
+            raise SystemExit("direct speech not confirmed; check phone version and connection, no dial sent")
         if args.voice == "owner" and settings.get("ownerConfigured") is not True:
             raise SystemExit("owner voice not configured; no dial sent")
     deadline = time.monotonic() + getattr(args, "wait", 0)
+    previous = (False, "") if kind == "call.dial" else None
     while True:
         action = dict(type=kind, actionId="act-" + uuid.uuid4().hex, sessionId=session, timeout=12, **task, **fields)
         try:
@@ -581,10 +587,15 @@ def phone_command(args):
         result = body.get("result") or {}
         if kind == "call.voice" and result.get("defaultVoice") != args.voice:
             raise SystemExit("voice change unconfirmed, check call-status")
-        if not result.get("active") or time.monotonic() >= deadline:
+        # Return control on progress. Only the dialing agent decides whether to
+        # wait, continue the conversation, or send an explicit call.end.
+        progress = (result.get("firstSentenceSent") is True, result.get("remoteSpeech") or "")
+        changed = previous is not None and progress != previous
+        if changed or not result.get("active") or time.monotonic() >= deadline:
             print_json({"status": status, "body": body})
             return 0
-        time.sleep(2)
+        previous = progress
+        time.sleep(min(1 if result.get("answered") else 2, max(0, deadline - time.monotonic())))
         kind, fields = "call.status", {}
 
 
@@ -3149,7 +3160,8 @@ def build_parser():
                                help="the owner requested this default voice change")
         if command == "call-dial":
             phone.add_argument("--number", required=True)
-            phone.add_argument("--goal", required=True)
+            phone.add_argument("--goal", required=True, help="private task instructions; never read aloud")
+            phone.add_argument("--say", required=True, help="first words spoken verbatim after answer")
             phone.add_argument("--user-directed", action="store_true", required=True,
                                help="the user explicitly asked to call this exact number in this task")
         if command in ("call-dial", "call-status"):

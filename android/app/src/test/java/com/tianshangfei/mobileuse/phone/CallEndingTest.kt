@@ -34,7 +34,7 @@ class CallEndingTest {
             val saved = ending.summary("voice_stopped", AudioIssue.READ_TIMEOUT.label)
             assertTrue(saved.startsWith("对方挂断"))
             assertTrue(saved.contains(AudioIssue.READ_TIMEOUT.label))
-            val history = CallRecord(1L,"1234","agent",null,5,saved,emptyList())
+            val history = CallRecord(1L,"1234",false,5,saved,emptyList())
             assertEquals(saved, CallRecord.decode(history.id, history.encode()).outcome)
         }
     }

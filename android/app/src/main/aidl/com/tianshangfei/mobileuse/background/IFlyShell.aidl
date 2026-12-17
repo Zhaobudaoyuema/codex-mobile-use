@@ -38,4 +38,6 @@ interface IFlyShell {
     void closeVoiceCall(IBinder owner) = 31;
     boolean setPhoneCompanion(boolean enabled) = 32;
     String voiceFrameFailure(IBinder owner) = 33;
+    ParcelFileDescriptor openCallRecording(long dialTime, long answeredTime, String tail) = 34;
+    int pendingVoiceBytes(IBinder owner) = 35;
 }

@@ -87,7 +87,8 @@ internal class ReplyAudio {
     // Synthesis can deliver nine seconds of PCM in a 1.5-second burst.
     class BacklogExceeded : IllegalArgumentException()
     private val maxQueued = 16 * 50 * DuplexProtocol.OUTPUT_BYTES
-    private val chunks = ArrayDeque<ByteArray>()
+    private data class Chunk(val bytes: ByteArray, val id: String)
+    private val chunks = ArrayDeque<Chunk>()
     private var queued = 0
     private var offset = 0
     private var active: String? = null
@@ -130,19 +131,22 @@ internal class ReplyAudio {
                 if (bytes.isEmpty()) return
                 if (id != null) active = id
                 complete = false
-                chunks.addLast(bytes)
+                chunks.addLast(Chunk(bytes, active.orEmpty()))
                 queued += bytes.size
             }
         }
     }
 
-    data class Output(val pcm: ByteArray, val reset: Boolean, val audible: Boolean, val drained: Boolean)
+    data class Output(val pcm: ByteArray, val reset: Boolean, val audible: Boolean, val drained: Boolean,
+                      val id: String = "")
 
     @Synchronized fun next(): Output {
         val data = ByteArray(DuplexProtocol.OUTPUT_BYTES)
+        val id = chunks.firstOrNull()?.id ?: active.orEmpty()
         var pos = 0
         while (pos < data.size && chunks.isNotEmpty()) {
-            val head = chunks.first()
+            if (chunks.first().id != id) break
+            val head = chunks.first().bytes
             val n = minOf(data.size - pos, head.size - offset)
             head.copyInto(data, pos, offset, offset + n)
             offset += n
@@ -153,7 +157,7 @@ internal class ReplyAudio {
                 chunks.removeFirst()
             }
         }
-        return Output(data, flush, pos > 0, complete && pos == 0).also { flush = false }
+        return Output(data, flush, pos > 0, complete && pos == 0, id).also { flush = false }
     }
 }
 
@@ -175,12 +179,19 @@ internal class CallCaptions {
                     .firstNotNullOfOrNull { (frame.opt(it) as? String)?.takeIf(String::isNotBlank) }
                     ?.takeLast(160) ?: return
             }
-            "response.output_text.delta" -> {
+            "response.output_audio_transcript.delta", "response.output_text.delta" -> {
                 val part = frame.opt("delta") as? String ?: return
                 answer = ((if (fresh) "" else answer) + part).takeLast(160)
                 fresh = false
             }
-            "response.output_text.done", "response.canceled" -> fresh = true
+            "response.output_audio_transcript.done", "response.output_text.done" -> {
+                val final = listOf("transcript", "text", "content").firstNotNullOfOrNull {
+                    (frame.opt(it) as? String)?.takeIf(String::isNotBlank)
+                }
+                if (final != null) answer = final.takeLast(160)
+                fresh = true
+            }
+            "response.canceled" -> fresh = true
             else -> return
         }
         changed = true

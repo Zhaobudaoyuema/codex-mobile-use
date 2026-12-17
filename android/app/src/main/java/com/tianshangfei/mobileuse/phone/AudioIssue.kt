@@ -26,6 +26,7 @@ internal class AudioWindow(start: Long) {
     private var completed = start
     private var pending = ByteArray(0)
 
+    val pendingBytes get() = pending.size
     fun resetPlayback() { pending = ByteArray(0) }
 
     fun play(bytes: ByteArray, write: (ByteArray) -> Int): AudioIssue? {

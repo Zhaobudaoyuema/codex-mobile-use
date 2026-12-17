@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal interface VoiceRoute {
     fun open(): String
     fun exchange(output: ReplyAudio.Output): ByteArray?
+    fun pendingBytes(): Int = -1
     fun failure(): AudioIssue = AudioIssue.UNKNOWN
     fun close()
 }
@@ -28,6 +29,7 @@ internal class VoiceSession(
     private val recognized: (String) -> Unit = {},
     private val transcript: Transcript? = null,
     private val voice: String = DuplexProtocol.VIVI,
+    private val retain: Boolean = transcript != null,
     private val captions: (String, String) -> Unit = { _, _ -> },
 ) : WebSocketListener() {
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
@@ -50,6 +52,37 @@ internal class VoiceSession(
     private var lastSecond = -1L
     private var lastActivity = 0L
     private var playing = false
+    private var firstAudio = true
+    private var playingId: String? = null
+    private var trailingSilence = 0
+    private var hasSignal = false
+
+    // Count only frames accepted by the phone route. Trailing silence goes through
+    // the same non-blocking writer, so its backlog can include padding alone.
+    private fun track(output: ReplyAudio.Output) {
+        val text = transcript ?: return
+        if (output.reset || playingId != null && output.id != playingId) {
+            firstAudio = false
+            playingId = null
+            hasSignal = false
+        }
+        if (output.audible) {
+            playingId = output.id
+            trailingSilence = 0
+            if (!hasSignal && output.pcm.any { it != 0.toByte() }) {
+                hasSignal = true
+                text.playback(output.id, firstAudio, false)
+            }
+        } else if (playingId != null) {
+            trailingSilence += output.pcm.size
+            if (output.drained && route != null && route.pendingBytes() in 0..trailingSilence) {
+                if (hasSignal) text.playback(output.id, firstAudio, true)
+                playingId = null
+                firstAudio = false
+                hasSignal = false
+            }
+        }
+    }
     private var mode = ""
     private val subtitles = CallCaptions()
 
@@ -126,9 +159,7 @@ internal class VoiceSession(
             if (seconds >= DuplexProtocol.MAX_SECONDS) return stop("已达到 5 分钟上限")
             if (!received.get() && seconds >= 12) return stop("未收到豆包语音，请检查网络和额度")
             val output = audio.next()
-            if (output.audible && !received.getAndSet(true)) {
-                firstLine?.let { transcript?.greeting(it) }
-            }
+            if (output.audible) received.set(true)
             // A probe must exercise the full response, including any bursts after the first packet.
             if (route == null && received.get() && output.drained) return stop(TEST_PASSED)
             if (route == null && seconds >= 15) return stop("语音响应不完整，请检查网络")
@@ -139,12 +170,14 @@ internal class VoiceSession(
                     return audioFailure(AudioIssue.HELPER_LOST)
                 }
             if (stopped.get()) return
+            if (route != null) track(output)
             val cue = if (remote && firstLine == null)
                 firstTurn.observe(input, (now - started) / 1_000_000) else FirstTurn.Cue.INITIATE
             if (ready.get()) {
                 if (firstLine == null && cue != FirstTurn.Cue.WAIT) {
                     val line = if (route == null) "你好，这是语音连接测试。"
-                        else DuplexProtocol.firstLine(remote, transcript != null, cue == FirstTurn.Cue.REPLY)
+                        else DuplexProtocol.firstLine(remote, retain, cue == FirstTurn.Cue.REPLY)
+                    if (route != null) transcript?.greeting(line)
                     firstLine = line
                     if (!ws.send(DuplexProtocol.speak(line))) return stop("语音连接中断")
                 }

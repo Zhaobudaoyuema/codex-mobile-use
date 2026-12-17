@@ -84,6 +84,9 @@ internal class PhoneAudio(private val context: Context) {
         }
     }
 
+    @Synchronized fun pendingBytes(owner: IBinder) =
+        current?.takeIf { it.owner === owner }?.pendingBytes ?: -1
+
     @Synchronized fun close(owner: IBinder) {
         if (current?.owner === owner) stopAll()
         if (failedOwner === owner) failedOwner = null
@@ -185,6 +188,8 @@ internal class PhoneAudio(private val context: Context) {
             return (capture == null || capture == AudioDeviceInfo.TYPE_TELEPHONY) &&
                 (playback == AudioDeviceInfo.TYPE_TELEPHONY || (redirect && playback == null))
         }
+
+        val pendingBytes get() = window.pendingBytes
 
         fun frame(bytes: ByteArray, flush: Boolean): ByteArray {
             val down = checkNotNull(recorder)

@@ -547,7 +547,7 @@ class MobileUseForegroundService : Service() {
             if (owner.clientId.isBlank() || !relay.isCurrent(socket)) {
                 return errorResult(action, ErrorCode.NOT_ALLOWED, "paired client required")
             }
-            val reply = com.tianshangfei.mobileuse.phone.AgentCalls.run(this, owner, action, verified.clientName.orEmpty()) {
+            val reply = com.tianshangfei.mobileuse.phone.AgentCalls.run(this, owner, action) {
                 relay.isCurrent(socket) && !isPaused() && relayEnabled() && backgroundEnabled() &&
                     (allowWhileLockedEnabled() || !isKeyguardLocked()) && activeTakeoverId == null &&
                     com.tianshangfei.mobileuse.core.ClientAuthPolicy.checkAuthorization(

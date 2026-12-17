@@ -630,6 +630,9 @@ class FlyShellService(
 
     private val voice = PhoneAudio(context)
 
+    override fun openCallRecording(dialTime: Long, answeredTime: Long, tail: String) =
+        CallRecording.open(myUser, dialTime, answeredTime, tail)
+    override fun pendingVoiceBytes(owner: android.os.IBinder) = voice.pendingBytes(owner)
     override fun openVoiceCall(owner: android.os.IBinder) = voice.open(owner)
     override fun exchangeVoiceFrame(owner: android.os.IBinder, playback: ByteArray, flush: Boolean) =
         voice.exchange(owner, playback, flush)

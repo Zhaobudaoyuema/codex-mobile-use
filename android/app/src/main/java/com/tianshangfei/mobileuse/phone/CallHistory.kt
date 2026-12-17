@@ -10,7 +10,21 @@ import java.util.concurrent.Executors
 
 /** Separate from the two short live captions and the task's limited remote result. */
 internal class Transcript {
-    data class Line(val assistant: Boolean, val text: String, val partial: Boolean)
+    enum class Delivery { UNKNOWN, STARTED, SENT }
+    data class Line(val assistant: Boolean, val text: String, val partial: Boolean,
+                    val delivery: Delivery = Delivery.UNKNOWN) {
+        fun label(): String = when {
+            !assistant -> if (partial) "对方 · 片段" else "对方"
+            delivery == Delivery.UNKNOWN -> "我方 AI · 未确认播出"
+            delivery == Delivery.STARTED -> "我方 AI · 可能没说完"
+            partial -> "我方 AI · 文字不全"
+            else -> "我方 AI"
+        }
+    }
+    private val responses = mutableMapOf<String, Int>()
+    private val audio = mutableMapOf<String, Delivery>()
+    private var greetingIndex = -1
+    private var greetingId: String? = null
     private val lines = mutableListOf<Line>()
     private var incoming = -1
     private var outgoing = -1
@@ -28,13 +42,35 @@ internal class Transcript {
         val part = text.take(64000 - length)
         if (part.length < text.length) truncated = true
         length += part.length
-        val line = Line(assistant, part, partial)
+        val line = Line(assistant, part, partial || part.length < text.length,
+            lines.getOrNull(index)?.delivery ?: Delivery.UNKNOWN)
         if (index >= 0) lines[index] = line else lines.add(line)
         return if (index < 0) lines.lastIndex else index
     }
 
     @Synchronized fun greeting(text: String) {
-        if (lines.isEmpty()) write(-1, true, text, false)
+        if (greetingIndex < 0) greetingIndex = write(-1, true, text, false)
+    }
+
+    // Text and PCM arrive independently, sometimes with the final text after audio.done.
+    @Synchronized fun playback(id: String, first: Boolean, delivered: Boolean) {
+        val state = if (delivered) Delivery.SENT else Delivery.STARTED
+        if (first && greetingIndex >= 0) {
+            greetingId = id.takeIf { it.isNotBlank() }
+            lines[greetingIndex] = lines[greetingIndex].copy(delivery = state)
+            return
+        }
+        if (id.isBlank() || id == greetingId || audio.size >= 512 && id !in audio) return
+        audio[id] = state
+        responses[id]?.let { lines[it] = lines[it].copy(delivery = state) }
+    }
+
+    @Synchronized fun report(): JSONArray = JSONArray().apply {
+        lines.takeLast(12).forEach { line ->
+            put(JSONObject().put("role", if (line.assistant) "assistant" else "caller")
+                .put("text", line.text.take(320)).put("partial", line.partial || line.text.length > 320)
+                .apply { if (line.assistant) put("delivery", line.delivery.name.lowercase()) })
+        }
     }
 
     @Synchronized fun accept(frame: JSONObject) {
@@ -55,9 +91,10 @@ internal class Transcript {
                 incoming = write(incoming, false, value, !done)
                 if (done) incoming = -1
             }
+            "response.output_audio_transcript.delta", "response.output_audio_transcript.done",
             "response.output_text.delta", "response.output_text.done" -> {
                 val id = frame.optString("response_id")
-                if (id in retired) return
+                if (id in retired || id == greetingId) return
                 if (id.isNotEmpty() && id != responseId) {
                     retire(responseId)
                     outgoing = -1
@@ -67,10 +104,36 @@ internal class Transcript {
                 val previous = lines.getOrNull(outgoing)?.text.orEmpty()
                 val value = if (done) text() ?: previous else previous + (text() ?: return)
                 outgoing = write(outgoing, true, value, !done)
+                if (outgoing >= 0 && id.isNotEmpty()) {
+                    responses[id] = outgoing
+                    audio[id]?.let { lines[outgoing] = lines[outgoing].copy(delivery = it) }
+                }
                 if (done) {
                     retire(responseId)
                     outgoing = -1
                 }
+            }
+            "response.done" -> {
+                // Some responses carry the final caption only on a completed audio item.
+                val response = frame.optJSONObject("response") ?: return
+                val id = response.optString("id")
+                if (id.isBlank() || id in retired || id == greetingId ||
+                    response.optString("status") != "completed") return
+                val items = response.optJSONArray("output") ?: return
+                val caption = StringBuilder()
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    if (item.optString("role") != "assistant") continue
+                    val content = item.optJSONArray("content") ?: continue
+                    for (j in 0 until content.length()) {
+                        val part = content.optJSONObject(j) ?: continue
+                        if (part.optString("type") in setOf("audio", "output_audio")) {
+                            (part.opt("transcript") as? String)?.let { caption.append(it) }
+                        }
+                    }
+                }
+                if (caption.isNotBlank()) accept(JSONObject().put("type", "response.output_text.done")
+                    .put("response_id", id).put("text", caption.toString()))
             }
             "response.canceled" -> {
                 val id = frame.optString("response_id")
@@ -93,25 +156,39 @@ internal class Transcript {
 }
 
 internal data class CallRecord(
-    val time: Long, val tail: String, val source: String, val goal: String?, val seconds: Long,
+    val time: Long, val tail: String, val keepText: Boolean, val seconds: Long,
     val outcome: String, val lines: List<Transcript.Line>, val id: String = UUID.randomUUID().toString(),
+    val answeredTime: Long = 0L,
 ) {
+    fun summary(): String = when (val result = outcome.substringBefore(" · ")) {
+        "对方挂断", "本机挂断", "本人接手", "未接通", "线路忙", "通话被拒绝", "通话受限", "挂断方不明", "已取消" -> result
+        else -> if (seconds > 0 || answeredTime > 0) "通话结束" else "接通情况不明"
+    }
+
+    fun preview(): String {
+        val first = lines.lastOrNull { !it.assistant || it.delivery == Transcript.Delivery.SENT }
+            ?: lines.firstOrNull() ?: return if (seconds > 0) "没有保存通话原文" else ""
+        return first.label() + "  " + first.text
+    }
+
     fun encode(): String = JSONObject().put("time", time).put("tail", tail.takeLast(4))
-        .put("source", source.take(80)).put("goal", goal).put("seconds", seconds)
+        .put("answeredTime", answeredTime).put("keepText", keepText).put("seconds", seconds)
         .put("outcome", outcome).put("lines", JSONArray().apply {
-            if (goal != null) lines.forEach { put(JSONArray().put(it.assistant).put(it.text).put(it.partial)) }
+            if (keepText) lines.forEach { put(JSONArray().put(it.assistant).put(it.text).put(it.partial).put(it.delivery.name)) }
         }).toString()
 
     companion object {
         fun decode(id: String, data: String): CallRecord {
             val obj = JSONObject(data)
             val lines = obj.getJSONArray("lines")
-            return CallRecord(obj.getLong("time"), obj.getString("tail"), obj.getString("source"),
-                obj.opt("goal") as? String, obj.getLong("seconds"), obj.getString("outcome"),
+            return CallRecord(obj.getLong("time"), obj.getString("tail"),
+                obj.optBoolean("keepText", obj.opt("goal") is String), obj.getLong("seconds"), obj.getString("outcome"),
                 List(lines.length()) { i ->
                     val row = lines.getJSONArray(i)
-                    Transcript.Line(row.getBoolean(0), row.getString(1), row.getBoolean(2))
-                }, id)
+                    Transcript.Line(row.getBoolean(0), row.getString(1), row.getBoolean(2),
+                        Transcript.Delivery.values().firstOrNull { it.name == row.optString(3) }
+                            ?: Transcript.Delivery.UNKNOWN)
+                }, id, obj.optLong("answeredTime"))
         }
 
         fun result(state: String, answered: Boolean): String = when (state) {

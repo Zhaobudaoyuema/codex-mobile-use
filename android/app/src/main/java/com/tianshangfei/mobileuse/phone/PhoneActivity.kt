@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputFilter
@@ -48,6 +49,7 @@ class PhoneActivity : Activity() {
     private var limit = 10
     private var loadGeneration = 0
     private var detail: AlertDialog? = null
+    private var playback: RecordingPlayer? = null
     private var foreground = false
     private var confirmation: AlertDialog? = null
 
@@ -104,7 +106,7 @@ class PhoneActivity : Activity() {
                     .onFailure { status.text = "请在系统设置中指定默认通话卡" }
             }
             val retention = android.widget.Switch(this@PhoneActivity).apply {
-                text = "保存任务和通话原文"
+                text = "保存双方通话原文"
                 setTextColor(getColor(R.color.text_primary))
                 textSize = 15f
                 minimumHeight = dp(48)
@@ -144,7 +146,7 @@ class PhoneActivity : Activity() {
             setPadding(dp(12), dp(4), dp(12), dp(4))
         }
         settings.addView(history)
-        settings.addView(label("最近 ${CallHistory.LIMIT} 通仅在本机加密保存，不保存录音。语音由豆包处理，外拨时对方答复会返回发起任务的助手。", 12, R.color.text_secondary))
+        settings.addView(label("最近 ${CallHistory.LIMIT} 通在本机加密保存。播放时读取小米系统录音，不复制、不上传。通话由豆包处理，双方文字会返回发起外拨的助手。", 12, R.color.text_secondary))
         val instructions = label("仅用于已接通的电话。请先征得对方同意，并在系统电话中静音。", 14, R.color.text_secondary)
         card("手动接管当前通话").apply {
             goal = input("例如，问清快递放在哪里，请对方稍后再联系。",
@@ -232,7 +234,7 @@ class PhoneActivity : Activity() {
 
     private fun CallRecord.heading() = if (tail.isEmpty()) "手动接管" else "尾号 $tail"
     private fun CallRecord.info() = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
-        .format(java.util.Date(time)) + "   ·   $source   ·   ${seconds / 60} 分 ${seconds % 60} 秒"
+        .format(java.util.Date(time)) + "   ·   ${seconds / 60} 分 ${seconds % 60} 秒"
 
     private fun loadHistory() {
         val generation = ++loadGeneration
@@ -240,6 +242,9 @@ class PhoneActivity : Activity() {
             if (!foreground || isDestroyed || generation != loadGeneration) return@load
             history.removeAllViews()
             clear.visibility = if (records.isEmpty() && !error) View.GONE else View.VISIBLE
+            if (!CallHistory.keepText(this)) {
+                history.addView(button("未保存双方原文 · 去管理中开启") { showManual(true) })
+            }
             if (error) history.addView(label("有记录保存或读取失败，请检查手机存储和锁屏密钥。", 13, R.color.status_attention))
             if (records.isEmpty() && !error) history.addView(label("暂无通话记录\nAI 通话结束后，可在这里查看详情。", 14, R.color.text_secondary)
                 .apply { gravity = Gravity.CENTER; setPadding(0, dp(22), 0, dp(22)) })
@@ -249,10 +254,10 @@ class PhoneActivity : Activity() {
                 history.addView(column().apply {
                     addView(row().apply {
                         addView(label(record.heading(), 15, bold = true), weight())
-                        addView(label(record.outcome.substringBefore(" · ").take(10) + "  ›", 13, R.color.text_secondary))
+                        addView(label(record.summary() + "  ›", 13, R.color.text_secondary))
                     })
-                    record.goal?.let { addView(label(it, 14).apply {
-                        maxLines = 1
+                    record.preview().takeIf { it.isNotBlank() }?.let { addView(label(it, 14).apply {
+                        maxLines = 2
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(dp(4), 0, dp(4), 0)
                     }) }
@@ -266,22 +271,25 @@ class PhoneActivity : Activity() {
     }
 
     private fun showDetail(record: CallRecord) {
+        if (!foreground || detail != null) return
+        val player = RecordingPlayer(record)
+        playback = player
         val body = column().apply {
             setPadding(dp(20), dp(8), dp(20), dp(12))
-            addView(label(record.info(), 13, R.color.text_secondary))
-            addView(label(record.outcome, 14, R.color.text_secondary))
-            record.goal?.let { addView(label("任务 · $it", 15, bold = true)) }
+            addView(label(record.info() + "   ·   " + record.summary(), 13, R.color.text_secondary))
+            if (record.tail.isNotEmpty() && (record.seconds > 0 || record.answeredTime > 0)) addView(player.control)
             addView(label("通话原文", 17, bold = true))
             if (record.lines.isEmpty()) {
-                addView(label(if (record.goal == null) "本次未开启原文保存" else "本次没有收到转写文字", 14, R.color.text_secondary))
+                addView(label(if (!record.keepText) "本次未开启原文保存" else "本次没有收到转写文字", 14, R.color.text_secondary))
             } else {
-                addView(label("语音转写可能有误。AI 文字可能包含被打断、未播完的内容。", 12, R.color.text_secondary))
                 record.lines.forEach { line ->
-                    val role = if (line.assistant) "AI 助手" else "对方"
-                    addView(label(role + if (line.partial) " · 片段" else "", 13,
+                    addView(label(line.label(), 13,
                         if (line.assistant) R.color.accent_dark else R.color.text_secondary, true))
                     addView(label(line.text, 16).apply { setPadding(dp(4), 0, dp(4), dp(6)) })
                 }
+                if (record.lines.none { !it.assistant }) addView(label("没有收到对方的转写", 14, R.color.text_secondary))
+                if (record.lines.none { it.assistant }) addView(label("没有收到我方的转写", 14, R.color.text_secondary))
+                addView(label("转写可能有误，实际声音请以录音为准。", 12, R.color.text_secondary))
             }
         }
         detail = AlertDialog.Builder(this).setTitle(record.heading())
@@ -289,14 +297,84 @@ class PhoneActivity : Activity() {
             .setNegativeButton("删除记录") { _, _ -> confirmDelete(record.id) }
             .setPositiveButton("关闭", null).create().apply {
                 window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                setOnDismissListener { detail = null }
+                setOnDismissListener { player.release(); if (playback === player) { playback = null; detail = null } }
                 show()
             }
     }
 
+    private inner class RecordingPlayer(private val record: CallRecord) {
+        private var closed = false
+        private var media: MediaPlayer? = null
+        val control = button("播放小米通话录音") { toggle() }
+
+        fun release() {
+            closed = true
+            media?.release()
+            media = null
+        }
+
+        private fun resetPlayer(message: String) {
+            media?.release()
+            media = null
+            control.text = message
+            control.isEnabled = true
+        }
+
+        private fun present() = foreground && !closed && detail?.isShowing == true &&
+            window.decorView.display?.displayId == android.view.Display.DEFAULT_DISPLAY
+
+        private fun toggle() {
+            if (!present()) return
+            media?.let {
+                runCatching {
+                    if (it.isPlaying) {
+                        it.pause()
+                        control.text = "继续播放"
+                    } else {
+                        it.start()
+                        control.text = "暂停播放"
+                    }
+                }.onFailure { resetPlayer("录音无法播放，请在系统电话中查看") }
+                return
+            }
+            val helper = BackgroundHelperHub.get(this@PhoneActivity).shellOrNull()
+                ?: return resetPlayer("请先重连无线调试助手，再点此播放")
+            control.isEnabled = false
+            control.text = "正在查找录音…"
+            kotlin.concurrent.thread(name = "call-recording") {
+                val file = runCatching {
+                    helper.openCallRecording(record.time, record.answeredTime, record.tail)
+                }.getOrNull()
+                runOnUiThread {
+                    file.use {
+                        if (!present()) return@runOnUiThread
+                        if (it == null) return@runOnUiThread resetPlayer("未匹配到录音，请在系统电话中查看")
+                        runCatching {
+                            val audio = MediaPlayer()
+                            media = audio
+                            audio.setOnErrorListener { _, _, _ ->
+                                if (media === audio) resetPlayer("录音无法播放，请在系统电话中查看")
+                                true
+                            }
+                            audio.setOnCompletionListener { if (media === audio) resetPlayer("重新播放") }
+                            audio.setOnPreparedListener {
+                                if (present() && media === audio) {
+                                    control.isEnabled = true
+                                    toggle()
+                                }
+                            }
+                            audio.setDataSource(it.fileDescriptor)
+                            audio.prepareAsync()
+                        }.onFailure { resetPlayer("录音无法播放，请在系统电话中查看") }
+                    }
+                }
+            }
+        }
+    }
+
     private fun confirmDelete(id: String?) {
         AlertDialog.Builder(this).setTitle(if (id == null) "清空全部 AI 电话记录？" else "删除这条记录？")
-            .setMessage("将删除本机对应的任务和通话原文，无法恢复。不会更改系统通话记录。")
+            .setMessage("将删除本机对应的通话记录和原文，无法恢复。系统电话里的记录和录音会保留。")
             .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ ->
                 CallHistory.delete(this, id) { success ->
                     if (!isDestroyed && foreground) {
@@ -348,7 +426,7 @@ class PhoneActivity : Activity() {
             goal.error = "请先写下本次交代"
             return
         }
-        val retentionNotice = if (CallHistory.keepText(this)) "本机会加密保存任务及通话原文，请确认对方已同意转写和保存。" else "本机只保存通话概况。"
+        val retentionNotice = if (CallHistory.keepText(this)) "本机会加密保存双方通话原文，请确认对方已同意转写和保存。" else "本机只保存通话概况。"
         confirmation = AlertDialog.Builder(this).setTitle("只接管当前这通电话？")
             .setMessage("请核对系统通话对象，确认只有一通已接通的非紧急电话，并已征得对方同意。\n\n本次交代和对方声音会实时发送给火山引擎，按量计费。${retentionNotice}离开此页、取消静音或满 5 分钟即停止，电话不会挂断。")
             .setNegativeButton("取消", null).setPositiveButton("对方已同意，启动") { _, _ -> beginManualCall() }.show()
@@ -428,8 +506,8 @@ class PhoneActivity : Activity() {
             runOnUiThread { if (session != null && !isDestroyed) status.text = message }
         }, { reason ->
             val text = transcript?.takeIf { CallHistory.keepText(this) }
-            CallHistory.add(this, CallRecord(started, "", "本机", text?.let { task },
-                (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, reason, text?.snapshot().orEmpty()))
+            CallHistory.add(this, CallRecord(started, "", text != null,
+                (android.os.SystemClock.elapsedRealtime() - elapsed) / 1000, "通话结束", text?.snapshot().orEmpty()))
             runOnUiThread {
                 session = null
                 live.visibility = View.GONE
@@ -487,7 +565,11 @@ class PhoneActivity : Activity() {
     override fun onPause() {
         foreground = false
         CallHistory.listen(null)
+        detail?.setOnDismissListener(null)
+        playback?.release()
+        playback = null
         detail?.dismiss()
+        detail = null
         history.removeAllViews()
         heard.text = ""
         spoken.text = ""

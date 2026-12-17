@@ -54,9 +54,10 @@ internal object AgentCalls {
     private class Job(
         val service: MobileUseForegroundService, val owner: TaskOwner, val number: String,
         val goal: String, val sim: PhoneAccountHandle, val authorized: () -> Boolean,
-        val source: String, val time: Long, val voiceName: String, val voiceId: String,
+        val time: Long, val voiceName: String, val voiceId: String,
     ) {
-        val transcript = if (CallHistory.keepText(service)) Transcript() else null
+        val retain = CallHistory.keepText(service)
+        val transcript = Transcript()
         val token = UUID.randomUUID().toString()
         val started = now()
         var connected = 0L
@@ -80,12 +81,13 @@ internal object AgentCalls {
             .put("answered", connected > 0).put("elapsedSeconds", (now() - started) / 1000)
             .put("remoteSpeech", answers.joinToString("\n").takeLast(1600))
             .put("latestSpeech", speech).put("assistant", assistant)
+            .put("dialogue", transcript.report()).put("keepText", retain && CallHistory.keepText(service))
     }
 
     private fun voiceStatus(key: VoiceKey) = JSONObject()
         .put("defaultVoice", key.defaultVoice).put("ownerConfigured", key.hasOwner)
 
-    fun run(service: MobileUseForegroundService, owner: TaskOwner, action: JSONObject, source: String, authorized: () -> Boolean): JSONObject {
+    fun run(service: MobileUseForegroundService, owner: TaskOwner, action: JSONObject, authorized: () -> Boolean): JSONObject {
         val deadline = now() + 7000
         val request = FutureTask {
             val job = current?.takeIf { it.owner == owner }
@@ -108,6 +110,7 @@ internal object AgentCalls {
                 }
                 ActionType.CALL_STATUS -> (job?.view() ?: results[owner] ?: JSONObject()
                     .put("active", false).put("state", "unknown").put("enabled", AgentAccess.ready(service))
+                    .put("keepText", CallHistory.keepText(service))
                     .put("keyConfigured", VoiceKey(service).configured)
                     .put("helperReady", BackgroundHelperHub.get(service).ready))
                     .put("voiceSettings", voiceStatus(VoiceKey(service)))
@@ -122,7 +125,7 @@ internal object AgentCalls {
                     job != null -> job.view().put("duplicate", true)
                     current != null -> fail("phone_busy")
                     !authorized() || now() > deadline -> fail("call_not_authorized")
-                    else -> start(service, owner, action, source, authorized, deadline)
+                    else -> start(service, owner, action, authorized, deadline)
                 }
                 else -> fail("unknown_action")
             }
@@ -134,7 +137,7 @@ internal object AgentCalls {
         }
     }
 
-    private fun start(s: MobileUseForegroundService, owner: TaskOwner, action: JSONObject, source: String,
+    private fun start(s: MobileUseForegroundService, owner: TaskOwner, action: JSONObject,
                       authorized: () -> Boolean, deadline: Long): JSONObject {
         if (!AgentAccess.ready(s)) return fail("enable_agent_calls_on_phone")
         if (!BackgroundHelperHub.get(s).ready) return fail("helper_unavailable")
@@ -161,7 +164,7 @@ internal object AgentCalls {
         val recent = ledger.all.filterValues { it is Long && wall - it < 86400000L }
         if (id in recent) return fail("already_dialed")
         if (recent.size >= 100 || recent.values.any { wall - (it as Long) < 15000 }) return fail("dial_rate_limit")
-        val job = Job(s, owner, number, action.getString("goal"), sim, authorized, source.ifBlank { "已配对电脑" }, wall, name, voiceId)
+        val job = Job(s, owner, number, action.getString("goal"), sim, authorized, wall, name, voiceId)
         val extras = Bundle().apply {
             putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, sim)
             putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply { putString(TAG, job.token) })
@@ -255,7 +258,7 @@ internal object AgentCalls {
             }
         }, captions = { caller, answer ->
             main.post { if (current === j) { j.speech = caller; j.assistant = answer } }
-        }, remote = true, voice = j.voiceId, transcript = j.transcript, recognized = { line ->
+        }, remote = true, voice = j.voiceId, transcript = j.transcript, retain = j.retain, recognized = { line ->
             main.post {
                 if (current === j) {
                     if (j.answers.size == 12) j.answers.removeFirst()
@@ -356,14 +359,15 @@ internal object AgentCalls {
         j.state = state
         j.voice?.stop()
         // Telecom restores mute on disconnect. Never unmute a replacement or ambiguous call.
-        val text = j.transcript?.takeIf { CallHistory.keepText(j.service) }
+        val text = j.transcript.takeIf { j.retain && CallHistory.keepText(j.service) }
         val seconds = if (j.connected == 0L) 0L else (now() - j.connected) / 1000
         val code = j.call?.details?.let { CallEnding.confirmedCode(it.state, it.disconnectCause?.code) }
         val ending = CallEnding(j.connected > 0, code, j.requestedBy)
         val detail = reason.ifBlank { j.voiceFailure ?: j.voice?.audioIssue?.label.orEmpty() }
         val outcome = ending.summary(state, detail)
-        CallHistory.add(j.service, CallRecord(j.time, j.number.takeLast(4), j.source,
-            text?.let { j.goal }, seconds, outcome, text?.snapshot().orEmpty()))
+        CallHistory.add(j.service, CallRecord(j.time, j.number.takeLast(4), text != null,
+            seconds, outcome.substringBefore(" · "), text?.snapshot().orEmpty(),
+            answeredTime = if (j.connected > 0) j.time + (j.connected - j.started) else 0L))
         val report = ending.report(j.view()).put("reason", detail).put("outcome", outcome)
             .put("connectedSeconds", seconds).put("audioIssue", j.voice?.audioIssue?.name)
         results[j.owner] = report

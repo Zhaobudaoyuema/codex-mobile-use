@@ -42,14 +42,14 @@ class CallHistoryTest {
     }
 
     @Test fun historyRoundTripAndOptOutDiscardSensitiveFields() {
-        val r = CallRecord(100L, "1234", "电脑", "询问时间", 12L, "通话结束",
+        val r = CallRecord(100L, "1234", true, 12L, "通话结束",
             listOf(Transcript.Line(false, "明天\n八点", false)))
         assertEquals(r, CallRecord.decode(r.id, r.encode()))
-        val disabled = r.copy(goal = null, tail = "13800001234").encode()
+        val disabled = r.copy(keepText = false, tail = "13800001234").encode()
         for (value in listOf("明天", "询问时间", "1380000")) assertFalse(disabled.contains(value))
         assertEquals("1234", CallRecord.decode(r.id, disabled).tail)
         assertTrue(CallRecord.decode(r.id, disabled).lines.isEmpty())
-        assertNull(CallRecord.decode(r.id, disabled).goal)
+        assertFalse(CallRecord.decode(r.id, disabled).keepText)
     }
 
     @Test fun encryptedHistoryRejectsWrongKeyAndModifiedCiphertext() {
@@ -74,5 +74,66 @@ class CallHistoryTest {
         assertEquals("未接通", CallRecord.result("no_answer", false))
         assertEquals("本人接手", CallRecord.result("user_takeover", true))
         assertTrue(CallRecord.result("disconnect_unconfirmed_check_system_dialer", true).contains("未确认"))
+    }
+
+    @Test fun audioBeforeOrAfterTextNeverPromotesAnotherReply() {
+        val t = Transcript()
+        t.greeting("您好")
+        t.playback("a", true, false)
+        assertEquals("started", t.report().getJSONObject(0).getString("delivery"))
+        t.playback("a", true, true)
+        t.event("response.output_text.done", "重复开场", "a")
+        t.event("conversation.item.input_audio_transcription.completed", "什么事")
+        t.playback("b", false, true)
+        t.event("response.output_audio_transcript.done", "问一下营业时间", "b")
+        t.event("response.output_text.done", "未说完", "c")
+        t.playback("c", false, false)
+        t.event("response.canceled", id = "c")
+        t.event("response.output_text.done", "还没播", "d")
+        val report = t.report()
+        assertEquals(5, report.length())
+        assertEquals("sent", report.getJSONObject(0).getString("delivery"))
+        assertEquals("caller", report.getJSONObject(1).getString("role"))
+        assertEquals("sent", report.getJSONObject(2).getString("delivery"))
+        assertEquals("started", report.getJSONObject(3).getString("delivery"))
+        assertEquals("unknown", report.getJSONObject(4).getString("delivery"))
+    }
+
+    @Test fun oldRecordsHideGoalAndTechnicalDetailsWithoutInventingSpeech() {
+        val old = JSONObject().put("time", 10L).put("tail", "1234").put("seconds", 15L)
+            .put("source", "电脑名字").put("outcome", "对方挂断 · 其他诊断信息").put("goal", "仅仅是计划")
+            .put("lines", org.json.JSONArray("[[true, \"有文字\", false]]"))
+        val record = CallRecord.decode("key", old.toString())
+        assertEquals("对方挂断", record.summary())
+        assertEquals(0L, record.answeredTime)
+        assertTrue(record.keepText)
+        assertFalse(record.encode().contains("仅仅是计划"))
+        assertFalse(record.encode().contains("电脑名字"))
+        assertTrue(record.preview().contains("未确认播出"))
+        assertFalse(record.preview().contains("计划"))
+        val recent = record.copy(answeredTime = 2000L,
+            lines = listOf(Transcript.Line(true, "新内容", false, Transcript.Delivery.SENT)))
+        assertEquals(recent, CallRecord.decode("key", recent.encode()))
+    }
+
+    @Test fun remoteResultBoundedSeparatelyFromLocalCopy() {
+        val t = Transcript()
+        repeat(14) { t.event("conversation.item.input_audio_transcription.completed", "字".repeat(450)) }
+        assertEquals(12, t.report().length())
+        assertTrue(t.report().getJSONObject(0).getBoolean("partial"))
+        assertEquals(320, t.report().getJSONObject(0).getString("text").length)
+        assertEquals(450, t.snapshot().first().text.length)
+    }
+
+    @Test fun completedAudioItemProvidesMissingCaptionExactlyOnce() {
+        val t = Transcript()
+        val frame = JSONObject("""{"type":"response.done","response":{"id":"answer","status":"completed",
+            "output":[{"role":"assistant","content":[{"type":"audio","transcript":"几点开门？"}]}]}}""")
+        t.accept(frame)
+        t.accept(frame)
+        assertEquals("几点开门？", t.snapshot().single().text)
+        assertEquals(Transcript.Delivery.UNKNOWN, t.snapshot().single().delivery)
+        t.playback("answer", false, true)
+        assertEquals(Transcript.Delivery.SENT, t.snapshot().single().delivery)
     }
 }

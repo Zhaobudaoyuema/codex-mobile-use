@@ -110,6 +110,8 @@ class VoiceSessionTest {
         var closed = 0
         var frames = 0
         var failureCode = AudioIssue.UNKNOWN
+        var backlog = 0
+        override fun pendingBytes() = backlog
         override fun failure() = failureCode
         @Volatile var lost = false
         override fun open() = result
@@ -278,7 +280,10 @@ class VoiceSessionTest {
             run.voice.onMessage(run, """{"type":"response.output_text.done"}""")
             run.voice.stop()
             run.await()
-            assertEquals((if (remote) listOf(line) else emptyList()) + listOf(original, "收到"), transcript.snapshot().map { it.text })
+            assertEquals(listOf(line, original, "收到"), transcript.snapshot().map { it.text })
+            assertEquals(if (remote) Transcript.Delivery.SENT else Transcript.Delivery.UNKNOWN,
+                transcript.snapshot().first().delivery)
+            assertEquals(Transcript.Delivery.UNKNOWN, transcript.snapshot().last().delivery)
         }
     }
 
@@ -336,5 +341,16 @@ class VoiceSessionTest {
         assertTrue(ui.substringAfter("override fun onPause()").substringBefore("super.onPause()").contains("stop()"))
         assertTrue(ui.contains("FLAG_SECURE"))
         assertFalse(File(root, "ActionExecutor.kt").readText().contains("openVoiceCall"))
+    }
+
+    @Test fun unconfirmedWritesCannotTurnTheOpeningIntoDeliveredSpeech() {
+        val transcript = Transcript()
+        val run = Run(FakeRoute().apply { backlog = -1 }, true, transcript)
+        run.begin()
+        run.line()
+        run.playLine()
+        run.voice.stop()
+        run.await()
+        assertEquals(Transcript.Delivery.STARTED, transcript.snapshot().single().delivery)
     }
 }
